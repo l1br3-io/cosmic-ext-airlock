@@ -177,6 +177,13 @@ global switcher through a config file, and the **Alt+Esc** family
 below reaches every window for one press whatever the rules say. See
 [settings.md](settings.md).
 
+The workspace *rules* and the label follow the monitor under the pointer
+instead: a `[[workspace]]` entry and `show_workspace` resolve against the
+workspace that monitor is showing, and both `index` positions and the
+label's synthesized number count within that monitor's own workspace
+list, so a second monitor's copies never shift them. The listed windows
+are still every visible workspace's, as above.
+
 ## The extra keys
 
 `airlock install` also claims four more keys.

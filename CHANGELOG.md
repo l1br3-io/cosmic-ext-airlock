@@ -26,6 +26,13 @@ observe, not internal mechanics.
   read from that output too. The card now opens on the display the
   pointer is on, at that display's scale and width, and stays there for
   the gesture; the daemon log names the monitor it chose.
+- **Multi-monitor: workspace rules, the label and the numbers follow the
+  display under the pointer.** `[[workspace]]` entries and
+  `show_workspace` resolved against the first display's workspace, and
+  `index` and "# Workspace N" counted every workspace on every display.
+  All three now read the workspace shown on the display where the
+  gesture started, with positions counted within that display's own
+  workspace list.
 
 ## [0.4.6] — 2026-11-15
 

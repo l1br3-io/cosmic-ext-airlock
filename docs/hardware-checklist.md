@@ -472,6 +472,16 @@ the presses below exercise the installed binary.
       naming the monitor the card opened on; no fallback line
 - [ ] The card never appears at the wrong density: titles and icons stay
       crisp on the lower-scale monitor too, no upscaled blur
+- [ ] Workspace rules and the label follow the pointer. Under COSMIC's
+      "Displays have separate workspaces", with a differently named
+      workspace active on each monitor, Alt+Tab under the pointer on each
+      monitor shows that monitor's workspace name, and an
+      `isolated = false` rule set for it applies there (the other
+      monitor's name and rule do not)
+- [ ] Repeat under "Workspaces span displays": the same label and rule
+      apply with the pointer on either monitor
+- [ ] `index = 2` targets the second workspace of the monitor under the
+      pointer, not the second workspace counted across both monitors
 
 ## 4. Takeover and restore
 
