@@ -1,0 +1,70 @@
+name: Bug report
+description: Something in Airlock misbehaves — the overlay, keybinds, the daemon, or the CLI
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the misbehavior. If the overlay renders wrongly, a screenshot helps.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Configure …
+        2. Press Alt+Tab …
+        3. See …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: dropdown
+    id: reproducibility
+    attributes:
+      label: How often does it happen?
+      options:
+        - Every time
+        - Intermittent
+        - Happened once
+    validations:
+      required: true
+  - type: input
+    id: airlock-version
+    attributes:
+      label: Airlock version
+      description: "`airlock --version`, or the commit you built from"
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: OS and COSMIC version
+      description: "e.g. Pop!_OS 24.04 LTS"
+    validations:
+      required: true
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: Install method
+      options:
+        - One-command install (scripts/install.sh)
+        - cargo install cosmic-ext-airlock
+        - cargo-binstall
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Daemon or terminal output. Trim anything you consider private.
+    validations:
+      required: false

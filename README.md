@@ -254,6 +254,8 @@ the GitHub org. A Launchpad PPA and Flathub are on the roadmap without dates
 
 - [Project website](https://l1br3-io.github.io/cosmic-ext-airlock/) — the
   front door: landing page plus the three user docs, mirrored
+- [Contributing](https://github.com/l1br3-io/cosmic-ext-airlock/blob/main/CONTRIBUTING.md) —
+  the flow, the gates, and the VM-only runtime-testing rule
 - [How the switcher behaves](https://github.com/l1br3-io/cosmic-ext-airlock/blob/main/docs/how-it-works.md)
 - [Per-workspace settings](https://github.com/l1br3-io/cosmic-ext-airlock/blob/main/docs/settings.md)
 - [Troubleshooting](https://github.com/l1br3-io/cosmic-ext-airlock/blob/main/docs/troubleshooting.md)
