@@ -742,56 +742,61 @@ impl KeyboardHandler for App {
         _serial: u32,
         event: KeyEvent,
     ) {
-        if self.overlay.is_some() {
-            // The key map rides the shown card: the overlay carries the
-            // mode it was painted under, so every key means what the
-            // visible list shows.
-            let mode = self
-                .overlay
-                .as_ref()
-                .map(|overlay| overlay.mode)
-                .unwrap_or(ui::KeyMode::Flat);
-            let input = ui::key_input(
-                event.keysym,
-                self.shift_held,
-                self.ctrl_held,
-                self.alt_held,
-                mode,
-            );
-            // The Select twins: `key_input` stays pure (a keysym →
-            // address translation), and every address resolves to its
-            // window here, at event receipt against the live model:
-            // the keyboard twin of the pointer boundary's capture. A
-            // row (flat Ctrl+N), a level-1 entry (vertical grouped
-            // Ctrl+N), or the Nth content tile in reading order
-            // (combined Ctrl+N: the card's rows interleave band 1's
-            // `…`, so the ordinal skips affordances exactly as the
-            // hints do); everything else queues unchanged.
-            let input = match input {
-                GestureInput::Press {
-                    key: GestureKey::Select(row),
-                    shift,
-                } => GestureInput::Press {
-                    key: GestureKey::SelectHandle(match mode {
-                        ui::KeyMode::GroupedHorizontal => self
-                            .overlay
-                            .as_ref()
-                            .and_then(|overlay| overlay.model().content_tile_handle(row)),
-                        _ => self.overlay_row_handle(row),
-                    }),
-                    shift,
-                },
-                GestureInput::Press {
-                    key: GestureKey::SelectApp(n),
-                    shift,
-                } => GestureInput::Press {
-                    key: GestureKey::SelectHandle(self.overlay_app_handle(n)),
-                    shift,
-                },
-                other => other,
-            };
-            self.gesture_inputs.push(input);
-        }
+        // The key map rides the shown card: the overlay carries the mode
+        // it was painted under, so every key means what the visible list
+        // shows. An overlay that has not taken its first update yet
+        // interprets nothing: no list is visible to address. Modifier
+        // reports and focus loss still queue below, so an Alt release in
+        // that window still commits the gesture.
+        let Some(mode) = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.card())
+            .map(|card| card.mode)
+        else {
+            return;
+        };
+        let input = ui::key_input(
+            event.keysym,
+            self.shift_held,
+            self.ctrl_held,
+            self.alt_held,
+            mode,
+        );
+        // The Select twins: `key_input` stays pure (a keysym →
+        // address translation), and every address resolves to its
+        // window here, at event receipt against the live model:
+        // the keyboard twin of the pointer boundary's capture. A
+        // row (flat Ctrl+N), a level-1 entry (vertical grouped
+        // Ctrl+N), or the Nth content tile in reading order
+        // (combined Ctrl+N: the card's rows interleave band 1's
+        // `…`, so the ordinal skips affordances exactly as the
+        // hints do); everything else queues unchanged.
+        let input = match input {
+            GestureInput::Press {
+                key: GestureKey::Select(row),
+                shift,
+            } => GestureInput::Press {
+                key: GestureKey::SelectHandle(match mode {
+                    ui::KeyMode::GroupedHorizontal => self
+                        .overlay
+                        .as_ref()
+                        .and_then(|overlay| overlay.card())
+                        .and_then(|card| card.model.content_tile_handle(row)),
+                    _ => self.overlay_row_handle(row),
+                }),
+                shift,
+            },
+            GestureInput::Press {
+                key: GestureKey::SelectApp(n),
+                shift,
+            } => GestureInput::Press {
+                key: GestureKey::SelectHandle(self.overlay_app_handle(n)),
+                shift,
+            },
+            other => other,
+        };
+        self.gesture_inputs.push(input);
     }
 
     fn release_key(
@@ -1007,13 +1012,20 @@ impl LayerShellHandler for App {
         if let Some(overlay) = overlay.as_mut() {
             let (width, height) = configure.new_size;
             overlay.on_configure(width, height, text);
-            let model = overlay.model();
-            eprintln!(
-                "airlock daemon: overlay configured {}x{} ({} rows)",
-                width,
-                height,
-                model.rows.len()
-            );
+            match overlay.card() {
+                Some(card) => eprintln!(
+                    "airlock daemon: overlay configured {}x{} ({} rows)",
+                    width,
+                    height,
+                    card.model.rows.len()
+                ),
+                // The placeholder's configure: the first update has not
+                // arrived, so there is no card to size or draw yet.
+                None => eprintln!(
+                    "airlock daemon: overlay configured {}x{} (no card yet)",
+                    width, height
+                ),
+            }
         }
     }
 }
@@ -1108,35 +1120,38 @@ impl App {
     /// at event receipt: the only place the live model is reachable, so
     /// the handle crossing the queue is the one the user saw, whatever a
     /// same-batch drain does to the model afterwards. `(None, None)` is
-    /// off-card, in a gap, or with no overlay mapped; a continuation row
-    /// yields `(Some(row), None)`: addressable for the crossing policy,
-    /// inert as a selection target. Positions are logical; hit-testing
-    /// takes device pixels (logical × scale).
+    /// off-card, in a gap, with no overlay mapped, or before the card's
+    /// first update; a continuation row yields `(Some(row), None)`:
+    /// addressable for the crossing policy, inert as a selection target.
+    /// Positions are logical; hit-testing takes device pixels
+    /// (logical × scale).
     fn overlay_row_handle_at(&self, position: (f64, f64)) -> (Option<usize>, Option<Handle>) {
-        let Some(overlay) = self.overlay.as_ref() else {
+        let Some(card) = self.overlay.as_ref().and_then(|overlay| overlay.card()) else {
             return (None, None);
         };
         let (x, y) = position;
-        let scale = overlay.scale as f64;
+        let scale = card.scale as f64;
         // The axis rides the shown model: a horizontal card addresses
         // cells, a vertical one rows: the geometry the user saw.
-        let cell = if overlay.model().horizontal {
-            overlay.model().cell_at(x * scale, y * scale, overlay.scale)
+        let cell = if card.model.horizontal {
+            card.model.cell_at(x * scale, y * scale, card.scale)
         } else {
-            overlay.model().row_at(x * scale, y * scale, overlay.scale)
+            card.model.row_at(x * scale, y * scale, card.scale)
         };
         (cell, cell.and_then(|row| self.overlay_row_handle(row)))
     }
 
     /// The window the live model's `row` shows (the event-time
     /// resolution a Ctrl+N digit press or a pointer press addresses),
-    /// or `None` when no overlay is mapped, `row` is past the model's
-    /// end, or the row is a continuation affordance. Rev 5: headers
-    /// resolve like every row: the divider rule is gone.
+    /// or `None` when no overlay is mapped, the card has not arrived,
+    /// `row` is past the model's end, or the row is a continuation
+    /// affordance. Rev 5: headers resolve like every row: the divider
+    /// rule is gone.
     fn overlay_row_handle(&self, row: usize) -> Option<Handle> {
         self.overlay
             .as_ref()
-            .and_then(|overlay| overlay.model().rows.get(row)?.handle)
+            .and_then(|overlay| overlay.card())
+            .and_then(|card| card.model.rows.get(row)?.handle)
     }
 
     /// The window a press at `position` closes (`close-window`): the
@@ -1145,14 +1160,12 @@ impl App {
     /// zone is exactly what the user saw (a vertical row's hint band, a
     /// horizontal tile's top-right corner), resolved to the row's own
     /// handle. `None` off the zone, on a header or continuation row, or
-    /// with no overlay mapped: the press falls through to ordinary activation.
+    /// with no card shown: the press falls through to ordinary activation.
     fn overlay_close_target_at(&self, position: (f64, f64)) -> Option<Handle> {
-        let overlay = self.overlay.as_ref()?;
+        let card = self.overlay.as_ref()?.card()?;
         let (x, y) = position;
-        let scale = overlay.scale as f64;
-        let row = overlay
-            .model()
-            .close_zone_at(x * scale, y * scale, overlay.scale)?;
+        let scale = card.scale as f64;
+        let row = card.model.close_zone_at(x * scale, y * scale, card.scale)?;
         self.overlay_row_handle(row)
     }
 
@@ -1160,11 +1173,10 @@ impl App {
     /// resolves to, the event-time resolution a grouped Ctrl+N digit
     /// press addresses: an app entry carries its implied window (the
     /// app's MRU-front), a leaf itself. `None` past the ninth entry or
-    /// with no overlay mapped.
+    /// with no card shown.
     fn overlay_app_handle(&self, n: usize) -> Option<Handle> {
-        self.overlay
-            .as_ref()?
-            .model()
+        let card = self.overlay.as_ref()?.card()?;
+        card.model
             .rows
             .iter()
             .filter(|row| row.kind != RowKind::Child)
@@ -1189,6 +1201,14 @@ cctk::delegate_toplevel_manager!(App);
 /// session settles in a handful of dispatches.
 pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The size the overlay's surface is committed at before it has a card:
+/// 1x1, the smallest a layer surface can be. Nothing is drawn at it: the
+/// commit carries no buffer and exists to get the surface mapped, so the
+/// compositor can place it on a monitor and name that monitor
+/// (`wl_surface.enter`) before the first frame. The card's own size
+/// arrives with the first update.
+pub const PLACEHOLDER_SIZE: u32 = 1;
+
 /// A long-lived compositor connection with tracked toplevel/workspace state.
 ///
 /// All polling is non-blocking: [`Session::poll`] reads whatever is ready
@@ -1209,37 +1229,44 @@ pub struct Session {
     activatable: HashMap<Handle, ZcosmicToplevelHandleV1>,
 }
 
-/// Why creating the overlay failed. The daemon logs this and carries on
-/// without a switcher surface rather than dying mid-press.
-#[derive(Debug)]
-pub struct OverlayError(pub String);
-
-impl std::fmt::Display for OverlayError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl std::error::Error for OverlayError {}
-
 /// The mapped switcher overlay: one layer-shell surface backed by a shared
-/// memory pool, showing one [`OverlayModel`].
+/// memory pool, showing at most one [`OverlayModel`].
 ///
-/// Creating the surface sends an initial empty commit; the compositor
-/// answers with a configure, and only then may buffers attach (attaching
-/// earlier is a protocol error). While mapped, a keyboard-shortcuts
-/// inhibitor keeps the compositor's own Alt+Tab from stealing the gesture;
-/// dropping the `LayerSurface` unmaps the overlay and dropping the
-/// inhibitor uninhibits.
+/// Opening the overlay creates the surface and commits it once with no
+/// buffer at [`PLACEHOLDER_SIZE`]; the compositor answers with a configure
+/// and only then may buffers attach (attaching earlier is a protocol
+/// error). The model, the card colors, the face, the key mode, the render
+/// scale and the shared-memory pool all arrive with the first [`update`],
+/// once the monitor and therefore the density are known. While mapped, a
+/// keyboard-shortcuts inhibitor keeps the compositor's own Alt+Tab from
+/// stealing the gesture; dropping the `LayerSurface` unmaps the overlay
+/// and dropping the inhibitor uninhibits.
 ///
 /// The model is logical pixels; buffers are `scale ×` that, with
-/// `set_buffer_scale` declared before the first commit, so HiDPI outputs
-/// get native pixels instead of an upscaled blur.
+/// `set_buffer_scale` declared before the first buffer attaches, so HiDPI
+/// outputs get native pixels instead of an upscaled blur.
+///
+/// [`update`]: Overlay::update
 pub struct Overlay {
     /// Declared before `layer` so the inhibit lifts before the unmap.
     inhibitor: ksi_inhibitor::ZwpKeyboardShortcutsInhibitorV1,
     layer: LayerSurface,
-    pool: SlotPool,
+    /// Created by the first update, sized for that card at its scale.
+    /// `None` until then.
+    pool: Option<SlotPool>,
+    /// What the overlay shows; `None` between the bufferless commit and
+    /// the first update, when there is nothing to draw or address.
+    card: Option<Card>,
+    /// Size granted by the compositor; `None` until the first configure.
+    size: Option<(u32, u32)>,
+    close_at: Instant,
+    hard_close_at: Instant,
+}
+
+/// Everything the overlay paints once its first update has arrived. The
+/// pieces travel together: one `Option<Card>` carries whether the overlay
+/// has anything to draw, so no reader can see a model without its scale.
+struct Card {
     model: OverlayModel,
     /// The card colors `model` renders with; swapped with the model so a
     /// redraw never mixes a new model with the previous palette.
@@ -1253,52 +1280,38 @@ pub struct Overlay {
     /// grouped-horizontal combination), swapped with the model so every
     /// key always means what the visible list shows.
     mode: ui::KeyMode,
-    /// Device pixels per logical pixel this overlay renders at.
+    /// Device pixels per logical pixel this card renders at.
     scale: u32,
-    /// Size granted by the compositor; `None` until the first configure.
-    size: Option<(u32, u32)>,
-    close_at: Instant,
-    hard_close_at: Instant,
 }
 
 /// Everything a new overlay borrows from the live session.
 pub struct OverlayEnv<'a> {
     pub compositor: &'a CompositorState,
     pub layer_shell: &'a LayerShell,
-    pub shm: &'a Shm,
     pub shortcuts: &'a ksi_manager::ZwpKeyboardShortcutsInhibitManagerV1,
     pub seat: &'a wl_seat::WlSeat,
     pub qh: &'a QueueHandle<App>,
     pub output: Option<&'a WlOutput>,
-    /// Render scale for this overlay: device pixels per logical pixel
-    /// (`max(2, output scale)` upstream).
-    pub scale: u32,
 }
 
 impl Overlay {
-    /// Creates the overlay surface for `model` in the card colors of
-    /// `palette` (centered on `env.output`, overlay layer, exclusive
-    /// keyboard interactivity) and requests its first configure.
+    /// Opens the overlay's surface (centered on `env.output`, overlay
+    /// layer, exclusive keyboard interactivity) at [`PLACEHOLDER_SIZE`]
+    /// with one bufferless commit, and takes the shortcuts inhibitor.
     ///
-    /// # Errors
+    /// The returned overlay holds no model, no scale and no pool: they
+    /// arrive with the first [`update`], once the monitor the compositor
+    /// placed the surface on is known and its density can be resolved.
     ///
-    /// Fails when the shared-memory pool cannot be created.
-    pub fn new(
-        model: OverlayModel,
-        palette: ui::Palette,
-        text: crate::text::TextDecision,
-        mode: ui::KeyMode,
-        env: OverlayEnv<'_>,
-    ) -> Result<Self, OverlayError> {
+    /// [`update`]: Overlay::update
+    pub fn open(env: OverlayEnv<'_>) -> Self {
         let OverlayEnv {
             compositor,
             layer_shell,
-            shm,
             shortcuts,
             seat,
             qh,
             output,
-            scale,
         } = env;
         let surface = compositor.create_surface(qh);
         let layer = layer_shell.create_layer_surface(
@@ -1311,10 +1324,9 @@ impl Overlay {
         // No anchor edges: the surface centers in its output.
         layer.set_anchor(Anchor::empty());
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-        // Declared before the first commit: buffers will arrive at
-        // scale × logical size.
-        layer.wl_surface().set_buffer_scale(scale as i32);
-        layer.set_size(model.width, model.height);
+        // A bufferless commit maps the surface; the compositor answers
+        // with its configure, and only then may a buffer attach.
+        layer.set_size(PLACEHOLDER_SIZE, PLACEHOLDER_SIZE);
         layer.commit();
 
         // With shortcuts inhibited, the compositor forwards Alt (and every
@@ -1323,59 +1335,89 @@ impl Overlay {
         // modifiers event.
         let inhibitor = shortcuts.inhibit_shortcuts(layer.wl_surface(), seat, qh, ());
 
-        let len =
-            model.width as usize * scale as usize * model.height as usize * scale as usize * 4;
-        let pool = SlotPool::new(len, shm)
-            .map_err(|err| OverlayError(format!("shared memory pool: {err}")))?;
-
-        Ok(Self {
+        let now = Instant::now();
+        Self {
             inhibitor,
             layer,
-            pool,
-            model,
-            palette,
-            text,
-            mode,
-            scale,
+            pool: None,
+            card: None,
             size: None,
-            close_at: Instant::now() + ui::CLOSE_AFTER,
-            hard_close_at: Instant::now() + ui::HARD_CLOSE,
-        })
+            close_at: now + ui::CLOSE_AFTER,
+            hard_close_at: now + ui::HARD_CLOSE,
+        }
     }
 
-    /// Swaps in a fresh model and palette. Same-sized redraws happen
-    /// immediately; a size change goes through `set_size` + commit and
-    /// draws on the next configure.
+    /// Swaps in the card `model` in the colors of `palette` under the text
+    /// `decision`, at the render `scale`. The first update stores all of
+    /// it, declares the buffer scale before any buffer attaches, creates
+    /// the shared-memory pool at `scale ×` the model and requests the
+    /// card's size, which draws on the next configure. Same-sized redraws
+    /// happen immediately; a size change goes through `set_size` + commit
+    /// and draws on the next configure.
+    ///
+    /// Returns whether the overlay is still mapped: a pool that cannot be
+    /// created is logged, and the caller drops the overlay so the gesture
+    /// keeps cycling blind, the outcome a failed surface creation has.
+    // Seven inputs: the card's five frozen properties, the text system the
+    // first same-size redraw paints through, and the shm only the first
+    // update reads for the pool. A bundle would rename the seam without
+    // shrinking it.
+    #[expect(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         model: OverlayModel,
         palette: ui::Palette,
         text: crate::text::TextDecision,
         mode: ui::KeyMode,
+        scale: u32,
         system: &mut crate::text::TextSystem,
-    ) {
+        shm: &Shm,
+    ) -> bool {
+        let first = self.card.is_none();
+        if first {
+            let len =
+                model.width as usize * scale as usize * model.height as usize * scale as usize * 4;
+            let Ok(pool) = SlotPool::new(len, shm) else {
+                eprintln!("airlock daemon: overlay shared memory pool failed");
+                return false;
+            };
+            self.pool = Some(pool);
+            // Declared before the first buffer attaches: buffers arrive
+            // at scale × logical size. The bufferless placeholder commit
+            // is unaffected (buffer scale is double-buffered state).
+            self.layer.wl_surface().set_buffer_scale(scale as i32);
+        }
         let unchanged = self.size == Some((model.width, model.height));
         self.close_at = Instant::now() + ui::CLOSE_AFTER;
         let (width, height) = (model.width, model.height);
-        self.model = model;
-        self.palette = palette;
-        self.text = text;
-        self.mode = mode;
-        if unchanged {
+        self.card = Some(Card {
+            model,
+            palette,
+            text,
+            mode,
+            scale,
+        });
+        if !first && unchanged {
             self.draw(system);
         } else {
             self.layer.set_size(width, height);
             self.layer.commit();
         }
+        true
     }
 
     /// Applies a configure: remember the granted size and draw. A zero
     /// dimension means "pick your own", which for this surface is the model
-    /// size.
+    /// size. Before the first update there is no model to size or draw:
+    /// the placeholder's configure records nothing, whichever order it and
+    /// the first update arrive in.
     pub fn on_configure(&mut self, width: u32, height: u32, system: &mut crate::text::TextSystem) {
-        let width = if width == 0 { self.model.width } else { width };
+        let Some(card) = self.card.as_mut() else {
+            return;
+        };
+        let width = if width == 0 { card.model.width } else { width };
         let height = if height == 0 {
-            self.model.height
+            card.model.height
         } else {
             height
         };
@@ -1399,9 +1441,9 @@ impl Overlay {
         self.close_at = Instant::now() + ui::CLOSE_AFTER;
     }
 
-    /// The model being shown.
-    pub fn model(&self) -> &OverlayModel {
-        &self.model
+    /// The card being shown, or `None` before the first update.
+    fn card(&self) -> Option<&Card> {
+        self.card.as_ref()
     }
 
     /// The overlay's surface, for matching keyboard focus events.
@@ -1409,18 +1451,21 @@ impl Overlay {
         self.layer.wl_surface()
     }
 
-    /// Renders the model into a fresh buffer and commits it, text
-    /// through the decision frozen at open. A no-op before the first
-    /// configure; draw failures are logged and leave the surface as-is:
-    /// the next press retries with a fresh pool slot.
+    /// Renders the card into a fresh buffer and commits it, text through
+    /// the decision frozen at open. A no-op before the first configure;
+    /// draw failures are logged and leave the surface as-is: the next
+    /// press retries with a fresh pool slot.
     fn draw(&mut self, system: &mut crate::text::TextSystem) {
         let Some((width, height)) = self.size else {
             return;
         };
+        let (Some(card), Some(pool)) = (self.card.as_ref(), self.pool.as_mut()) else {
+            return;
+        };
         // Buffers carry device pixels: logical size × render scale.
-        let (bw, bh) = (width * self.scale, height * self.scale);
+        let (bw, bh) = (width * card.scale, height * card.scale);
         let stride = bw.saturating_mul(4);
-        let Ok((buffer, canvas)) = self.pool.create_buffer(
+        let Ok((buffer, canvas)) = pool.create_buffer(
             bw as i32,
             bh as i32,
             stride as i32,
@@ -1430,14 +1475,14 @@ impl Overlay {
             return;
         };
         ui::render(
-            &self.model,
+            &card.model,
             canvas,
             bw,
             bh,
             stride,
-            self.scale,
-            &self.palette,
-            ui::text_backend(&self.text, system),
+            card.scale,
+            &card.palette,
+            ui::text_backend(&card.text, system),
         );
         let surface = self.layer.wl_surface();
         surface.damage_buffer(0, 0, bw as i32, bh as i32);
@@ -1904,62 +1949,63 @@ impl Session {
         mode: ui::KeyMode,
         scale: u32,
     ) {
-        // The overlay and its text system are sibling fields: borrow
-        // them together so a refresh draws through the decision it
-        // freezes.
-        let App {
-            overlay,
-            text: system,
-            ..
-        } = &mut self.app;
-        if let Some(overlay) = overlay.as_mut() {
-            overlay.update(model, palette, text, mode, system);
-            let rows = overlay.model().rows.len();
-            eprintln!("airlock daemon: overlay updated ({rows} rows)");
-            let _ = self.conn.flush();
-            return;
-        }
-        // The inhibitor needs a seat; without one there is no gesture to
-        // protect either, so skip mapping entirely and keep cycling blind.
-        let Some(seat) = self.app.seat.clone() else {
-            eprintln!("airlock daemon: overlay skipped: no seat yet");
-            return;
-        };
-        let qh = self.queue.handle();
-        // Resolved at creation, before the surface exists: the layer's
-        // keyboard grab clears the focused window's activated state, so
-        // the invoking output is only readable until the map.
-        let output = self.invoking_output();
-        let overlay = Overlay::new(
-            model,
-            palette,
-            text,
-            mode,
-            OverlayEnv {
+        // The surface comes first, bufferless and model-less: it commits
+        // a placeholder so the compositor can place and name it, and the
+        // card arrives with the first update.
+        if self.app.overlay.is_none() {
+            // The inhibitor needs a seat; without one there is no gesture
+            // to protect either, so skip mapping entirely and keep cycling
+            // blind.
+            let Some(seat) = self.app.seat.clone() else {
+                eprintln!("airlock daemon: overlay skipped: no seat yet");
+                return;
+            };
+            let qh = self.queue.handle();
+            // Resolved at creation, before the surface exists: the layer's
+            // keyboard grab clears the focused window's activated state, so
+            // the invoking output is only readable until the map.
+            let output = self.invoking_output();
+            let overlay = Overlay::open(OverlayEnv {
                 compositor: &self.app.compositor,
                 layer_shell: &self.app.layer_shell,
-                shm: &self.app.shm,
                 shortcuts: &self.app.shortcuts_inhibit,
                 seat: &seat,
                 qh: &qh,
                 output: output.as_ref(),
-                scale,
-            },
-        );
-        match overlay {
-            Ok(overlay) => {
-                let model = overlay.model();
-                eprintln!(
-                    "airlock daemon: overlay mapped {}x{} ({} rows)",
-                    model.width,
-                    model.height,
-                    model.rows.len()
-                );
-                self.app.overlay = Some(overlay);
-                let _ = self.conn.flush();
-            }
-            Err(err) => eprintln!("airlock daemon: overlay failed: {err}"),
+            });
+            eprintln!(
+                "airlock daemon: overlay mapped {}x{} ({} rows)",
+                model.width,
+                model.height,
+                model.rows.len()
+            );
+            self.app.overlay = Some(overlay);
         }
+        // The overlay and its text system are sibling fields: borrow
+        // them together so a refresh draws through the decision it
+        // freezes.
+        let mut mapped = true;
+        {
+            let App {
+                overlay,
+                text: system,
+                shm,
+                ..
+            } = &mut self.app;
+            if let Some(overlay) = overlay.as_mut() {
+                mapped = overlay.update(model, palette, text, mode, scale, system, shm);
+                if mapped {
+                    let rows = overlay.card().map_or(0, |card| card.model.rows.len());
+                    eprintln!("airlock daemon: overlay updated ({rows} rows)");
+                }
+            }
+        }
+        if !mapped {
+            // The gesture keeps cycling blind, as it would have if the
+            // surface had never been created.
+            self.app.overlay_hide("shared memory pool failed");
+        }
+        let _ = self.conn.flush();
     }
 
     /// Unmaps the overlay if one is up.
