@@ -3,6 +3,18 @@
 Consumer-facing changes, newest first. Phrased around what you can
 observe, not internal mechanics.
 
+## [Unreleased]
+
+### Fixed
+
+- **Multi-monitor: Alt+Tab lists every display's windows.** COSMIC marks
+  one workspace active per output (and one per output set when
+  workspaces span displays), but Airlock kept only one of them and
+  listed that workspace's windows alone, so windows on the other
+  display were missing from the card. The switcher now offers the
+  windows of every workspace a display is currently showing, and
+  `airlock list` names all of them.
+
 ## [0.4.6] — 2026-11-15
 
 ### Fixed

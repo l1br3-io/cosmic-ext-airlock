@@ -159,8 +159,12 @@ content-sized), `"100%"` for the whole output, or a pixel count. See
 
 ## Workspace scoping
 
-Only windows whose workspace set includes the current workspace are
-listed: sticky windows appear everywhere, minimized windows nowhere
+Only windows whose workspace set includes a workspace that is currently
+shown on a display are listed. COSMIC keeps one active workspace per
+output (or per output set when workspaces span displays), so on a
+multi-monitor desktop the switcher lists both displays' visible windows,
+and nothing from a workspace no display is showing. Sticky windows
+appear everywhere, minimized windows nowhere
 unless `show_minimized = true` lists them after the live ones
 ([settings](settings.md#show-minimized)), and a window parked on
 another workspace can never be focused through plain Alt+Tab. The

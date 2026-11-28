@@ -196,16 +196,33 @@ pub fn format_snapshot(snapshot: &Snapshot) -> String {
     toplevels.sort_by_key(|toplevel| toplevel.handle);
 
     let mut out = String::new();
-    match snapshot.active {
-        Some(id) => {
+    match snapshot.visible.as_slice() {
+        [] => out.push_str("active workspace: none\n"),
+        [only] => {
             let name = workspaces
                 .iter()
-                .find(|workspace| workspace.id == id)
+                .find(|workspace| workspace.id == *only)
                 .map(|workspace| workspace.name.as_str())
                 .unwrap_or("?");
-            out.push_str(&format!("active workspace: {} ({name})\n", id.0));
+            out.push_str(&format!("active workspace: {} ({name})\n", only.0));
         }
-        None => out.push_str("active workspace: none\n"),
+        // One workspace per output: name them all, so a multi-monitor
+        // listing can be read against the windows' workspace sets.
+        visible => {
+            out.push_str("active workspaces: ");
+            for (index, id) in visible.iter().enumerate() {
+                let name = workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == *id)
+                    .map(|workspace| workspace.name.as_str())
+                    .unwrap_or("?");
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!("{} ({name})", id.0));
+            }
+            out.push('\n');
+        }
     }
     for workspace in &workspaces {
         out.push_str(&format!(
@@ -1463,12 +1480,18 @@ impl Session {
             .workspace_ids
             .retain(|handle, _| live_workspaces.contains(handle));
 
-        let mut active = None;
+        // Every workspace the compositor marks active is visible on some
+        // output: one per output under "workspaces per display", one per
+        // output set under "workspaces span displays" (which carries a
+        // copy of each workspace per output). A window is "here" when it
+        // sits on any of them, so dropping all but one (the old
+        // `active`) hid the other display's windows from the switcher.
+        let mut visible = Vec::new();
         let mut plain_workspaces = Vec::with_capacity(workspaces.len());
         for (handle, name, coordinates, state) in &workspaces {
             let id = self.app.workspace_id(handle);
             if state.contains(ExtWorkspaceState::Active) {
-                active = Some(id);
+                visible.push(id);
             }
             plain_workspaces.push(Workspace {
                 id,
@@ -1524,7 +1547,7 @@ impl Session {
         Snapshot {
             toplevels: plain_toplevels,
             workspaces: plain_workspaces,
-            active,
+            visible,
         }
     }
 
@@ -1846,7 +1869,7 @@ mod tests {
                     coordinates: vec![0, 0],
                 },
             ],
-            active: Some(WorkspaceId(2)),
+            visible: vec![WorkspaceId(2)],
         }
     }
 
@@ -1862,6 +1885,19 @@ mod tests {
                 "toplevel 1: \"First\" app_id \"org.example.a\" state (minimized, sticky) workspaces (1, 2)\n",
                 "toplevel 2: \"Second\" app_id \"org.example.b\" state (activated) workspaces (2)\n",
             )
+        );
+    }
+
+    #[test]
+    fn format_names_every_visible_workspace() {
+        // One active workspace per output: both are named, in compositor
+        // order, so a multi-monitor listing shows what counts as "here".
+        let mut snapshot = sample_snapshot();
+        snapshot.visible = vec![WorkspaceId(2), WorkspaceId(1)];
+        let text = format_snapshot(&snapshot);
+        assert!(
+            text.starts_with("active workspaces: 2 (Work), 1 (Home)\n"),
+            "got {text:?}"
         );
     }
 

@@ -1,6 +1,8 @@
 # Settings
 
-By default, Airlock seals Alt+Tab to the current workspace. A config file
+By default, Airlock seals Alt+Tab to the current workspace, meaning
+every workspace a display is currently showing, so a multi-monitor
+desktop lists both screens' windows. A config file
 can opt individual workspaces out: there the switcher lists every
 non-minimized window across **all** workspaces — parked windows join
 after the live ones with `show_minimized = true` — most-recently-used

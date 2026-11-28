@@ -92,6 +92,9 @@ impl Mru {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Switch {
     ring: switcher::Ring,
+    /// The workspace the session opened on: the snapshot's primary (the
+    /// first visible workspace) at open. [`session_holds`] keeps the
+    /// session while this workspace stays visible on any output.
     workspace: WorkspaceId,
     /// The session's workspace label (workspace-label W4, 2026-11-09):
     /// the invoking workspace's name (or "Workspace N") derived once
@@ -330,11 +333,13 @@ fn grouped_visible(
 }
 
 /// Whether an open session still matches reality: the workspace it was
-/// built for is still active, and its selection is still switchable there
-/// under the session's scope (not closed, minimized, or, for a
-/// CurrentWorkspace session, moved or unstickied away).
+/// built for is still visible on some output (the gesture can span
+/// displays, so another output's active workspace keeps it visible), and
+/// its selection is still switchable there under the session's scope (not
+/// closed, minimized, or, for a CurrentWorkspace session, moved or
+/// unstickied away).
 pub fn session_holds(open: &Switch, snapshot: &Snapshot) -> bool {
-    snapshot.active == Some(open.workspace)
+    snapshot.visible.contains(&open.workspace)
         && open
             .selected_handle()
             .is_some_and(|handle| switcher::switchable(snapshot, handle, open.listing))
@@ -357,10 +362,17 @@ pub fn commit_target(open: &Switch, snapshot: &Snapshot) -> Option<Handle> {
 /// overlay: the caller activates the target immediately or does nothing
 /// at all.
 pub fn quick_toggle_target(snapshot: &Snapshot, listing: impl Into<Listing>) -> Option<Handle> {
-    let active = snapshot.active?;
-    switcher::eligible(&snapshot.toplevels, &snapshot.workspaces, active, listing)
-        .get(1)
-        .copied()
+    if snapshot.visible.is_empty() {
+        return None;
+    }
+    switcher::eligible(
+        &snapshot.toplevels,
+        &snapshot.workspaces,
+        &snapshot.visible,
+        listing,
+    )
+    .get(1)
+    .copied()
 }
 
 /// Starts or advances the gesture session's selection by one step.
@@ -397,7 +409,9 @@ pub fn ring_step(
     expanded: &mut std::collections::HashSet<String>,
 ) -> Option<Handle> {
     if open.is_none() {
-        let active = snapshot.active?;
+        if snapshot.visible.is_empty() {
+            return None;
+        }
         let listing = listing.into();
         // A grouped session opens on the frozen tree with its selection
         // on row 0 (the focused window's entry, its app's parent when
@@ -405,15 +419,19 @@ pub fn ring_step(
         // linear step past the active window's rows. Flat sessions keep
         // the eligible-list ring, no tree. The frozen window set (the
         // query's narrow domain) is the eligible list in both shapes.
-        let eligible =
-            switcher::eligible(&snapshot.toplevels, &snapshot.workspaces, active, listing);
+        let eligible = switcher::eligible(
+            &snapshot.toplevels,
+            &snapshot.workspaces,
+            &snapshot.visible,
+            listing,
+        );
         let (handles, tree) = if grouping {
             (
                 Vec::new(), // grouped selections live on the tree, not a ring
                 Some(switcher::Grouping::new(
                     &snapshot.toplevels,
                     &snapshot.workspaces,
-                    active,
+                    &snapshot.visible,
                     listing,
                 )),
             )
@@ -422,7 +440,7 @@ pub fn ring_step(
         };
         *open = Some(Switch {
             ring: switcher::Ring::new(handles),
-            workspace: active,
+            workspace: snapshot.primary()?,
             // Filled in by the serve loop beside the width floor the
             // moment this session opens: see the field's note.
             workspace_label: String::new(),
@@ -538,8 +556,15 @@ pub fn session_step(
     }
     // A new same-app session: anchor, narrow, and hold the two-window
     // floor: one window of the app is nothing to cycle.
-    let active = snapshot.active?;
-    let app = switcher::app_anchor(&snapshot.toplevels, &snapshot.workspaces, active, listing)?;
+    if snapshot.visible.is_empty() {
+        return None;
+    }
+    let app = switcher::app_anchor(
+        &snapshot.toplevels,
+        &snapshot.workspaces,
+        &snapshot.visible,
+        listing,
+    )?;
     let view = switcher::app_view(snapshot, &app, listing);
     if view.toplevels.len() < 2 {
         return None;
@@ -1432,15 +1457,15 @@ impl LiveSettings {
 }
 
 /// Listing for a session starting on this snapshot (minimized-listing,
-/// 2026-11-15): the active workspace's scope (name and
+/// 2026-11-15): the primary visible workspace's scope (name and
 /// coordinates-sorted position looked up in `settings`) beside the
 /// minimized flag from the same settings read, so one call resolves what
-/// the session freezes. Anything unresolvable (no active workspace, or
+/// the session freezes. Anything unresolvable (no visible workspace, or
 /// one missing from the workspace list) keeps the v1 default scope.
 fn resolve_scope(snapshot: &Snapshot, settings: &settings::Settings) -> Listing {
     Listing {
         scope: snapshot
-            .active
+            .primary()
             .and_then(|active| settings::active_workspace(&snapshot.workspaces, active))
             .map_or(Scope::CurrentWorkspace, |active| {
                 settings::scope_for(active, settings)
@@ -1461,14 +1486,14 @@ const WORKSPACE_MARK: &str = "# ";
 /// words, the synthesized "# Workspace N" when the name is itself
 /// just digits (COSMIC's numeric default) or the workspace is unnamed
 /// (N the 1-based position `index` rules count). Empty whenever the
-/// setting is off or the active workspace is unresolvable: no label,
+/// setting is off or the primary workspace is unresolvable: no label,
 /// the unchanged card.
 fn workspace_label(snapshot: &Snapshot, settings: &settings::Settings) -> String {
     if !settings.show_workspace {
         return String::new();
     }
     let Some(active) = snapshot
-        .active
+        .primary()
         .and_then(|active| settings::active_workspace(&snapshot.workspaces, active))
     else {
         return String::new();
@@ -2404,7 +2429,7 @@ fn show_selection(
                     })
                     .collect(),
                 workspaces: snapshot.workspaces.clone(),
-                active: snapshot.active,
+                visible: snapshot.visible.clone(),
             };
             // A matched selection is presence-guaranteed by refilter;
             // a dead one (closed between keystroke and rebuild) falls
@@ -2627,11 +2652,11 @@ mod tests {
         }
     }
 
-    fn snapshot(toplevels: Vec<Toplevel>, active: Option<u64>) -> Snapshot {
+    fn snapshot(toplevels: Vec<Toplevel>, workspace: Option<u64>) -> Snapshot {
         Snapshot {
             toplevels,
             workspaces: Vec::new(),
-            active: active.map(WorkspaceId),
+            visible: workspace.map(WorkspaceId).into_iter().collect(),
         }
     }
 
@@ -2695,7 +2720,7 @@ mod tests {
         assert!(stamped[1].last_activated > stamped[0].last_activated);
 
         // And the MRU order follows: window 2 sorts first.
-        let handles = switcher::eligible(&stamped, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let handles = switcher::eligible(&stamped, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert_eq!(handles, vec![Handle(2), Handle(1)]);
     }
 
@@ -5234,6 +5259,75 @@ mod tests {
     }
 
     #[test]
+    fn a_session_survives_another_workspace_becoming_visible() {
+        // One active workspace per output: a gesture opened while the
+        // keyboard sat on workspace 1 must not void when the compositor
+        // reports workspace 2 as another output's active workspace.
+        let snap = snapshot(
+            vec![
+                toplevel(1, &[1], State::ACTIVATED, 30),
+                toplevel(2, &[1], State::default(), 20),
+            ],
+            Some(1),
+        );
+        let mut two_displays = snap.clone();
+        two_displays.visible = vec![WorkspaceId(2), WorkspaceId(1)];
+        let mut open = None;
+        ring_step(
+            &mut open,
+            &snap,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        let open = open.expect("session opened");
+        assert!(!snap.visible.contains(&WorkspaceId(2)));
+        assert!(session_holds(&open, &two_displays));
+    }
+
+    #[test]
+    fn a_session_commits_a_window_on_any_visible_workspace() {
+        // The keyboard sits on workspace 1, but workspace 2 is the other
+        // display's active workspace: its window is on the card and a
+        // commit reaches it.
+        let mut snap = snapshot(
+            vec![
+                toplevel(1, &[1], State::ACTIVATED, 30),
+                toplevel(2, &[2], State::default(), 20),
+            ],
+            Some(1),
+        );
+        snap.visible = vec![WorkspaceId(1), WorkspaceId(2)];
+        let mut open = None;
+        let selected = ring_step(
+            &mut open,
+            &snap,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        let open = open.expect("session opened");
+        assert_eq!(selected, Some(Handle(2)));
+        assert_eq!(commit_target(&open, &snap), Some(Handle(2)));
+    }
+
+    #[test]
     fn resolve_scope_applies_settings_for_the_active_workspace() {
         let snap = Snapshot {
             toplevels: Vec::new(),
@@ -5242,7 +5336,7 @@ mod tests {
                 name: "browse".to_owned(),
                 coordinates: vec![0, 0],
             }],
-            active: Some(WorkspaceId(1)),
+            visible: vec![WorkspaceId(1)],
         };
         let not_isolated = crate::settings::Settings {
             theme: crate::ui::ThemeSetting::Auto,
@@ -5273,7 +5367,7 @@ mod tests {
         let unknown = Snapshot {
             toplevels: Vec::new(),
             workspaces: Vec::new(),
-            active: Some(WorkspaceId(9)),
+            visible: vec![WorkspaceId(9)],
         };
         assert_eq!(
             resolve_scope(&unknown, &not_isolated).scope,
@@ -5300,14 +5394,14 @@ mod tests {
                     coordinates: vec![0, 1],
                 },
             ],
-            active: Some(WorkspaceId(2)),
+            visible: vec![WorkspaceId(2)],
         }
     }
 
     #[test]
     fn the_workspace_label_names_the_active_workspace() {
         let mut snap = labeled_snapshot();
-        snap.active = Some(WorkspaceId(1));
+        snap.visible = vec![WorkspaceId(1)];
         let settings = crate::settings::Settings {
             show_workspace: true,
             ..crate::settings::Settings::default()
@@ -5323,7 +5417,7 @@ mod tests {
         // both faces already paint.
         let mut snap = labeled_snapshot();
         snap.workspaces[0].name = "3".to_owned();
-        snap.active = Some(WorkspaceId(1));
+        snap.visible = vec![WorkspaceId(1)];
         let settings = crate::settings::Settings {
             show_workspace: true,
             ..crate::settings::Settings::default()
@@ -5356,7 +5450,7 @@ mod tests {
     #[test]
     fn the_workspace_label_is_empty_without_an_active_workspace() {
         let mut snap = labeled_snapshot();
-        snap.active = None;
+        snap.visible.clear();
         let settings = crate::settings::Settings {
             show_workspace: true,
             ..crate::settings::Settings::default()

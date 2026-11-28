@@ -993,7 +993,7 @@ mod tests {
         let snap = Snapshot {
             toplevels: vec![toplevel],
             workspaces: Vec::new(),
-            active: Some(switcher::WorkspaceId(1)),
+            visible: vec![switcher::WorkspaceId(1)],
         };
 
         let model = overlay_model(

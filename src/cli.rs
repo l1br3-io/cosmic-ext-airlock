@@ -25,7 +25,7 @@ pub enum Command {
     QuickToggle,
     /// Take over (or with `--uninstall`, restore) the Alt+Tab keybind.
     Install { uninstall: bool },
-    /// Debug: print toplevels, workspaces, and the active workspace.
+    /// Debug: print toplevels, workspaces, and the active (visible) workspaces.
     List,
     /// Print the binary name and version.
     Version,
@@ -105,7 +105,7 @@ commands:
   show-all-windows-previous   cycle backwards through every window on every workspace
   quick-toggle                switch to the previous window without the overlay
   install [--uninstall]       take over (or restore) the Alt+Tab keybind
-  list                        print toplevels, workspaces, and the active workspace
+  list                        print toplevels, workspaces, and the active (visible) workspaces
   --version                   print the binary name and version
 "
 }

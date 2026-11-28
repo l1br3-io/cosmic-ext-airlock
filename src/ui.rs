@@ -1833,7 +1833,7 @@ pub fn band_window(len: usize, sel: usize, tiles: usize, prev: Option<Viewport>)
 /// One list, one budget: window per [`visible_window`], a continuation
 /// row replacing the outermost slot at each truncated edge, and the
 /// model reports the window it computed for the session to carry next.
-/// Returns `None` when there is nothing to show: no active workspace,
+/// Returns `None` when there is nothing to show: no visible workspace,
 /// no eligible windows, or a selection that is not in the eligible set.
 // Nine render inputs: the text backend joined the seam beside the
 // windowing and the shape profile (the geometry follow's note).
@@ -1849,8 +1849,15 @@ pub fn overlay_model(
     windowing: Windowing,
     mut text: TextBackend<'_>,
 ) -> Option<OverlayModel> {
-    let active = snapshot.active?;
-    let entries = switcher::eligible(&snapshot.toplevels, &snapshot.workspaces, active, listing);
+    if snapshot.visible.is_empty() {
+        return None;
+    }
+    let entries = switcher::eligible(
+        &snapshot.toplevels,
+        &snapshot.workspaces,
+        &snapshot.visible,
+        listing,
+    );
     if entries.is_empty() {
         return None;
     }
@@ -1911,8 +1918,15 @@ pub fn overlay_model_horizontal(
     banding: Banding,
     mut text: TextBackend<'_>,
 ) -> Option<OverlayModel> {
-    let active = snapshot.active?;
-    let entries = switcher::eligible(&snapshot.toplevels, &snapshot.workspaces, active, listing);
+    if snapshot.visible.is_empty() {
+        return None;
+    }
+    let entries = switcher::eligible(
+        &snapshot.toplevels,
+        &snapshot.workspaces,
+        &snapshot.visible,
+        listing,
+    );
     if entries.is_empty() {
         return None;
     }
@@ -4613,11 +4627,11 @@ mod tests {
         }
     }
 
-    fn snapshot(toplevels: Vec<switcher::Toplevel>, active: Option<u64>) -> Snapshot {
+    fn snapshot(toplevels: Vec<switcher::Toplevel>, workspace: Option<u64>) -> Snapshot {
         Snapshot {
             toplevels,
             workspaces: Vec::new(),
-            active: active.map(switcher::WorkspaceId),
+            visible: workspace.map(switcher::WorkspaceId).into_iter().collect(),
         }
     }
 
@@ -5117,7 +5131,7 @@ mod tests {
         Snapshot {
             toplevels: (1..=15).map(|n| entry(n, n)).collect(),
             workspaces: Default::default(),
-            active: Some(switcher::WorkspaceId(1)),
+            visible: vec![switcher::WorkspaceId(1)],
         }
     }
 
@@ -6455,7 +6469,7 @@ mod tests {
                     coordinates: vec![2],
                 },
             ],
-            active: Some(switcher::WorkspaceId(1)),
+            visible: vec![switcher::WorkspaceId(1)],
         }
     }
 
@@ -7400,7 +7414,7 @@ mod tests {
         let tree = crate::switcher::Grouping::new(
             &snap.toplevels,
             &snap.workspaces,
-            snap.active.expect("fixture has an active workspace"),
+            &snap.visible,
             Scope::CurrentWorkspace,
         );
         let expanded: std::collections::HashSet<String> =
@@ -7615,7 +7629,7 @@ mod tests {
         let tree = crate::switcher::Grouping::new(
             &snap.toplevels,
             &snap.workspaces,
-            snap.active.expect("fixture has an active workspace"),
+            &snap.visible,
             Scope::CurrentWorkspace,
         );
         let expanded: std::collections::HashSet<String> = ["app.a", "app.b"]
@@ -11062,7 +11076,7 @@ mod tests {
         let tree = crate::switcher::Grouping::new(
             &snap.toplevels,
             &snap.workspaces,
-            snap.active.expect("fixture has an active workspace"),
+            &snap.visible,
             Scope::CurrentWorkspace,
         );
         overlay_model_grouped_horizontal(
@@ -11132,14 +11146,14 @@ mod tests {
                 },
             ],
             workspaces: Vec::new(),
-            active: Some(switcher::WorkspaceId(1)),
+            visible: vec![switcher::WorkspaceId(1)],
         };
         // The flag-on tree: P-a with live a1 then parked a2, and b's
         // parked-only window as a leaf: rows [P(1), C(1), C(2), L(3)].
         let tree = switcher::Grouping::new(
             &snap.toplevels,
             &snap.workspaces,
-            snap.active.expect("fixture has an active workspace"),
+            &snap.visible,
             switcher::Listing {
                 scope: Scope::CurrentWorkspace,
                 minimized: true,

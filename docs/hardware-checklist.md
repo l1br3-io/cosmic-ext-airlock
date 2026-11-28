@@ -13,7 +13,7 @@ binary.
 ## 1. State layer
 
 - [ ] `airlock list` prints every toplevel with title, app id, state flags,
-      and workspace set, and names the active workspace
+      and workspace set, and names the active (visible) workspaces
 - [ ] Output matches what the dock/overview shows for the same windows
 
 ## 2. Terminal cycling and isolation

@@ -62,13 +62,31 @@ pub struct Workspace {
 pub struct Snapshot {
     pub toplevels: Vec<Toplevel>,
     pub workspaces: Vec<Workspace>,
-    pub active: Option<WorkspaceId>,
+    /// Every workspace currently visible on some output, in compositor
+    /// order; empty when the compositor marks none active.
+    ///
+    /// COSMIC runs one active workspace per output under "workspaces per
+    /// display" and one per output *set* under "workspaces span
+    /// displays", so this routinely holds more than one id (the spanning
+    /// mode's sets carry a copy of each workspace, one per output). The
+    /// switcher treats the whole set as "here": a window counts as
+    /// visible when it sits on any of them.
+    pub visible: Vec<WorkspaceId>,
+}
+
+impl Snapshot {
+    /// The primary workspace: the first visible one. Settings rules and
+    /// the card's workspace label resolve against it; `None` when nothing
+    /// is visible.
+    pub fn primary(&self) -> Option<WorkspaceId> {
+        self.visible.first().copied()
+    }
 }
 
 /// Which windows the switcher lists when invoked on a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
-    /// Only windows visible on the invoking workspace (sticky included):
+    /// Only windows visible on a currently shown workspace (sticky included):
     /// the v1 behavior and the default for workspaces without a setting.
     #[default]
     CurrentWorkspace,
@@ -127,14 +145,15 @@ fn workspace_positions(workspaces: &[Workspace]) -> HashMap<WorkspaceId, usize> 
 /// The workspace-major sort key of one toplevel: `(tier, workspace
 /// position, minimized rank, Reverse(last_activated))`, ascending.
 ///
-/// Tier 0 is the invoking workspace: members and sticky alike (sticky is
-/// visible on every workspace, so it is part of this one by the same rule
+/// Tier 0 is "visible now": membership in any of `visible` (the invoking
+/// workspace on a single output) and sticky alike (sticky is visible on
+/// every workspace, so it is part of this one by the same rule
 /// `Scope::CurrentWorkspace` applies). Tier 1 is membership in some listed
 /// workspace, keyed by the earliest such workspace's position (2026-11-14
-/// decision 5: a window on several workspaces groups by the invoking
-/// workspace if it is a member, else by its earliest member in workspace
-/// order). Tier 2 is membership empty or entirely unlisted: not part of
-/// the workspace, always at the bottom. The minimized rank
+/// decision 5: a window on several workspaces groups by a visible one if
+/// it is a member, else by its earliest member in workspace order). Tier 2
+/// is membership empty or entirely unlisted: not part of the workspace,
+/// always at the bottom. The minimized rank
 /// (minimized-listing, 2026-11-15) is 0 live / 1 parked, one rank
 /// between workspace position and MRU: each group runs its live windows'
 /// MRU, then that group's parked MRU. MRU is the tiebreak everywhere, so
@@ -145,10 +164,12 @@ fn workspace_positions(workspaces: &[Workspace]) -> HashMap<WorkspaceId, usize> 
 fn group_key(
     toplevel: &Toplevel,
     positions: &HashMap<WorkspaceId, usize>,
-    active: WorkspaceId,
+    visible: &[WorkspaceId],
 ) -> (u8, usize, u8, std::cmp::Reverse<u64>) {
     let parked = u8::from(toplevel.state.contains(State::MINIMIZED));
-    if toplevel.state.contains(State::STICKY) || toplevel.workspaces.contains(&active) {
+    if toplevel.state.contains(State::STICKY)
+        || visible.iter().any(|id| toplevel.workspaces.contains(id))
+    {
         (0, 0, parked, std::cmp::Reverse(toplevel.last_activated))
     } else {
         toplevel
@@ -170,10 +191,11 @@ fn group_key(
     }
 }
 
-/// Windows eligible for switching on `active` under `listing`'s scope:
-/// visible there for [`Scope::CurrentWorkspace`] (sticky counts; it is
-/// visible on every workspace per zcosmic_toplevel_info_v1), or anywhere
-/// at all for [`Scope::All`]. Minimized (parked) windows list only when
+/// Windows eligible for switching on the visible workspaces under
+/// `listing`'s scope: visible on any of `visible` for
+/// [`Scope::CurrentWorkspace`] (sticky counts; it is visible on every
+/// workspace per zcosmic_toplevel_info_v1), or anywhere at all for
+/// [`Scope::All`]. Minimized (parked) windows list only when
 /// `listing.minimized`: after each group's live ones, never instead of
 /// them.
 ///
@@ -181,7 +203,7 @@ fn group_key(
 /// ring, overlay, commit paths) treats it like any other. Under
 /// [`Scope::CurrentWorkspace`] that order is plain MRU (most recently
 /// activated first; ties keep snapshot order). Under [`Scope::All`] it is
-/// workspace-major (2026-11-14): the invoking workspace's windows first
+/// workspace-major (2026-11-14): the visible workspaces' windows first
 /// (sticky among them), the other workspaces in workspace order
 /// (coordinates sorted, id breaking ties: the `format_snapshot`
 /// convention), workspace-less windows last; MRU within each group's
@@ -189,61 +211,61 @@ fn group_key(
 pub fn eligible(
     toplevels: &[Toplevel],
     workspaces: &[Workspace],
-    active: WorkspaceId,
+    visible: &[WorkspaceId],
     listing: impl Into<Listing>,
 ) -> Vec<Handle> {
     let listing = listing.into();
     let positions = workspace_positions(workspaces);
     let mut matches: Vec<&Toplevel> = toplevels
         .iter()
-        .filter(|toplevel| is_switchable(toplevel, active, listing))
+        .filter(|toplevel| is_switchable(toplevel, visible, listing))
         .collect();
     // Stable sort: equal keys keep snapshot order, the existing
     // convention.
-    matches.sort_by_key(|toplevel| group_key(toplevel, &positions, active));
+    matches.sort_by_key(|toplevel| group_key(toplevel, &positions, visible));
     matches
         .into_iter()
         .map(|toplevel| toplevel.handle)
         .collect()
 }
 
-/// Whether one toplevel can be switched to on `active` under `listing`:
+/// Whether one toplevel can be switched to on `visible` under `listing`:
 /// not minimized unless `listing.minimized` admits parked windows, and (
-/// for [`Scope::CurrentWorkspace`]) visible there, directly or by being
-/// sticky. The per-window half of [`eligible`], reused by the daemon to
-/// re-validate a selection against live state mid-gesture.
+/// for [`Scope::CurrentWorkspace`]) visible on one of them, directly or by
+/// being sticky. The per-window half of [`eligible`], reused by the daemon
+/// to re-validate a selection against live state mid-gesture.
 pub fn is_switchable(
     toplevel: &Toplevel,
-    active: WorkspaceId,
+    visible: &[WorkspaceId],
     listing: impl Into<Listing>,
 ) -> bool {
     let listing = listing.into();
     (!toplevel.state.contains(State::MINIMIZED) || listing.minimized)
         && match listing.scope {
             Scope::CurrentWorkspace => {
-                toplevel.state.contains(State::STICKY) || toplevel.workspaces.contains(&active)
+                toplevel.state.contains(State::STICKY)
+                    || visible.iter().any(|id| toplevel.workspaces.contains(id))
             }
             Scope::All => true,
         }
 }
 
 /// Whether `handle` names a window that can be switched to right now:
-/// present in `snapshot` and [`is_switchable`] on the active workspace
-/// under `listing`. A missing active workspace switches to nothing under
-/// every scope.
+/// present in `snapshot` and [`is_switchable`] on a visible workspace
+/// under `listing`. No visible workspace switches to nothing under every
+/// scope.
 pub fn switchable(snapshot: &Snapshot, handle: Handle, listing: impl Into<Listing>) -> bool {
     let listing = listing.into();
-    let Some(active) = snapshot.active else {
+    if snapshot.visible.is_empty() {
         return false;
-    };
-    snapshot
-        .toplevels
-        .iter()
-        .any(|toplevel| toplevel.handle == handle && is_switchable(toplevel, active, listing))
+    }
+    snapshot.toplevels.iter().any(|toplevel| {
+        toplevel.handle == handle && is_switchable(toplevel, &snapshot.visible, listing)
+    })
 }
 
-/// The app a same-app session on `active` under `listing` anchors to: the
-/// app_id of the frontmost window of [`eligible`]'s order: the invoking
+/// The app a same-app session on `visible` under `listing` anchors to: the
+/// app_id of the frontmost window of [`eligible`]'s order: a visible
 /// workspace's front under [`Scope::All`] (2026-11-14: here outranks
 /// recent), the MRU front under [`Scope::CurrentWorkspace`]. An empty
 /// app_id never anchors (windows the compositor cannot attribute never
@@ -252,11 +274,11 @@ pub fn switchable(snapshot: &Snapshot, handle: Handle, listing: impl Into<Listin
 pub fn app_anchor(
     toplevels: &[Toplevel],
     workspaces: &[Workspace],
-    active: WorkspaceId,
+    visible: &[WorkspaceId],
     listing: impl Into<Listing>,
 ) -> Option<String> {
     let listing = listing.into();
-    eligible(toplevels, workspaces, active, listing)
+    eligible(toplevels, workspaces, visible, listing)
         .iter()
         .find_map(|handle| {
             toplevels
@@ -267,7 +289,8 @@ pub fn app_anchor(
 }
 
 /// A same-app session's view of `snapshot`: the toplevels [`eligible`]
-/// would list on the active workspace under `listing`, narrowed to `app`.
+/// would list on the visible workspaces under `listing`, narrowed to
+/// `app`.
 ///
 /// The result is an ordinary snapshot, so the ring, overlay, and commit
 /// paths treat it like any other. Order follows [`eligible`] exactly
@@ -275,27 +298,32 @@ pub fn app_anchor(
 /// like an empty app_id, groups nothing.
 pub fn app_view(snapshot: &Snapshot, app: &str, listing: impl Into<Listing>) -> Snapshot {
     let listing = listing.into();
-    let Some(active) = snapshot.active else {
+    if snapshot.visible.is_empty() {
         return Snapshot {
             toplevels: Vec::new(),
             workspaces: snapshot.workspaces.clone(),
-            active: None,
+            visible: Vec::new(),
         };
-    };
-    let toplevels = eligible(&snapshot.toplevels, &snapshot.workspaces, active, listing)
-        .iter()
-        .filter_map(|handle| {
-            snapshot
-                .toplevels
-                .iter()
-                .find(|t| t.handle == *handle && !t.app_id.is_empty() && t.app_id == app)
-                .cloned()
-        })
-        .collect();
+    }
+    let toplevels = eligible(
+        &snapshot.toplevels,
+        &snapshot.workspaces,
+        &snapshot.visible,
+        listing,
+    )
+    .iter()
+    .filter_map(|handle| {
+        snapshot
+            .toplevels
+            .iter()
+            .find(|t| t.handle == *handle && !t.app_id.is_empty() && t.app_id == app)
+            .cloned()
+    })
+    .collect();
     Snapshot {
         toplevels,
         workspaces: snapshot.workspaces.clone(),
-        active: snapshot.active,
+        visible: snapshot.visible.clone(),
     }
 }
 
@@ -454,16 +482,16 @@ pub struct Grouping {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl Grouping {
-    /// Partitions [`eligible`]'s list on `active` under `listing` (over
+    /// Partitions [`eligible`]'s list on `visible` under `listing` (over
     /// `workspaces`, workspace-major under [`Scope::All`]) into the grouped
     /// row sequence.
     pub fn new(
         toplevels: &[Toplevel],
         workspaces: &[Workspace],
-        active: WorkspaceId,
+        visible: &[WorkspaceId],
         listing: impl Into<Listing>,
     ) -> Self {
-        let handles = eligible(toplevels, workspaces, active, listing);
+        let handles = eligible(toplevels, workspaces, visible, listing);
         // App of each eligible handle, parallel to `handles`; empty for
         // windows the compositor cannot attribute.
         let apps: Vec<String> = handles
@@ -651,7 +679,7 @@ mod tests {
             toplevel(2, &[2], State::default(), 0),
             toplevel(3, &[3], State::default(), 0),
         ];
-        let handles = eligible(&toplevels, &[], WorkspaceId(2), Scope::CurrentWorkspace);
+        let handles = eligible(&toplevels, &[], &[WorkspaceId(2)], Scope::CurrentWorkspace);
         assert_eq!(handles, vec![Handle(2)]);
     }
 
@@ -661,7 +689,7 @@ mod tests {
             toplevel(1, &[1, 2, 3], State::default(), 0),
             toplevel(2, &[1], State::default(), 0),
         ];
-        let handles = eligible(&toplevels, &[], WorkspaceId(3), Scope::CurrentWorkspace);
+        let handles = eligible(&toplevels, &[], &[WorkspaceId(3)], Scope::CurrentWorkspace);
         assert_eq!(handles, vec![Handle(1)]);
     }
 
@@ -670,7 +698,7 @@ mod tests {
         // Sticky windows are visible everywhere, even if the compositor does
         // not list every workspace in their workspace set.
         let toplevels = vec![toplevel(1, &[1], State::STICKY, 0)];
-        let handles = eligible(&toplevels, &[], WorkspaceId(4), Scope::CurrentWorkspace);
+        let handles = eligible(&toplevels, &[], &[WorkspaceId(4)], Scope::CurrentWorkspace);
         assert_eq!(handles, vec![Handle(1)]);
     }
 
@@ -680,7 +708,7 @@ mod tests {
             toplevel(1, &[1], State::MINIMIZED, 0),
             toplevel(2, &[1], State::default(), 0),
         ];
-        let handles = eligible(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let handles = eligible(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert_eq!(handles, vec![Handle(2)]);
     }
 
@@ -691,7 +719,7 @@ mod tests {
             toplevel(2, &[1], State::default(), 30),
             toplevel(3, &[1], State::default(), 20),
         ];
-        let handles = eligible(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let handles = eligible(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert_eq!(handles, vec![Handle(2), Handle(3), Handle(1)]);
     }
 
@@ -701,14 +729,108 @@ mod tests {
             toplevel(1, &[1], State::default(), 7),
             toplevel(2, &[1], State::default(), 7),
         ];
-        let handles = eligible(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let handles = eligible(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert_eq!(handles, vec![Handle(1), Handle(2)]);
     }
 
     #[test]
     fn eligible_on_no_matching_toplevels_is_empty() {
         let toplevels = vec![toplevel(1, &[2], State::default(), 0)];
-        assert!(eligible(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace).is_empty());
+        assert!(eligible(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace).is_empty());
+    }
+
+    #[test]
+    fn eligible_lists_windows_from_every_visible_workspace() {
+        // COSMIC marks one workspace active per output, so a gesture with
+        // the keyboard on either display must offer both displays'
+        // windows: the union of the visible workspaces, MRU within.
+        let toplevels = vec![
+            toplevel(1, &[1], State::default(), 10),
+            toplevel(2, &[2], State::default(), 30),
+            toplevel(3, &[3], State::default(), 20),
+        ];
+        let handles = eligible(
+            &toplevels,
+            &[],
+            &[WorkspaceId(1), WorkspaceId(2)],
+            Scope::CurrentWorkspace,
+        );
+        // Workspace 3 has no active output: still excluded.
+        assert_eq!(handles, vec![Handle(2), Handle(1)]);
+    }
+
+    #[test]
+    fn eligible_orders_multi_display_windows_by_mru_not_display() {
+        // No per-workspace tier splits the visible set: all visible
+        // windows are "here", so recency alone orders them.
+        let toplevels = vec![
+            toplevel(1, &[2], State::default(), 10),
+            toplevel(2, &[1], State::default(), 20),
+        ];
+        let handles = eligible(
+            &toplevels,
+            &[],
+            &[WorkspaceId(1), WorkspaceId(2)],
+            Scope::CurrentWorkspace,
+        );
+        assert_eq!(handles, vec![Handle(2), Handle(1)]);
+    }
+
+    #[test]
+    fn switchable_accepts_windows_on_any_visible_workspace() {
+        let snapshot = Snapshot {
+            toplevels: vec![
+                toplevel(1, &[1], State::default(), 10),
+                toplevel(2, &[2], State::default(), 20),
+                toplevel(3, &[3], State::default(), 30),
+            ],
+            workspaces: Vec::new(),
+            visible: vec![WorkspaceId(1), WorkspaceId(2)],
+        };
+        assert!(switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
+        assert!(switchable(&snapshot, Handle(2), Scope::CurrentWorkspace));
+        assert!(!switchable(&snapshot, Handle(3), Scope::CurrentWorkspace));
+    }
+
+    #[test]
+    fn no_visible_workspace_switches_to_nothing() {
+        // An empty visible set is the old "no active workspace" state:
+        // CurrentWorkspace lists nothing even though every window has a
+        // workspace.
+        let toplevels = vec![toplevel(1, &[1], State::default(), 10)];
+        assert!(eligible(&toplevels, &[], &[], Scope::CurrentWorkspace).is_empty());
+        let snapshot = Snapshot {
+            toplevels,
+            workspaces: Vec::new(),
+            visible: Vec::new(),
+        };
+        assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
+        assert_eq!(snapshot.primary(), None);
+    }
+
+    #[test]
+    fn all_scope_fronts_every_visible_workspace() {
+        // Under All the workspaces' windows lead, workspace-major after
+        // the visible front: with two visible workspaces (one per
+        // output) both front, MRU within, and only then the hidden
+        // workspace follows in workspace order.
+        let workspaces = vec![
+            workspace(1, &[0, 0]),
+            workspace(2, &[1, 0]),
+            workspace(3, &[2, 0]),
+        ];
+        let toplevels = vec![
+            toplevel(1, &[3], State::default(), 90),
+            toplevel(2, &[2], State::default(), 30),
+            toplevel(3, &[1], State::default(), 20),
+        ];
+        let handles = eligible(
+            &toplevels,
+            &workspaces,
+            &[WorkspaceId(1), WorkspaceId(2)],
+            Scope::All,
+        );
+        assert_eq!(handles, vec![Handle(2), Handle(3), Handle(1)]);
     }
 
     #[test]
@@ -746,7 +868,7 @@ mod tests {
             toplevel(10, &[], State::default(), 45),
             toplevel(11, &[99], State::default(), 55),
         ];
-        let handles = eligible(&toplevels, &workspaces, WorkspaceId(2), Scope::All);
+        let handles = eligible(&toplevels, &workspaces, &[WorkspaceId(2)], Scope::All);
         assert_eq!(
             handles,
             vec![
@@ -779,7 +901,7 @@ mod tests {
             toplevel(1, &[1], State::default(), 7),
             toplevel(2, &[2], State::default(), 7),
         ];
-        let handles = eligible(&toplevels, &workspaces, WorkspaceId(1), Scope::All);
+        let handles = eligible(&toplevels, &workspaces, &[WorkspaceId(1)], Scope::All);
         assert_eq!(handles, vec![Handle(1), Handle(2)]);
     }
 
@@ -792,7 +914,7 @@ mod tests {
             toplevel(1, &[5], State::default(), 10),
             toplevel(2, &[4], State::default(), 5),
         ];
-        let handles = eligible(&toplevels, &workspaces, WorkspaceId(9), Scope::All);
+        let handles = eligible(&toplevels, &workspaces, &[WorkspaceId(9)], Scope::All);
         // Workspace 4 sorts before 5 despite the snapshot listing 5
         // first, so window 2's group leads.
         assert_eq!(handles, vec![Handle(2), Handle(1)]);
@@ -804,7 +926,7 @@ mod tests {
             toplevel(1, &[2], State::MINIMIZED, 30),
             toplevel(2, &[1], State::default(), 10),
         ];
-        let handles = eligible(&toplevels, &[], WorkspaceId(1), Scope::All);
+        let handles = eligible(&toplevels, &[], &[WorkspaceId(1)], Scope::All);
         assert_eq!(handles, vec![Handle(2)]);
     }
 
@@ -831,7 +953,7 @@ mod tests {
             scope: Scope::CurrentWorkspace,
             minimized: true,
         };
-        let handles = eligible(&toplevels, &[], WorkspaceId(1), listing);
+        let handles = eligible(&toplevels, &[], &[WorkspaceId(1)], listing);
         assert_eq!(
             handles,
             vec![Handle(2), Handle(1), Handle(5), Handle(3), Handle(4)]
@@ -856,7 +978,7 @@ mod tests {
             scope: Scope::All,
             minimized: true,
         };
-        let handles = eligible(&toplevels, &workspaces, WorkspaceId(9), listing);
+        let handles = eligible(&toplevels, &workspaces, &[WorkspaceId(9)], listing);
         assert_eq!(
             handles,
             vec![Handle(1), Handle(2), Handle(3), Handle(4), Handle(5)]
@@ -876,7 +998,7 @@ mod tests {
             scope: Scope::All,
             minimized: true,
         };
-        let handles = eligible(&toplevels, &[], WorkspaceId(1), listing);
+        let handles = eligible(&toplevels, &[], &[WorkspaceId(1)], listing);
         assert_eq!(handles, vec![Handle(3), Handle(1), Handle(2)]);
     }
 
@@ -892,7 +1014,7 @@ mod tests {
             scope: Scope::CurrentWorkspace,
             minimized: true,
         };
-        let handles = eligible(&toplevels, &[], WorkspaceId(1), listing);
+        let handles = eligible(&toplevels, &[], &[WorkspaceId(1)], listing);
         assert_eq!(handles, vec![Handle(1), Handle(2)]);
     }
 
@@ -904,15 +1026,15 @@ mod tests {
             scope: Scope::CurrentWorkspace,
             minimized: true,
         };
-        assert!(is_switchable(&parked_member, WorkspaceId(1), on));
+        assert!(is_switchable(&parked_member, &[WorkspaceId(1)], on));
         // Membership is the listing's other half and stays untouched:
         // parked elsewhere never switches here, flag or not.
-        assert!(!is_switchable(&parked_elsewhere, WorkspaceId(1), on));
+        assert!(!is_switchable(&parked_elsewhere, &[WorkspaceId(1)], on));
         // A bare scope is the flag-off listing: the conversion every
         // existing Scope caller inherits keeps the rejection.
         assert!(!is_switchable(
             &parked_member,
-            WorkspaceId(1),
+            &[WorkspaceId(1)],
             Scope::CurrentWorkspace
         ));
     }
@@ -938,7 +1060,7 @@ mod tests {
             app_window(2, "browser", &[1], State::default(), 20),
         ];
         assert_eq!(
-            app_anchor(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace),
+            app_anchor(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace),
             Some("editor".to_string())
         );
     }
@@ -952,7 +1074,7 @@ mod tests {
             app_window(2, "editor", &[1], State::default(), 20),
         ];
         assert_eq!(
-            app_anchor(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace),
+            app_anchor(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace),
             Some("editor".to_string())
         );
     }
@@ -964,7 +1086,7 @@ mod tests {
             app_window(2, "", &[1], State::default(), 20),
         ];
         assert_eq!(
-            app_anchor(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace),
+            app_anchor(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace),
             None
         );
     }
@@ -982,12 +1104,12 @@ mod tests {
             app_window(3, "editor", &[1], State::default(), 20),
         ];
         assert_eq!(
-            app_anchor(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace),
+            app_anchor(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace),
             Some("editor".to_string())
         );
         let workspaces = vec![workspace(1, &[0, 0]), workspace(2, &[1, 0])];
         assert_eq!(
-            app_anchor(&toplevels, &workspaces, WorkspaceId(1), Scope::All),
+            app_anchor(&toplevels, &workspaces, &[WorkspaceId(1)], Scope::All),
             Some("editor".to_string())
         );
     }
@@ -1004,7 +1126,7 @@ mod tests {
                 app_window(5, "editor", &[2], State::default(), 10),
             ],
             workspaces: Vec::new(),
-            active: Some(WorkspaceId(1)),
+            visible: vec![WorkspaceId(1)],
         };
         let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
         let handles: Vec<Handle> = view.toplevels.iter().map(|t| t.handle).collect();
@@ -1021,7 +1143,7 @@ mod tests {
                 app_window(2, "editor", &[2], State::STICKY, 20),
             ],
             workspaces: Vec::new(),
-            active: Some(WorkspaceId(1)),
+            visible: vec![WorkspaceId(1)],
         };
         let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
         let handles: Vec<Handle> = view.toplevels.iter().map(|t| t.handle).collect();
@@ -1052,7 +1174,7 @@ mod tests {
                 workspace(2, &[1, 0]),
                 workspace(3, &[2, 0]),
             ],
-            active: Some(WorkspaceId(2)),
+            visible: vec![WorkspaceId(2)],
         };
         let view = app_view(&snapshot, "editor", Scope::All);
         let handles: Vec<Handle> = view.toplevels.iter().map(|t| t.handle).collect();
@@ -1075,7 +1197,7 @@ mod tests {
                 app_window(2, "browser", &[1], State::default(), 20),
             ],
             workspaces: Vec::new(),
-            active: Some(WorkspaceId(1)),
+            visible: vec![WorkspaceId(1)],
         };
         let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
         assert_eq!(view.toplevels.len(), 1);
@@ -1089,7 +1211,7 @@ mod tests {
                 app_window(2, "", &[1], State::default(), 20),
             ],
             workspaces: Vec::new(),
-            active: Some(WorkspaceId(1)),
+            visible: vec![WorkspaceId(1)],
         };
         // Even an empty anchor groups nothing.
         for app in ["editor", ""] {
@@ -1108,7 +1230,7 @@ mod tests {
         let snapshot = Snapshot {
             toplevels: vec![app_window(1, "editor", &[1], State::ACTIVATED, 30)],
             workspaces: Vec::new(),
-            active: None,
+            visible: Vec::new(),
         };
         let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
         assert!(view.toplevels.is_empty());
@@ -1268,12 +1390,12 @@ mod tests {
         let on_workspace = toplevel(1, &[1], State::default(), 0);
         assert!(is_switchable(
             &on_workspace,
-            WorkspaceId(1),
+            &[WorkspaceId(1)],
             Scope::CurrentWorkspace
         ));
         assert!(!is_switchable(
             &on_workspace,
-            WorkspaceId(2),
+            &[WorkspaceId(2)],
             Scope::CurrentWorkspace
         ));
     }
@@ -1283,7 +1405,7 @@ mod tests {
         let sticky = toplevel(1, &[1], State::STICKY, 0);
         assert!(is_switchable(
             &sticky,
-            WorkspaceId(9),
+            &[WorkspaceId(9)],
             Scope::CurrentWorkspace
         ));
     }
@@ -1293,7 +1415,7 @@ mod tests {
         let minimized = toplevel(1, &[1], State::MINIMIZED, 0);
         assert!(!is_switchable(
             &minimized,
-            WorkspaceId(1),
+            &[WorkspaceId(1)],
             Scope::CurrentWorkspace
         ));
     }
@@ -1307,7 +1429,7 @@ mod tests {
                 toplevel(3, &[1], State::MINIMIZED, 0),
             ],
             workspaces: Vec::new(),
-            active: Some(WorkspaceId(1)),
+            visible: vec![WorkspaceId(1)],
         };
         assert!(switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
         // Parked on another workspace.
@@ -1323,7 +1445,7 @@ mod tests {
         let snapshot = Snapshot {
             toplevels: vec![toplevel(1, &[1], State::default(), 0)],
             workspaces: Vec::new(),
-            active: None,
+            visible: Vec::new(),
         };
         assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
     }
@@ -1333,7 +1455,7 @@ mod tests {
         let snapshot = Snapshot {
             toplevels: vec![toplevel(1, &[2], State::default(), 0)],
             workspaces: Vec::new(),
-            active: Some(WorkspaceId(1)),
+            visible: vec![WorkspaceId(1)],
         };
         assert!(switchable(&snapshot, Handle(1), Scope::All));
         assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
@@ -1344,7 +1466,7 @@ mod tests {
         let snapshot = Snapshot {
             toplevels: vec![toplevel(1, &[1], State::default(), 0)],
             workspaces: Vec::new(),
-            active: None,
+            visible: Vec::new(),
         };
         assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
         assert!(!switchable(&snapshot, Handle(1), Scope::All));
@@ -1376,7 +1498,7 @@ mod tests {
             app_window(5, "a", &[1], State::default(), 10),
             app_window(6, "b", &[1], State::default(), 5),
         ];
-        let grouping = Grouping::new(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let grouping = Grouping::new(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert_eq!(
             shape(&grouping),
             vec![
@@ -1409,7 +1531,7 @@ mod tests {
         let grouping = Grouping::new(
             &toplevels,
             &[],
-            WorkspaceId(1),
+            &[WorkspaceId(1)],
             Listing {
                 scope: Scope::CurrentWorkspace,
                 minimized: true,
@@ -1438,7 +1560,7 @@ mod tests {
             app_window(3, "a", &[1], State::default(), 20),
             app_window(4, "", &[1], State::default(), 10),
         ];
-        let grouping = Grouping::new(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let grouping = Grouping::new(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert_eq!(
             shape(&grouping),
             vec![
@@ -1459,7 +1581,7 @@ mod tests {
             app_window(1, "a", &[1], State::ACTIVATED, 30),
             app_window(2, "solo", &[1], State::default(), 20),
         ];
-        let grouping = Grouping::new(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let grouping = Grouping::new(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert_eq!(
             shape(&grouping),
             vec![(RowKind::Leaf, Handle(1)), (RowKind::Leaf, Handle(2))]
@@ -1476,7 +1598,7 @@ mod tests {
             app_window(2, "b", &[1], State::default(), 25),
             app_window(3, "b", &[1], State::default(), 20),
         ];
-        let grouping = Grouping::new(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let grouping = Grouping::new(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         let parent = &grouping.rows()[1];
         assert_eq!(parent.kind, RowKind::Parent);
         assert_eq!(parent.handle, Handle(2));
@@ -1492,7 +1614,7 @@ mod tests {
             app_window(2, "a", &[1], State::default(), 7),
             app_window(3, "a", &[1], State::default(), 7),
         ];
-        let grouping = Grouping::new(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let grouping = Grouping::new(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert_eq!(
             shape(&grouping),
             vec![
@@ -1532,7 +1654,7 @@ mod tests {
             workspace(2, &[1, 0]),
             workspace(3, &[2, 0]),
         ];
-        let grouping = Grouping::new(&toplevels, &workspaces, WorkspaceId(2), Scope::All);
+        let grouping = Grouping::new(&toplevels, &workspaces, &[WorkspaceId(2)], Scope::All);
         // Grouped order: 1, 5 (workspace 2, MRU), 3, 4, 6 (workspace 1),
         // 7 (workspace 3); first appearances a, b, then c's leaf. Each
         // app's children follow in that same order: a's run 1, 3, 4
@@ -1563,13 +1685,13 @@ mod tests {
             app_window(2, "a", &[2], State::default(), 20),
             app_window(3, "b", &[2], State::default(), 25),
         ];
-        let confined = Grouping::new(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let confined = Grouping::new(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert_eq!(shape(&confined), vec![(RowKind::Leaf, Handle(1))]);
         // All-scope grouped: a1 fronts from the invoking workspace, then
         // workspace 2's pair MRU within (b before a2); first appearance
         // a then b.
         let workspaces = vec![workspace(1, &[0, 0]), workspace(2, &[1, 0])];
-        let everywhere = Grouping::new(&toplevels, &workspaces, WorkspaceId(1), Scope::All);
+        let everywhere = Grouping::new(&toplevels, &workspaces, &[WorkspaceId(1)], Scope::All);
         assert_eq!(
             shape(&everywhere),
             vec![
@@ -1584,7 +1706,7 @@ mod tests {
     #[test]
     fn grouped_on_an_empty_eligible_list_is_empty() {
         let toplevels = vec![app_window(1, "a", &[2], State::default(), 30)];
-        let grouping = Grouping::new(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let grouping = Grouping::new(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert!(grouping.rows().is_empty());
     }
 
@@ -1599,7 +1721,7 @@ mod tests {
             app_window(5, "b", &[1], State::default(), 20),
             app_window(6, "c", &[1], State::default(), 10),
         ];
-        Grouping::new(&toplevels, &[], WorkspaceId(1), Scope::CurrentWorkspace)
+        Grouping::new(&toplevels, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace)
     }
 
     #[test]
@@ -1633,7 +1755,7 @@ mod tests {
 
     #[test]
     fn walks_on_an_empty_grouping_are_none() {
-        let grouping = Grouping::new(&[], &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let grouping = Grouping::new(&[], &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert_eq!(grouping.parent_of(0), None);
     }
 }
