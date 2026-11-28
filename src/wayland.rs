@@ -218,6 +218,23 @@ pub fn output_label(outputs: &[Output], id: OutputId) -> String {
     }
 }
 
+/// The ` on <label>` suffix a workspace line carries: every monitor the
+/// workspace is on, sorted by id and joined with `+`, or nothing when it
+/// is on no known monitor.
+fn workspace_outputs_suffix(outputs: &[Output], ids: &HashSet<OutputId>) -> String {
+    if ids.is_empty() {
+        return String::new();
+    }
+    let mut ids: Vec<OutputId> = ids.iter().copied().collect();
+    ids.sort_unstable();
+    let labels = ids
+        .iter()
+        .map(|id| output_label(outputs, *id))
+        .collect::<Vec<_>>()
+        .join("+");
+    format!(" on {labels}")
+}
+
 /// The toolkit's facts about one monitor, trimmed to what a snapshot
 /// carries. Built at the translation boundary only.
 struct OutputFacts {
@@ -261,27 +278,33 @@ pub fn format_snapshot(snapshot: &Snapshot) -> String {
     match snapshot.visible.as_slice() {
         [] => out.push_str("active workspace: none\n"),
         [only] => {
-            let name = workspaces
-                .iter()
-                .find(|workspace| workspace.id == *only)
+            let workspace = workspaces.iter().find(|workspace| workspace.id == *only);
+            let name = workspace
                 .map(|workspace| workspace.name.as_str())
                 .unwrap_or("?");
-            out.push_str(&format!("active workspace: {} ({name})\n", only.0));
+            let suffix = workspace
+                .map(|workspace| workspace_outputs_suffix(&snapshot.outputs, &workspace.outputs))
+                .unwrap_or_default();
+            out.push_str(&format!("active workspace: {} ({name}){suffix}\n", only.0));
         }
         // One workspace per output: name them all, so a multi-monitor
         // listing can be read against the windows' workspace sets.
         visible => {
             out.push_str("active workspaces: ");
             for (index, id) in visible.iter().enumerate() {
-                let name = workspaces
-                    .iter()
-                    .find(|workspace| workspace.id == *id)
+                let workspace = workspaces.iter().find(|workspace| workspace.id == *id);
+                let name = workspace
                     .map(|workspace| workspace.name.as_str())
                     .unwrap_or("?");
+                let suffix = workspace
+                    .map(|workspace| {
+                        workspace_outputs_suffix(&snapshot.outputs, &workspace.outputs)
+                    })
+                    .unwrap_or_default();
                 if index > 0 {
                     out.push_str(", ");
                 }
-                out.push_str(&format!("{} ({name})", id.0));
+                out.push_str(&format!("{} ({name}){suffix}", id.0));
             }
             out.push('\n');
         }
@@ -314,8 +337,10 @@ pub fn format_snapshot(snapshot: &Snapshot) -> String {
     }
     for workspace in &workspaces {
         out.push_str(&format!(
-            "workspace {}: {}\n",
-            workspace.id.0, workspace.name
+            "workspace {}: {}{}\n",
+            workspace.id.0,
+            workspace.name,
+            workspace_outputs_suffix(&snapshot.outputs, &workspace.outputs),
         ));
     }
     for toplevel in &toplevels {
@@ -1640,6 +1665,23 @@ impl Session {
             plain_outputs.push(plain_output(id, facts));
         }
 
+        // Monitor sets per workspace: a group names its outputs and its
+        // member workspaces, so a workspace's set is the union of every
+        // group that lists it. Under "workspaces span displays" each
+        // monitor's copy names its own monitor, the distinction workspace
+        // resolution counts by.
+        let groups: Vec<(Vec<wl_output::WlOutput>, Vec<ExtWorkspaceHandleV1>)> = self
+            .app
+            .workspace_state
+            .workspace_groups()
+            .map(|group| {
+                (
+                    group.outputs.clone(),
+                    group.workspaces.iter().cloned().collect(),
+                )
+            })
+            .collect();
+
         // Clone the protocol state first: the identity maps mutate while
         // translating, and both borrow `app`.
         let workspaces: Vec<_> = self
@@ -1676,10 +1718,19 @@ impl Session {
             if state.contains(ExtWorkspaceState::Active) {
                 visible.push(id);
             }
+            let mut outputs = HashSet::new();
+            for (group_outputs, members) in &groups {
+                if members.contains(handle) {
+                    for output in group_outputs {
+                        outputs.insert(self.app.output_id(output));
+                    }
+                }
+            }
             plain_workspaces.push(Workspace {
                 id,
                 name: name.clone(),
                 coordinates: coordinates.clone(),
+                outputs,
             });
         }
 
@@ -2207,11 +2258,13 @@ mod tests {
                     id: WorkspaceId(2),
                     name: "Work".into(),
                     coordinates: vec![1, 0],
+                    outputs: HashSet::from([OutputId(2)]),
                 },
                 Workspace {
                     id: WorkspaceId(1),
                     name: "Home".into(),
                     coordinates: vec![0, 0],
+                    outputs: HashSet::from([OutputId(1), OutputId(2)]),
                 },
             ],
             visible: vec![WorkspaceId(2)],
@@ -2228,10 +2281,10 @@ mod tests {
         assert_eq!(
             text,
             concat!(
-                "active workspace: 2 (Work)\n",
+                "active workspace: 2 (Work) on HDMI-A-1\n",
                 "outputs: 1 DP-1 2560x1440 scale 2, 2 HDMI-A-1 1920x1080 scale 1\n",
-                "workspace 1: Home\n",
-                "workspace 2: Work\n",
+                "workspace 1: Home on DP-1+HDMI-A-1\n",
+                "workspace 2: Work on HDMI-A-1\n",
                 "toplevel 1: \"First\" app_id \"org.example.a\" state (minimized, sticky) workspaces (1, 2)\n",
                 "toplevel 2: \"Second\" app_id \"org.example.b\" state (activated) workspaces (2)\n",
             )
@@ -2246,9 +2299,30 @@ mod tests {
         snapshot.visible = vec![WorkspaceId(2), WorkspaceId(1)];
         let text = format_snapshot(&snapshot);
         assert!(
-            text.starts_with("active workspaces: 2 (Work), 1 (Home)\n"),
+            text.starts_with(
+                "active workspaces: 2 (Work) on HDMI-A-1, 1 (Home) on DP-1+HDMI-A-1\n"
+            ),
             "got {text:?}"
         );
+    }
+
+    #[test]
+    fn format_leaves_an_unmonitored_active_workspace_unsuffixed() {
+        let mut snapshot = sample_snapshot();
+        snapshot.workspaces[0].outputs.clear();
+        let text = format_snapshot(&snapshot);
+        assert!(
+            text.starts_with("active workspace: 2 (Work)\n"),
+            "got {text:?}"
+        );
+    }
+
+    #[test]
+    fn format_leaves_an_unmonitored_workspace_line_unsuffixed() {
+        let mut snapshot = sample_snapshot();
+        snapshot.workspaces[1].outputs.clear();
+        let text = format_snapshot(&snapshot);
+        assert!(text.contains("\nworkspace 1: Home\n"), "got {text:?}");
     }
 
     #[test]

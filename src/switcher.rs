@@ -71,6 +71,10 @@ pub struct Workspace {
     pub id: WorkspaceId,
     pub name: String,
     pub coordinates: Vec<u32>,
+    /// The monitors of the workspace's group: one under "workspaces per
+    /// display", and each display's own copy under "workspaces span
+    /// displays".
+    pub outputs: HashSet<OutputId>,
 }
 
 /// Point-in-time view of compositor state.
@@ -690,6 +694,7 @@ mod tests {
             id: WorkspaceId(id),
             name: format!("workspace {id}"),
             coordinates: coordinates.to_vec(),
+            outputs: HashSet::new(),
         }
     }
 

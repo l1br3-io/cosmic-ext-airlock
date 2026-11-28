@@ -4601,6 +4601,7 @@ const FONT: [[u8; 8]; 95] = [
 mod tests {
     use super::*;
     use crate::switcher::{self, Scope};
+    use std::collections::HashSet;
     use std::time::Instant;
 
     /// A snapshot builder; toplevels get consecutive MRU order by their
@@ -6464,11 +6465,13 @@ mod tests {
                     id: switcher::WorkspaceId(1),
                     name: "code".to_string(),
                     coordinates: vec![1],
+                    outputs: HashSet::new(),
                 },
                 switcher::Workspace {
                     id: switcher::WorkspaceId(2),
                     name: "web".to_string(),
                     coordinates: vec![2],
+                    outputs: HashSet::new(),
                 },
             ],
             outputs: Vec::new(),

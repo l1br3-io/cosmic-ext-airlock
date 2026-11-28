@@ -837,6 +837,8 @@ pub(crate) const CONFIG_SUBDIR: &str = "airlock-dev";
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     // --- Parse ---------------------------------------------------------
@@ -2291,16 +2293,19 @@ isolated = false
                 id: WorkspaceId(30),
                 name: String::new(),
                 coordinates: vec![2, 0],
+                outputs: HashSet::new(),
             },
             Workspace {
                 id: WorkspaceId(10),
                 name: "code".to_owned(),
                 coordinates: vec![0, 0],
+                outputs: HashSet::new(),
             },
             Workspace {
                 id: WorkspaceId(20),
                 name: String::new(),
                 coordinates: vec![1, 0],
+                outputs: HashSet::new(),
             },
         ];
         let first = active_workspace(&workspaces, WorkspaceId(10)).expect("known workspace");
@@ -2318,6 +2323,7 @@ isolated = false
             id: WorkspaceId(1),
             name: String::new(),
             coordinates: vec![0, 0],
+            outputs: HashSet::new(),
         }];
         assert_eq!(active_workspace(&workspaces, WorkspaceId(99)), None);
     }
