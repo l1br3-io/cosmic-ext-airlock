@@ -5,6 +5,13 @@ observe, not internal mechanics.
 
 ## [Unreleased]
 
+### Changed
+
+- **`airlock list` names your monitors.** It prints an `outputs:` line
+  with each monitor's name, logical size and scale, and every workspace
+  and window line now carries the monitor it is on, so a multi-monitor
+  report arrives with the evidence to read it.
+
 ### Fixed
 
 - **Multi-monitor: Alt+Tab lists every display's windows.** COSMIC marks
