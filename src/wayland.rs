@@ -218,21 +218,34 @@ pub fn output_label(outputs: &[Output], id: OutputId) -> String {
     }
 }
 
-/// The ` on <label>` suffix a workspace line carries: every monitor the
-/// workspace is on, sorted by id and joined with `+`, or nothing when it
-/// is on no known monitor.
-fn workspace_outputs_suffix(outputs: &[Output], ids: &HashSet<OutputId>) -> String {
-    if ids.is_empty() {
-        return String::new();
-    }
+/// The labels of `ids` in id order: the stable order every monitor list
+/// prints in, whatever order the compositor reported.
+fn output_labels(outputs: &[Output], ids: &HashSet<OutputId>) -> Vec<String> {
     let mut ids: Vec<OutputId> = ids.iter().copied().collect();
     ids.sort_unstable();
-    let labels = ids
-        .iter()
-        .map(|id| output_label(outputs, *id))
-        .collect::<Vec<_>>()
-        .join("+");
-    format!(" on {labels}")
+    ids.iter().map(|id| output_label(outputs, *id)).collect()
+}
+
+/// The ` on <label>` suffix a workspace line carries: every monitor the
+/// workspace is on, joined with `+`, or nothing when it is on no known
+/// monitor.
+fn workspace_outputs_suffix(outputs: &[Output], ids: &HashSet<OutputId>) -> String {
+    let labels = output_labels(outputs, ids);
+    if labels.is_empty() {
+        return String::new();
+    }
+    format!(" on {}", labels.join("+"))
+}
+
+/// The ` outputs (<label>, ...)` suffix a toplevel line carries: every
+/// monitor the window is on, or nothing when the compositor attributes
+/// none.
+fn toplevel_outputs_suffix(outputs: &[Output], ids: &HashSet<OutputId>) -> String {
+    let labels = output_labels(outputs, ids);
+    if labels.is_empty() {
+        return String::new();
+    }
+    format!(" outputs ({})", labels.join(", "))
 }
 
 /// The toolkit's facts about one monitor, trimmed to what a snapshot
@@ -352,12 +365,13 @@ pub fn format_snapshot(snapshot: &Snapshot) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!(
-            "toplevel {}: \"{}\" app_id \"{}\" state ({}) workspaces ({})\n",
+            "toplevel {}: \"{}\" app_id \"{}\" state ({}) workspaces ({}){}\n",
             toplevel.handle.0,
             toplevel.title,
             toplevel.app_id,
             state_names(toplevel.state).join(", "),
             ids,
+            toplevel_outputs_suffix(&snapshot.outputs, &toplevel.outputs),
         ));
     }
     out
@@ -1745,6 +1759,7 @@ impl Session {
                     info.app_id.clone(),
                     info.state.clone(),
                     info.workspace.clone(),
+                    info.output.clone(),
                     info.cosmic_toplevel.clone(),
                 )
             })
@@ -1759,12 +1774,16 @@ impl Session {
 
         self.activatable.clear();
         let mut plain_toplevels = Vec::with_capacity(toplevels.len());
-        for (foreign, title, app_id, state, workspaces, cosmic) in toplevels {
+        for (foreign, title, app_id, state, workspaces, window_outputs, cosmic) in toplevels {
             let Some(cosmic) = cosmic else { continue };
             let handle = self.app.toplevel_id(&foreign);
             let plain_workspaces = workspaces
                 .iter()
                 .map(|ws| self.app.workspace_id(ws))
+                .collect();
+            let window_outputs = window_outputs
+                .iter()
+                .map(|output| self.app.output_id(output))
                 .collect();
             self.activatable.insert(handle, cosmic);
             plain_toplevels.push(Toplevel {
@@ -1773,6 +1792,7 @@ impl Session {
                 app_id,
                 state: map_state(&state),
                 workspaces: plain_workspaces,
+                outputs: window_outputs,
                 // MRU ticks are daemon state, stamped on top later.
                 last_activated: 0,
             });
@@ -2233,6 +2253,41 @@ mod tests {
         assert!(text.contains("outputs: none\n"), "got {text:?}");
     }
 
+    #[test]
+    fn format_suffixes_a_toplevel_with_the_monitors_it_is_on() {
+        let text = format_snapshot(&sample_snapshot());
+        assert!(
+            text.contains(
+                "toplevel 1: \"First\" app_id \"org.example.a\" state (minimized, sticky) \
+                 workspaces (1, 2) outputs (DP-1, HDMI-A-1)\n"
+            ),
+            "got {text:?}"
+        );
+        assert!(
+            text.contains(
+                "toplevel 2: \"Second\" app_id \"org.example.b\" state (activated) \
+                 workspaces (2) outputs (HDMI-A-1)\n"
+            ),
+            "got {text:?}"
+        );
+    }
+
+    #[test]
+    fn format_omits_the_monitors_of_an_unattributed_toplevel() {
+        let mut snapshot = sample_snapshot();
+        snapshot.toplevels[0].outputs = HashSet::new();
+        snapshot.toplevels[1].outputs = HashSet::new();
+        let text = format_snapshot(&snapshot);
+        assert!(
+            !text.contains("outputs ()"),
+            "an empty monitor set prints no suffix: {text:?}"
+        );
+        assert!(
+            text.contains("workspaces (2)\n"),
+            "the workspaces set still ends the line: {text:?}"
+        );
+    }
+
     fn sample_snapshot() -> Snapshot {
         Snapshot {
             toplevels: vec![
@@ -2242,6 +2297,7 @@ mod tests {
                     app_id: "org.example.b".into(),
                     state: crate::switcher::State::ACTIVATED,
                     workspaces: HashSet::from([WorkspaceId(2)]),
+                    outputs: HashSet::from([OutputId(2)]),
                     last_activated: 0,
                 },
                 Toplevel {
@@ -2250,6 +2306,7 @@ mod tests {
                     app_id: "org.example.a".into(),
                     state: crate::switcher::State::MINIMIZED.union(crate::switcher::State::STICKY),
                     workspaces: HashSet::from([WorkspaceId(1), WorkspaceId(2)]),
+                    outputs: HashSet::from([OutputId(2), OutputId(1)]),
                     last_activated: 0,
                 },
             ],
@@ -2285,8 +2342,8 @@ mod tests {
                 "outputs: 1 DP-1 2560x1440 scale 2, 2 HDMI-A-1 1920x1080 scale 1\n",
                 "workspace 1: Home on DP-1+HDMI-A-1\n",
                 "workspace 2: Work on HDMI-A-1\n",
-                "toplevel 1: \"First\" app_id \"org.example.a\" state (minimized, sticky) workspaces (1, 2)\n",
-                "toplevel 2: \"Second\" app_id \"org.example.b\" state (activated) workspaces (2)\n",
+                "toplevel 1: \"First\" app_id \"org.example.a\" state (minimized, sticky) workspaces (1, 2) outputs (DP-1, HDMI-A-1)\n",
+                "toplevel 2: \"Second\" app_id \"org.example.b\" state (activated) workspaces (2) outputs (HDMI-A-1)\n",
             )
         );
     }

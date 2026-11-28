@@ -2669,6 +2669,7 @@ mod tests {
             app_id: format!("app.{handle}"),
             state,
             workspaces: workspaces.iter().copied().map(WorkspaceId).collect(),
+            outputs: HashSet::new(),
             last_activated,
         }
     }

@@ -4624,6 +4624,7 @@ mod tests {
                 .copied()
                 .map(switcher::WorkspaceId)
                 .collect(),
+            outputs: HashSet::new(),
             last_activated,
         }
     }
@@ -5127,6 +5128,7 @@ mod tests {
                 app_id: format!("app.{n}"),
                 state: switcher::State::default(),
                 workspaces: [switcher::WorkspaceId(1)].into(),
+                outputs: HashSet::new(),
                 last_activated: 100 - n,
             }
         }
@@ -11131,6 +11133,7 @@ mod tests {
                     app_id: "a".to_string(),
                     state: switcher::State::ACTIVATED,
                     workspaces: [1u64].iter().copied().map(switcher::WorkspaceId).collect(),
+                    outputs: HashSet::new(),
                     last_activated: 60,
                     ..switcher::Toplevel::default()
                 },
@@ -11140,6 +11143,7 @@ mod tests {
                     app_id: "a".to_string(),
                     state: switcher::State::MINIMIZED,
                     workspaces: [1u64].iter().copied().map(switcher::WorkspaceId).collect(),
+                    outputs: HashSet::new(),
                     last_activated: 50,
                 },
                 switcher::Toplevel {
@@ -11148,6 +11152,7 @@ mod tests {
                     app_id: "b".to_string(),
                     state: switcher::State::MINIMIZED,
                     workspaces: [1u64].iter().copied().map(switcher::WorkspaceId).collect(),
+                    outputs: HashSet::new(),
                     last_activated: 40,
                 },
             ],

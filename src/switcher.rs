@@ -61,6 +61,9 @@ pub struct Toplevel {
     /// Workspaces this toplevel is visible on; sticky toplevels are visible
     /// on all of them.
     pub workspaces: HashSet<WorkspaceId>,
+    /// The monitors the window is visible on, as the compositor reports
+    /// them.
+    pub outputs: HashSet<OutputId>,
     /// Daemon-maintained MRU tick; 0 until an activation is observed.
     pub last_activated: u64,
 }
@@ -683,6 +686,7 @@ mod tests {
             app_id: format!("app.{handle}"),
             state,
             workspaces: workspaces.iter().copied().map(WorkspaceId).collect(),
+            outputs: HashSet::new(),
             last_activated,
         }
     }
@@ -1278,6 +1282,7 @@ mod tests {
             app_id: app_id.to_string(),
             state: State::default(),
             workspaces: [1u64].iter().copied().map(WorkspaceId).collect(),
+            outputs: HashSet::new(),
             last_activated: 0,
         }
     }
