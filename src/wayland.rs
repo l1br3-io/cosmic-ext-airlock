@@ -183,18 +183,6 @@ pub fn map_state(states: &HashSet<CosmicState>) -> crate::switcher::State {
     mapped
 }
 
-/// Whether a toplevel's upper-left corner, as reported relative to one
-/// output, falls inside that output's logical bounds: the origin test
-/// that tells a window's own display from the others it spans.
-fn origin_on_output(
-    geometry: &cctk::toplevel_info::ToplevelGeometry,
-    size: Option<(i32, i32)>,
-) -> bool {
-    size.is_some_and(|(width, height)| {
-        (0..width).contains(&geometry.x) && (0..height).contains(&geometry.y)
-    })
-}
-
 /// Constants the monitors line prints through: named, so the shape is
 /// one place to read.
 const UNREPORTED_SIZE: &str = "?x?";
@@ -216,6 +204,67 @@ pub fn output_label(outputs: &[Output], id: OutputId) -> String {
         Some(name) => name.clone(),
         None => format!("{UNNAMED_OUTPUT} {}", id.0),
     }
+}
+
+/// The monitor the card opened on, and how that was learned: the one the
+/// compositor named for the surface (`wl_surface.enter`), else the first
+/// monitor in the snapshot, else none at all (the scale floor and the
+/// 1080p width then apply). One plain value carries the decision, so the
+/// open path, the daemon's frozen session and the log line all read the
+/// same answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayChoice {
+    /// The compositor named this monitor before anything was drawn.
+    Entered(OutputId),
+    /// No enter within [`ENTER_WAIT`]: the snapshot's first monitor.
+    First(OutputId),
+    /// No enter and no monitors: no output has been reported.
+    NoOutputs,
+}
+
+/// Picks the display from what the wait learned: an entered monitor wins
+/// even when the snapshot does not carry it (the surface is on it); the
+/// first monitor is the fallback; no monitors is its own answer.
+fn choose_display(entered: Option<OutputId>, first: Option<OutputId>) -> DisplayChoice {
+    match (entered, first) {
+        (Some(entered), _) => DisplayChoice::Entered(entered),
+        (None, Some(first)) => DisplayChoice::First(first),
+        (None, None) => DisplayChoice::NoOutputs,
+    }
+}
+
+impl DisplayChoice {
+    /// The one line the open logs: `overlay on DP-1 (enter)`,
+    /// `overlay on output 1 (fallback: no enter within 50 ms)`, or
+    /// `overlay on unknown monitor (fallback: no outputs)`. The wait
+    /// figure comes from [`ENTER_WAIT`].
+    pub fn log_line(&self, outputs: &[Output]) -> String {
+        match self {
+            Self::Entered(id) => format!("overlay on {} (enter)", output_label(outputs, *id)),
+            Self::First(id) => format!(
+                "overlay on {} (fallback: no enter within {} ms)",
+                output_label(outputs, *id),
+                ENTER_WAIT.as_millis()
+            ),
+            Self::NoOutputs => "overlay on unknown monitor (fallback: no outputs)".to_owned(),
+        }
+    }
+}
+
+/// The render scale for a reported output scale: `max(2, scale)`, so
+/// HiDPI outputs get native pixels instead of an upscaled blur, and a
+/// compositor's placeholder scale of 1 never draws below the floor.
+fn render_scale_from(output_scale: i32) -> u32 {
+    u32::try_from(output_scale)
+        .unwrap_or(1)
+        .max(RENDER_SCALE_FLOOR)
+}
+
+/// The logical width a monitor reported, when it is usable for sizing:
+/// positive and representable. `None` leaves the caller on its own
+/// fallback.
+fn logical_width_from(logical_size: Option<(i32, i32)>) -> Option<u32> {
+    logical_size.and_then(|(width, _)| u32::try_from(width).ok().filter(|width| *width > 0))
 }
 
 /// The labels of `ids` in id order: the stable order every monitor list
@@ -451,9 +500,6 @@ pub(crate) struct App {
     /// Alt+W is the grouped mode's → twin, so the letter only counts
     /// while the gesture's own modifier is held.
     alt_held: bool,
-    /// First output seen: the fallback host for the overlay, and the
-    /// placement source when no focused window names a display.
-    first_output: Option<wl_output::WlOutput>,
     overlay: Option<Overlay>,
     /// The daemon's text system, installed right after connect (one
     /// font scan at startup, OQ 1; `airlock list` never pays it: the
@@ -529,17 +575,15 @@ impl OutputHandler for App {
         &mut self.output_state
     }
 
-    // The first output is the placement fallback when no focused window
-    // names a display.
+    // Monitors are read from `OutputState` where they are needed: the
+    // first monitor is `outputs().next()`, one source with the
+    // snapshot's `outputs` list.
     fn new_output(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        output: wl_output::WlOutput,
+        _output: wl_output::WlOutput,
     ) {
-        if self.first_output.is_none() {
-            self.first_output = Some(output);
-        }
     }
 
     fn update_output(
@@ -554,11 +598,8 @@ impl OutputHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        output: wl_output::WlOutput,
+        _output: wl_output::WlOutput,
     ) {
-        if self.first_output.as_ref() == Some(&output) {
-            self.first_output = None;
-        }
     }
 }
 
@@ -973,15 +1014,26 @@ impl CompositorHandler for App {
     ) {
     }
 
+    // The compositor names the monitor it placed the overlay's surface
+    // on (display-placement, 2026-11-29): the one fact the open path
+    // waits for before it draws, since scale and width resolve from that
+    // monitor. Only the overlay's own surface is recorded.
     fn surface_enter(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        if let Some(overlay) = self.overlay.as_mut()
+            && overlay.wl_surface() == surface
+        {
+            overlay.output = Some(output.clone());
+        }
     }
 
+    // A layer surface belongs to one monitor and the card stays on it
+    // for the gesture (decision 7): a leave changes nothing.
     fn surface_leave(
         &mut self,
         _conn: &Connection,
@@ -1074,39 +1126,6 @@ impl cctk::wayland_client::Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for App
 }
 
 impl App {
-    /// The output the gesture was invoked on: the display holding the
-    /// focused window.
-    ///
-    /// COSMIC marks the focused window `Activated` (the seat's focused
-    /// or active output picks it), and a toplevel reports its geometry
-    /// relative to every output it is visible on: the entry whose origin
-    /// falls inside that output's logical bounds names the display the
-    /// window sits on. No activated toplevel (the empty desktop, or the
-    /// overlay itself holding the keyboard) falls back to the first
-    /// output.
-    fn invoking_output(&self) -> Option<wl_output::WlOutput> {
-        let mut fallback = None;
-        for info in self.toplevel_info_state.toplevels() {
-            if !info.state.contains(&CosmicState::Activated) {
-                continue;
-            }
-            for output in &info.output {
-                fallback.get_or_insert_with(|| output.clone());
-                let size = output
-                    .data::<OutputData>()
-                    .and_then(|data| data.with_output_info(|info| info.logical_size));
-                if info
-                    .geometry
-                    .get(output)
-                    .is_some_and(|geometry| origin_on_output(geometry, size))
-                {
-                    return Some(output.clone());
-                }
-            }
-        }
-        fallback.or_else(|| self.first_output.clone())
-    }
-
     /// Unmaps the overlay if one is up. Dropping the layer surface is the
     /// unmap: its `Drop` destroys the role object.
     pub(crate) fn overlay_hide(&mut self, reason: &str) {
@@ -1209,6 +1228,23 @@ pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// arrives with the first update.
 pub const PLACEHOLDER_SIZE: u32 = 1;
 
+/// How long a fresh open waits for the compositor to name the overlay's
+/// monitor (`wl_surface.enter`) before falling back to the first
+/// monitor. `enter` is one roundtrip behind the flush that maps the
+/// surface, so a healthy session never reaches the bound; a session that
+/// does is named in the open-time log line (`fallback: no enter within
+/// 50 ms`). Changing the value is a spec decision (SPEC-display-placement,
+/// open questions).
+pub const ENTER_WAIT: Duration = Duration::from_millis(50);
+
+/// The render scale floor: `max(RENDER_SCALE_FLOOR, output scale)`, so
+/// HiDPI outputs get native pixels instead of an upscaled blur. The floor
+/// comes from the 12-px era, when the 3/2 font scale needed scale ≥ 2 to
+/// keep every font pixel a whole number of device pixels; the re-pinned
+/// 1× font scale is whole-pixel exact at every scale, so nothing the font
+/// needs still pins it, kept unchanged pending the scale-1 hardware pass.
+pub const RENDER_SCALE_FLOOR: u32 = 2;
+
 /// A long-lived compositor connection with tracked toplevel/workspace state.
 ///
 /// All polling is non-blocking: [`Session::poll`] reads whatever is ready
@@ -1257,6 +1293,10 @@ pub struct Overlay {
     /// What the overlay shows; `None` between the bufferless commit and
     /// the first update, when there is nothing to draw or address.
     card: Option<Card>,
+    /// The monitor the compositor named for this surface
+    /// (`wl_surface.enter`); `None` until it does, and after an open
+    /// created with an explicit output that has not been confirmed yet.
+    output: Option<WlOutput>,
     /// Size granted by the compositor; `None` until the first configure.
     size: Option<(u32, u32)>,
     close_at: Instant,
@@ -1341,6 +1381,7 @@ impl Overlay {
             layer,
             pool: None,
             card: None,
+            output: None,
             size: None,
             close_at: now + ui::CLOSE_AFTER,
             hard_close_at: now + ui::HARD_CLOSE,
@@ -1598,7 +1639,6 @@ impl Session {
             shift_held: false,
             ctrl_held: false,
             alt_held: false,
-            first_output: None,
             overlay: None,
             text: crate::text::TextSystem::empty(),
             gesture_inputs: Vec::new(),
@@ -1896,51 +1936,130 @@ impl Session {
         Ok(true)
     }
 
-    /// The output the gesture opens on: the display holding the focused
-    /// window (see [`App::invoking_output`]), falling back to the first
-    /// output while nothing is focused.
-    pub fn invoking_output(&self) -> Option<wl_output::WlOutput> {
-        self.app.invoking_output()
+    /// Opens the overlay's surface: bufferless, at [`PLACEHOLDER_SIZE`],
+    /// and created with `output` as the monitor. `None` lets the
+    /// compositor place it itself, which on COSMIC means the monitor the
+    /// pointer is on; the open path passes `None` and reads the monitor
+    /// back through [`Session::await_display`]. An already-mapped overlay
+    /// is left alone, so a late surface (a seat that arrived mid-gesture,
+    /// or one the compositor dropped) is the only thing this creates.
+    ///
+    /// Without a seat there is no gesture to protect and no inhibitor to
+    /// take: the press keeps cycling focus blind, as before.
+    pub fn overlay_open(&mut self, output: Option<&WlOutput>) {
+        if self.app.overlay.is_some() {
+            return;
+        }
+        let Some(seat) = self.app.seat.clone() else {
+            eprintln!("airlock daemon: overlay skipped: no seat yet");
+            return;
+        };
+        let qh = self.queue.handle();
+        let overlay = Overlay::open(OverlayEnv {
+            compositor: &self.app.compositor,
+            layer_shell: &self.app.layer_shell,
+            shortcuts: &self.app.shortcuts_inhibit,
+            seat: &seat,
+            qh: &qh,
+            output,
+        });
+        eprintln!("airlock daemon: overlay surface opened");
+        self.app.overlay = Some(overlay);
+        let _ = self.conn.flush();
     }
 
-    /// The invoking output's logical width: what `columns = "auto"`
-    /// resolves its tile budget against (read once at open, frozen for
-    /// the session). A pure pass-through over the output's reported
-    /// logical size; `None` when no output has reported one (the caller
-    /// falls back to a 1080p width).
-    pub fn output_logical_width(&self) -> Option<u32> {
-        self.invoking_output()
+    /// Waits up to `wait` for the compositor to name the overlay's
+    /// monitor, and answers where the card opened.
+    ///
+    /// Returns the entered monitor as soon as it is recorded, and never
+    /// later than `wait`. Pays no wait at all when no surface is up (no
+    /// seat, or the open failed) or when the connection is gone: the
+    /// blind-cycling press and the dead socket both fall back at once.
+    pub fn await_display(&mut self, wait: Duration) -> DisplayChoice {
+        let entered = self.wait_for_enter(wait);
+        let first = self
+            .app
+            .output_state
+            .outputs()
+            .next()
+            .map(|output| self.app.output_id(&output));
+        choose_display(entered, first)
+    }
+
+    /// The monitor `wl_surface.enter` recorded for the overlay, polling
+    /// like [`Session::wait_until_settled`] up to `wait`.
+    fn wait_for_enter(&mut self, wait: Duration) -> Option<OutputId> {
+        self.app.overlay.as_ref()?;
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(output) = self.overlay_output() {
+                return Some(self.app.output_id(&output));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            if self.poll().is_err() {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The monitor the mapped overlay's surface is on, as the
+    /// compositor named it; `None` when no surface is mapped or it has
+    /// not been named yet.
+    pub fn overlay_output(&self) -> Option<WlOutput> {
+        self.app.overlay.as_ref()?.output.clone()
+    }
+
+    /// The monitor a [`DisplayChoice`] names, as the protocol proxy the
+    /// scale and width readers take. An entered monitor resolves through
+    /// the identity map, so the choice survives the surface that named it
+    /// (a re-opened surface lands on the same monitor); no monitors
+    /// yields `None` and the callers' own fallbacks.
+    pub fn display_output(&self, choice: DisplayChoice) -> Option<WlOutput> {
+        match choice {
+            DisplayChoice::Entered(id) | DisplayChoice::First(id) => self
+                .app
+                .output_ids
+                .iter()
+                .find_map(|(output, mapped)| (*mapped == id).then(|| output.clone())),
+            DisplayChoice::NoOutputs => None,
+        }
+    }
+
+    /// The logical width a monitor reported: what `columns = "auto"`
+    /// resolves its tile budget against and what a pixel `width` past it
+    /// clamps to. `None` when the monitor has reported none (the caller
+    /// falls back to a 1080p width). Resolved once at open, from the
+    /// monitor the card opened on, and frozen for the gesture.
+    pub fn output_logical_width_for(&self, output: Option<&WlOutput>) -> Option<u32> {
+        output
             .and_then(|output| {
                 output
                     .data::<OutputData>()
                     .and_then(|data| data.with_output_info(|info| info.logical_size))
             })
-            .and_then(|(width, _)| u32::try_from(width).ok().filter(|width| *width > 0))
+            .and_then(|size| logical_width_from(Some(size)))
     }
 
-    /// The render scale for the invoking output: `max(2, output scale)`,
-    /// so HiDPI outputs get native pixels instead of an upscaled blur.
-    /// The floor comes from the 12-px era, when the 3/2 font scale
-    /// needed scale ≥ 2 to keep every font pixel a whole number of
-    /// device pixels; the re-pinned 1× font scale is whole-pixel exact
-    /// at every scale, so nothing the font needs still pins it, kept
-    /// unchanged pending the scale-1 hardware pass. Read once at open
-    /// and frozen for the session: the overlay's own keyboard grab clears
-    /// the focused window's `activated` state, so a mid-gesture re-read
-    /// could fall back to a different display's scale.
-    pub fn render_scale(&self) -> u32 {
-        let output_scale = self
-            .invoking_output()
+    /// The render scale for a monitor: `max(2, output scale)`, so HiDPI
+    /// outputs get native pixels instead of an upscaled blur, and the
+    /// floor for no monitor at all. Read once at open, from the monitor
+    /// the card opened on, and frozen for the gesture: the monitor is
+    /// named once and the card cannot move afterwards.
+    pub fn render_scale_for(&self, output: Option<&WlOutput>) -> u32 {
+        output
             .and_then(|output| output.data::<OutputData>().map(|data| data.scale_factor()))
-            .unwrap_or(1);
-        u32::try_from(output_scale).unwrap_or(1).max(2)
+            .map_or(RENDER_SCALE_FLOOR, render_scale_from)
     }
 
-    /// Maps the switcher overlay with `model` in the card colors of
-    /// `palette` under the text `decision`, or refreshes it if it is
-    /// already up. Creation failures are logged, not fatal: a press
-    /// that cannot draw still cycles focus. `scale` is the session's
-    /// frozen render scale; a new surface opens on the invoking output.
+    /// Refreshes the mapped overlay with `model` in the card colors of
+    /// `palette` under the text `decision`, at the session's frozen
+    /// `scale`. Update-only: the surface is opened by
+    /// [`Session::overlay_open`] before anything is drawn, and a press
+    /// with no surface up draws nothing. A pool that cannot be created
+    /// drops the overlay, so the press keeps cycling focus.
     pub fn overlay_show(
         &mut self,
         model: OverlayModel,
@@ -1949,38 +2068,6 @@ impl Session {
         mode: ui::KeyMode,
         scale: u32,
     ) {
-        // The surface comes first, bufferless and model-less: it commits
-        // a placeholder so the compositor can place and name it, and the
-        // card arrives with the first update.
-        if self.app.overlay.is_none() {
-            // The inhibitor needs a seat; without one there is no gesture
-            // to protect either, so skip mapping entirely and keep cycling
-            // blind.
-            let Some(seat) = self.app.seat.clone() else {
-                eprintln!("airlock daemon: overlay skipped: no seat yet");
-                return;
-            };
-            let qh = self.queue.handle();
-            // Resolved at creation, before the surface exists: the layer's
-            // keyboard grab clears the focused window's activated state, so
-            // the invoking output is only readable until the map.
-            let output = self.invoking_output();
-            let overlay = Overlay::open(OverlayEnv {
-                compositor: &self.app.compositor,
-                layer_shell: &self.app.layer_shell,
-                shortcuts: &self.app.shortcuts_inhibit,
-                seat: &seat,
-                qh: &qh,
-                output: output.as_ref(),
-            });
-            eprintln!(
-                "airlock daemon: overlay mapped {}x{} ({} rows)",
-                model.width,
-                model.height,
-                model.rows.len()
-            );
-            self.app.overlay = Some(overlay);
-        }
         // The overlay and its text system are sibling fields: borrow
         // them together so a refresh draws through the decision it
         // freezes.
@@ -2146,46 +2233,6 @@ mod tests {
         let mapped = map_state(&HashSet::new());
         assert!(!mapped.contains(crate::switcher::State::MINIMIZED));
         assert!(!mapped.contains(crate::switcher::State::ACTIVATED));
-    }
-
-    #[test]
-    fn origin_on_output_accepts_points_inside_the_bounds() {
-        let geometry = |x, y| cctk::toplevel_info::ToplevelGeometry {
-            x,
-            y,
-            width: 100,
-            height: 100,
-        };
-        assert!(origin_on_output(&geometry(0, 0), Some((1920, 1080))));
-        assert!(origin_on_output(&geometry(1919, 1079), Some((1920, 1080))));
-    }
-
-    #[test]
-    fn origin_on_output_rejects_points_outside_the_bounds() {
-        // A window's origin relative to one output falls outside it when
-        // the window sits on another display: that output is not the
-        // window's own.
-        let geometry = |x, y| cctk::toplevel_info::ToplevelGeometry {
-            x,
-            y,
-            width: 100,
-            height: 100,
-        };
-        assert!(!origin_on_output(&geometry(-1, 0), Some((1920, 1080))));
-        assert!(!origin_on_output(&geometry(0, -1), Some((1920, 1080))));
-        assert!(!origin_on_output(&geometry(1920, 0), Some((1920, 1080))));
-        assert!(!origin_on_output(&geometry(0, 1080), Some((1920, 1080))));
-    }
-
-    #[test]
-    fn origin_on_output_without_a_reported_size_is_false() {
-        let geometry = cctk::toplevel_info::ToplevelGeometry {
-            x: 0,
-            y: 0,
-            width: 100,
-            height: 100,
-        };
-        assert!(!origin_on_output(&geometry, None));
     }
 
     fn monitor(
@@ -2432,5 +2479,95 @@ mod tests {
     fn format_reports_no_active_workspace() {
         let text = format_snapshot(&Snapshot::default());
         assert_eq!(text, "active workspace: none\noutputs: none\n");
+    }
+
+    #[test]
+    fn display_choice_keeps_the_monitor_the_compositor_named() {
+        assert_eq!(
+            choose_display(Some(OutputId(2)), Some(OutputId(1))),
+            DisplayChoice::Entered(OutputId(2))
+        );
+    }
+
+    #[test]
+    fn display_choice_falls_back_to_the_first_monitor() {
+        assert_eq!(
+            choose_display(None, Some(OutputId(1))),
+            DisplayChoice::First(OutputId(1))
+        );
+    }
+
+    #[test]
+    fn display_choice_reports_no_monitors() {
+        assert_eq!(choose_display(None, None), DisplayChoice::NoOutputs);
+    }
+
+    #[test]
+    fn display_choice_logs_the_entered_monitor() {
+        let outputs = vec![monitor(1, Some("DP-1"), Some((2560, 1440)), 2)];
+        assert_eq!(
+            DisplayChoice::Entered(OutputId(1)).log_line(&outputs),
+            "overlay on DP-1 (enter)"
+        );
+    }
+
+    #[test]
+    fn display_choice_logs_an_entered_monitor_the_snapshot_does_not_carry() {
+        // The surface is on a monitor the snapshot does not name: the
+        // enter still wins, and the label falls to `output_label`'s `?`.
+        assert_eq!(
+            DisplayChoice::Entered(OutputId(9)).log_line(&[]),
+            "overlay on ? (enter)"
+        );
+    }
+
+    #[test]
+    fn display_choice_logs_the_first_monitor_when_enter_never_comes() {
+        let outputs = vec![monitor(1, None, None, 1)];
+        assert_eq!(
+            DisplayChoice::First(OutputId(1)).log_line(&outputs),
+            "overlay on output 1 (fallback: no enter within 50 ms)"
+        );
+    }
+
+    #[test]
+    fn display_choice_logs_no_monitors() {
+        assert_eq!(
+            DisplayChoice::NoOutputs.log_line(&[]),
+            "overlay on unknown monitor (fallback: no outputs)"
+        );
+    }
+
+    #[test]
+    fn display_choice_waits_fifty_milliseconds_for_enter() {
+        // The line above pins the figure too; this names the bound the
+        // wait loop enforces (a spec decision, changed only by the owner).
+        assert_eq!(ENTER_WAIT, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn render_scale_floors_at_two() {
+        // The floor is `max(2, output scale)`: the 12-px era's whole-pixel
+        // requirement, kept unchanged pending the scale-1 hardware pass.
+        assert_eq!(render_scale_from(1), 2);
+        assert_eq!(render_scale_from(0), 2);
+        assert_eq!(render_scale_from(-1), 2);
+    }
+
+    #[test]
+    fn render_scale_keeps_a_hidpi_outputs_scale() {
+        assert_eq!(render_scale_from(3), 3);
+    }
+
+    #[test]
+    fn logical_width_takes_a_positive_reported_width() {
+        assert_eq!(logical_width_from(Some((2560, 1440))), Some(2560));
+    }
+
+    #[test]
+    fn logical_width_reports_none_without_a_usable_width() {
+        assert_eq!(logical_width_from(None), None);
+        assert_eq!(logical_width_from(Some((0, 1080))), None);
+        assert_eq!(logical_width_from(Some((-1920, 1080))), None);
     }
 }

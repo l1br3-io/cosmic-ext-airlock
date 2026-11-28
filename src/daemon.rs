@@ -147,26 +147,33 @@ pub struct Switch {
     /// the `columns` setting and frozen with the layout. Binds
     /// `layout = "horizontal"` only; the vertical card never reads it.
     columns: crate::ui::ColumnsSetting,
-    /// The `columns` setting resolved against the invoking output's
-    /// logical width, computed by the serve loop at open (the one
-    /// place that sees both) and frozen with everything else: an
-    /// output change mid-gesture never re-windows the open band.
+    /// The `columns` setting resolved against the card's monitor's
+    /// logical width, computed by the serve loop at open (the one place
+    /// that sees the monitor) and frozen with everything else: the
+    /// monitor is named once and the card cannot move, so no later
+    /// change re-windows the open band.
     tiles: usize,
     /// The `width`/`min-width` settings collapsed to one floor against
-    /// the invoking output's logical width, resolved by the serve loop
+    /// the card's monitor's logical width, resolved by the serve loop
     /// at open (a pixel count past the output clamps back to it, one
     /// diagnostic) and written onto the freshly built session right
     /// after `session_step` opens it; frozen with everything else.
     /// `None` sizes the card from content. Both layouts read it, and it
     /// only ever widens, never past the output, never below content.
     width_floor: Option<u32>,
-    /// The invoking output's render scale, frozen at open with the
-    /// width floor. The overlay's keyboard grab clears the focused
-    /// window's activated state, so the invoking output can only be
-    /// resolved before the map; every later repaint re-reads this value
-    /// instead of re-deriving it (a second display with a different
-    /// scale would otherwise repaint at the wrong density).
+    /// The card's monitor's render scale, frozen at open with the
+    /// width floor. The monitor is named once, at open, from the surface
+    /// the compositor placed (or the first monitor when it names none);
+    /// the card cannot move afterwards, so every repaint replays this
+    /// value instead of re-deriving it (a second display with a
+    /// different scale would otherwise repaint at the wrong density).
     scale: u32,
+    /// The monitor the card opened on and how it was chosen, frozen at
+    /// open beside the scale and the width floor. The serve loop writes
+    /// it (like `width_floor`, `ring_step` never sees the surface); a
+    /// surface the compositor drops mid-gesture is re-opened on this
+    /// monitor, so one gesture never moves between monitors.
+    display: Option<wayland::DisplayChoice>,
     /// The frozen tree a grouped plain session walks: the partition of
     /// the eligible list at open, kept so every grouped input (Tab's
     /// linear steps, →/←'s level walks, the card's rows) addresses one
@@ -463,10 +470,15 @@ pub fn ring_step(
             tiles,
             // Filled in by the serve loop the moment this session opens
             // (see the field's note); ring_step itself never sees the
-            // invoking output.
+            // monitor.
             width_floor: None,
-            // Same write, same reason: the open-time scale.
-            scale: 2,
+            // Filled in by the serve loop the moment this session opens
+            // (see the field's note): the monitor is named by the
+            // compositor, and ring_step never sees the surface.
+            display: None,
+            // Same write, same reason: the open-time scale, floored at
+            // the render floor until the monitor's own density lands.
+            scale: wayland::RENDER_SCALE_FLOOR,
             tree,
             tree_sel: 0,
             query: String::new(),
@@ -2140,31 +2152,56 @@ fn step_and_show(
 ) {
     // The card's width floor: an open session replays its frozen value
     // (rewritten below with the same one), a fresh open resolves it
-    // beside the tiles: the serve loop is the one place that sees the
-    // invoking output. The render scale freezes by the same rule: the
-    // overlay's own keyboard grab hides the focused window, so only the
-    // pre-map moment can name the invoking display. The workspace label
-    // freezes the same way: replayed frozen, derived fresh only at open.
+    // beside the tiles from the monitor the card opened on. The render
+    // scale and the monitor itself freeze by the same rule: the
+    // compositor names the monitor once, at open, and the card cannot
+    // move afterwards. The workspace label freezes the same way:
+    // replayed frozen, derived fresh only at open.
     let mut width_floor = open.as_ref().and_then(|session| session.width_floor);
-    let mut scale = open.as_ref().map_or(2, |session| session.scale);
+    let mut scale = open
+        .as_ref()
+        .map_or(wayland::RENDER_SCALE_FLOOR, |session| session.scale);
     let mut label = match open {
         Some(open) => open.workspace_label.clone(),
         None => String::new(),
     };
+    // The monitor the card opened on, replayed from the open session.
+    let mut display = open.as_ref().and_then(|session| session.display);
     let (listing, palette, profile, rows, grouping, layout, columns, tiles, text) = match open {
-        Some(open) => (
-            open.listing,
-            open.palette,
-            open.profile,
-            open.rows,
-            open.grouping,
-            open.layout,
-            open.columns,
-            open.tiles,
-            open.text.clone(),
-        ),
+        Some(open) => {
+            // A surface that is no longer mapped (the compositor dropped
+            // it, or the seat arrived after the blind open) is re-opened
+            // on the session's own monitor, never with no output: one
+            // gesture never changes monitor.
+            if let Some(choice) = display
+                && session.overlay_output().is_none()
+            {
+                let chosen = session.display_output(choice);
+                session.overlay_open(chosen.as_ref());
+            }
+            (
+                open.listing,
+                open.palette,
+                open.profile,
+                open.rows,
+                open.grouping,
+                open.layout,
+                open.columns,
+                open.tiles,
+                open.text.clone(),
+            )
+        }
         None => {
             settings.refresh();
+            // The surface comes first, bufferless, created with no output:
+            // the compositor places it on the monitor the pointer is on and
+            // names it on the first commit. Nothing draws until that name
+            // is in, because scale and width resolve from it.
+            session.overlay_open(None);
+            let choice = session.await_display(wayland::ENTER_WAIT);
+            eprintln!("airlock daemon: {}", choice.log_line(&snapshot.outputs));
+            display = Some(choice);
+            let chosen = session.display_output(choice);
             // `auto` asks the system once per open (two small file reads
             // at most), and pinned values never touch the disk at all; a
             // present `card`/`text` pair pins the card over every
@@ -2205,17 +2242,16 @@ fn step_and_show(
                 .with_text(crate::ui::TextProfile::new(settings.settings.font_size));
             let configured_rows = settings.settings.rows;
             let rows = crate::ui::effective_rows_rhythm(profile.rhythm, configured_rows);
-            // The band's budget resolves once, here: `auto` reads
-            // the invoking output's logical width (a 1080p
-            // fallback when no output has reported one) and
-            // freezes with the open.
+            // The band's budget resolves once, here: `auto` reads the
+            // chosen monitor's logical width (a 1080p fallback when it
+            // has reported none) and freezes with the open.
             let output_width = session
-                .output_logical_width()
+                .output_logical_width_for(chosen.as_ref())
                 .unwrap_or(crate::ui::FALLBACK_OUTPUT_WIDTH);
             let tiles = crate::ui::resolved_tiles(settings.settings.columns, output_width);
-            // The overlay's density, resolved from the same invoking
-            // output, before the card maps and steals the focus signal.
-            scale = session.render_scale();
+            // The overlay's density, resolved from the same monitor: the
+            // one the compositor placed the surface on.
+            scale = session.render_scale_for(chosen.as_ref());
             // The card's width floor resolves beside it, once (the pair
             // collapsing to one floor is `card_width_floor`'s, below).
             width_floor = card_width_floor(
@@ -2281,22 +2317,23 @@ fn step_and_show(
         expanded,
     );
     // The width floor freezes like the tiles: `ring_step` builds the
-    // fresh session without it (it never sees the invoking output), so
-    // the serve loop (the one place that sees both) writes the
-    // resolved floor onto it here. A mid-gesture step replays the
-    // frozen value above and this write is a no-op. The render scale
-    // and the workspace label ride the same write (W4): frozen at open,
-    // replayed as the same value every step after.
+    // fresh session without it (it never sees the surface), so the serve
+    // loop (the one place that does) writes the resolved floor onto it
+    // here. A mid-gesture step replays the frozen value above and this
+    // write is a no-op. The monitor, the render scale and the workspace
+    // label ride the same write (W4): named and frozen at open, replayed
+    // as the same value every step after.
     if let Some(session) = open.as_mut() {
         session.width_floor = width_floor;
         session.scale = scale;
+        session.display = display;
         session.workspace_label = label;
     }
     show_selection(session, gesture, open, snapshot, expanded, icons);
 }
 
 /// The session's card width floor: the `width`/`min-width` pair
-/// resolved against the invoking output's logical width, a pixel count
+/// resolved against the chosen monitor's logical width, a pixel count
 /// past the output clamped back to it, one diagnostic naming the key;
 /// a percentage is parser-guaranteed 100 at most, and the pair
 /// collapsing to the wider floor. `None` (both `auto`) sizes the card
@@ -2311,7 +2348,7 @@ fn card_width_floor(
         crate::ui::resolved_width(setting, output_width).map(|px| {
             if px > output_width {
                 eprintln!(
-                    "airlock daemon: {key} {px} clamps to the invoking output's {output_width}; the setting keeps its value"
+                    "airlock daemon: {key} {px} clamps to the card's monitor width {output_width}; the setting keeps its value"
                 );
                 output_width
             } else {
@@ -2381,10 +2418,11 @@ fn show_selection(
         .as_ref()
         .map_or_else(crate::ui::Palette::dark, |session| session.palette);
     // The density the card was opened at: frozen with the palette. A
-    // closed session never paints, so its fallback value is harmless.
+    // closed session never paints, so the render floor stands in for the
+    // monitor it never had.
     let scale = open
         .as_ref()
-        .map_or_else(|| session.render_scale(), |session| session.scale);
+        .map_or(wayland::RENDER_SCALE_FLOOR, |session| session.scale);
     // Icons rasterize at the side the shown card paints: the row's own
     // 32 for every vertical card, the tile's 48 for any horizontal card
     // (flat band or the grouped strip: both are tiles).
@@ -5197,7 +5235,8 @@ mod tests {
             columns: crate::ui::ColumnsSetting::Auto,
             tiles: TILES,
             width_floor: None,
-            scale: 2,
+            scale: crate::wayland::RENDER_SCALE_FLOOR,
+            display: None,
             tree: None,
             tree_sel: 0,
             query: String::new(),
@@ -6007,7 +6046,7 @@ mod tests {
 
     /// The tiles twin of the frozen-palette seam: the resolved budget
     /// is computed by the serve loop at open (the `columns` setting
-    /// against the invoking output's logical width) and frozen for the
+    /// against the card's monitor's logical width) and frozen for the
     /// session's life: an output change landing mid-gesture (here:
     /// the budget the next invocation would resolve) never re-windows
     /// the open band; the next press starts fresh against it.
