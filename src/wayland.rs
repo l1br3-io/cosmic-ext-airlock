@@ -234,6 +234,16 @@ fn choose_display(entered: Option<OutputId>, first: Option<OutputId>) -> Display
 }
 
 impl DisplayChoice {
+    /// The monitor this choice names, if any: the monitor the card was
+    /// placed on, entered or fallback; `None` when no output has been
+    /// reported.
+    pub fn output(self) -> Option<OutputId> {
+        match self {
+            Self::Entered(id) | Self::First(id) => Some(id),
+            Self::NoOutputs => None,
+        }
+    }
+
     /// The one line the open logs: `overlay on DP-1 (enter)`,
     /// `overlay on output 1 (fallback: no enter within 50 ms)`, or
     /// `overlay on unknown monitor (fallback: no outputs)`. The wait
@@ -2500,6 +2510,21 @@ mod tests {
     #[test]
     fn display_choice_reports_no_monitors() {
         assert_eq!(choose_display(None, None), DisplayChoice::NoOutputs);
+    }
+
+    #[test]
+    fn a_display_choice_names_its_monitor() {
+        // What the daemon resolves the workspace against (display-workspace,
+        // 2026-11-29): the monitor the choice carries, entered or fallback.
+        assert_eq!(
+            DisplayChoice::Entered(OutputId(2)).output(),
+            Some(OutputId(2))
+        );
+        assert_eq!(
+            DisplayChoice::First(OutputId(1)).output(),
+            Some(OutputId(1))
+        );
+        assert_eq!(DisplayChoice::NoOutputs.output(), None);
     }
 
     #[test]

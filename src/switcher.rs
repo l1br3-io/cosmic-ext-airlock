@@ -107,6 +107,23 @@ impl Snapshot {
     pub fn primary(&self) -> Option<WorkspaceId> {
         self.visible.first().copied()
     }
+
+    /// The primary workspace for a gesture invoked on `display`
+    /// (display-workspace, 2026-11-29): the first visible workspace shown
+    /// on that monitor. `None` monitor, a monitor the snapshot does not
+    /// know, or one showing none of the visible workspaces gives
+    /// [`Self::primary`], today's rule.
+    pub fn primary_on(&self, display: Option<OutputId>) -> Option<WorkspaceId> {
+        display
+            .and_then(|display| {
+                self.visible.iter().copied().find(|id| {
+                    self.workspaces.iter().any(|workspace| {
+                        workspace.id == *id && workspace.outputs.contains(&display)
+                    })
+                })
+            })
+            .or_else(|| self.primary())
+    }
 }
 
 /// Which windows the switcher lists when invoked on a workspace.
@@ -838,6 +855,64 @@ mod tests {
         };
         assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
         assert_eq!(snapshot.primary(), None);
+    }
+
+    /// A workspace on the given monitors, for the primary-on-monitor pins.
+    fn workspace_on(id: u64, monitors: &[u64]) -> Workspace {
+        Workspace {
+            id: WorkspaceId(id),
+            name: format!("workspace {id}"),
+            coordinates: vec![0, 0],
+            outputs: monitors.iter().copied().map(OutputId).collect(),
+        }
+    }
+
+    /// Monitor 1 shows workspace 1, monitor 2 shows workspace 2; the
+    /// visible order puts monitor 2's workspace first, so a per-monitor
+    /// pick is distinguishable from the first-visible fallback.
+    fn two_monitors() -> Snapshot {
+        Snapshot {
+            toplevels: Vec::new(),
+            workspaces: vec![workspace_on(1, &[1]), workspace_on(2, &[2])],
+            outputs: Vec::new(),
+            visible: vec![WorkspaceId(2), WorkspaceId(1)],
+        }
+    }
+
+    #[test]
+    fn primary_on_picks_the_visible_workspace_on_the_monitor() {
+        let snapshot = two_monitors();
+        assert_eq!(snapshot.primary_on(Some(OutputId(1))), Some(WorkspaceId(1)));
+        assert_eq!(snapshot.primary_on(Some(OutputId(2))), Some(WorkspaceId(2)));
+    }
+
+    #[test]
+    fn primary_on_without_a_known_monitor_falls_back_to_the_first_visible() {
+        let snapshot = two_monitors();
+        assert_eq!(snapshot.primary_on(None), Some(WorkspaceId(2)));
+        // A monitor the snapshot does not know.
+        assert_eq!(snapshot.primary_on(Some(OutputId(9))), Some(WorkspaceId(2)));
+    }
+
+    #[test]
+    fn primary_on_a_monitor_showing_no_visible_workspace_falls_back() {
+        // Monitor 2 carries a workspace, but not one that is visible: the
+        // first visible workspace, today's rule, answers.
+        let snapshot = Snapshot {
+            toplevels: Vec::new(),
+            workspaces: vec![workspace_on(1, &[1]), workspace_on(3, &[2])],
+            outputs: Vec::new(),
+            visible: vec![WorkspaceId(1)],
+        };
+        assert_eq!(snapshot.primary_on(Some(OutputId(2))), Some(WorkspaceId(1)));
+        // Nothing visible at all: no primary for anyone.
+        let none_visible = Snapshot {
+            toplevels: Vec::new(),
+            workspaces: vec![workspace_on(1, &[1])],
+            outputs: Vec::new(),
+            visible: Vec::new(),
+        };
+        assert_eq!(none_visible.primary_on(Some(OutputId(1))), None);
     }
 
     #[test]
