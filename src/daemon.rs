@@ -160,6 +160,13 @@ pub struct Switch {
     /// `None` sizes the card from content. Both layouts read it, and it
     /// only ever widens, never past the output, never below content.
     width_floor: Option<u32>,
+    /// The invoking output's render scale, frozen at open with the
+    /// width floor. The overlay's keyboard grab clears the focused
+    /// window's activated state, so the invoking output can only be
+    /// resolved before the map; every later repaint re-reads this value
+    /// instead of re-deriving it (a second display with a different
+    /// scale would otherwise repaint at the wrong density).
+    scale: u32,
     /// The frozen tree a grouped plain session walks: the partition of
     /// the eligible list at open, kept so every grouped input (Tab's
     /// linear steps, →/←'s level walks, the card's rows) addresses one
@@ -458,6 +465,8 @@ pub fn ring_step(
             // (see the field's note); ring_step itself never sees the
             // invoking output.
             width_floor: None,
+            // Same write, same reason: the open-time scale.
+            scale: 2,
             tree,
             tree_sel: 0,
             query: String::new(),
@@ -2132,9 +2141,12 @@ fn step_and_show(
     // The card's width floor: an open session replays its frozen value
     // (rewritten below with the same one), a fresh open resolves it
     // beside the tiles: the serve loop is the one place that sees the
-    // invoking output. The workspace label freezes by the same rule:
-    // replayed frozen, derived fresh only at open.
+    // invoking output. The render scale freezes by the same rule: the
+    // overlay's own keyboard grab hides the focused window, so only the
+    // pre-map moment can name the invoking display. The workspace label
+    // freezes the same way: replayed frozen, derived fresh only at open.
     let mut width_floor = open.as_ref().and_then(|session| session.width_floor);
+    let mut scale = open.as_ref().map_or(2, |session| session.scale);
     let mut label = match open {
         Some(open) => open.workspace_label.clone(),
         None => String::new(),
@@ -2201,6 +2213,9 @@ fn step_and_show(
                 .output_logical_width()
                 .unwrap_or(crate::ui::FALLBACK_OUTPUT_WIDTH);
             let tiles = crate::ui::resolved_tiles(settings.settings.columns, output_width);
+            // The overlay's density, resolved from the same invoking
+            // output, before the card maps and steals the focus signal.
+            scale = session.render_scale();
             // The card's width floor resolves beside it, once (the pair
             // collapsing to one floor is `card_width_floor`'s, below).
             width_floor = card_width_floor(
@@ -2269,11 +2284,12 @@ fn step_and_show(
     // fresh session without it (it never sees the invoking output), so
     // the serve loop (the one place that sees both) writes the
     // resolved floor onto it here. A mid-gesture step replays the
-    // frozen value above and this write is a no-op. The workspace
-    // label rides the same write (W4): frozen at open, replayed as the
-    // same string every step after.
+    // frozen value above and this write is a no-op. The render scale
+    // and the workspace label ride the same write (W4): frozen at open,
+    // replayed as the same value every step after.
     if let Some(session) = open.as_mut() {
         session.width_floor = width_floor;
+        session.scale = scale;
         session.workspace_label = label;
     }
     show_selection(session, gesture, open, snapshot, expanded, icons);
@@ -2364,7 +2380,11 @@ fn show_selection(
     let palette = open
         .as_ref()
         .map_or_else(crate::ui::Palette::dark, |session| session.palette);
-    let scale = session.render_scale();
+    // The density the card was opened at: frozen with the palette. A
+    // closed session never paints, so its fallback value is harmless.
+    let scale = open
+        .as_ref()
+        .map_or_else(|| session.render_scale(), |session| session.scale);
     // Icons rasterize at the side the shown card paints: the row's own
     // 32 for every vertical card, the tile's 48 for any horizontal card
     // (flat band or the grouped strip: both are tiles).
@@ -2612,7 +2632,7 @@ fn show_selection(
                 || crate::text::TextDecision::Bitmap,
                 |session| session.text.clone(),
             );
-            session.overlay_show(model, palette, text, mode)
+            session.overlay_show(model, palette, text, mode, scale)
         }
         None => {
             session.overlay_hide("nothing eligible");
@@ -5169,6 +5189,7 @@ mod tests {
             columns: crate::ui::ColumnsSetting::Auto,
             tiles: TILES,
             width_floor: None,
+            scale: 2,
             tree: None,
             tree_sel: 0,
             query: String::new(),

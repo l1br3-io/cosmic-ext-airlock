@@ -137,7 +137,9 @@ a generic window glyph. The card is a rounded rectangle with a
 hairline border, up to about 700 px wide at the largest text size, with
 the selected row highlighted. Text renders at the configured
 `font_size` (12 px by default) and stays sharp on HiDPI displays:
-the overlay renders at the output's scale. The `theme` setting picks
+the overlay renders at the output's scale, and it opens on the display
+holding the focused window, so a multi-monitor desktop shows it on the
+screen you are working on. The `theme` setting picks
 the card; `auto`, the default, follows the desktop's dark/light
 preference. See [settings.md](settings.md#theme).
 

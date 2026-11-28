@@ -183,6 +183,18 @@ pub fn map_state(states: &HashSet<CosmicState>) -> crate::switcher::State {
     mapped
 }
 
+/// Whether a toplevel's upper-left corner, as reported relative to one
+/// output, falls inside that output's logical bounds: the origin test
+/// that tells a window's own display from the others it spans.
+fn origin_on_output(
+    geometry: &cctk::toplevel_info::ToplevelGeometry,
+    size: Option<(i32, i32)>,
+) -> bool {
+    size.is_some_and(|(width, height)| {
+        (0..width).contains(&geometry.x) && (0..height).contains(&geometry.y)
+    })
+}
+
 /// Renders a snapshot as the stable, human-readable `airlock list` output.
 /// Workspaces are listed sorted by coordinates, toplevels by handle.
 pub fn format_snapshot(snapshot: &Snapshot) -> String {
@@ -302,7 +314,8 @@ pub(crate) struct App {
     /// Alt+W is the grouped mode's → twin, so the letter only counts
     /// while the gesture's own modifier is held.
     alt_held: bool,
-    /// First output seen; hosts the overlay surface.
+    /// First output seen: the fallback host for the overlay, and the
+    /// placement source when no focused window names a display.
     first_output: Option<wl_output::WlOutput>,
     overlay: Option<Overlay>,
     /// The daemon's text system, installed right after connect (one
@@ -370,7 +383,8 @@ impl OutputHandler for App {
         &mut self.output_state
     }
 
-    // The first output hosts the overlay; others are ignored.
+    // The first output is the placement fallback when no focused window
+    // names a display.
     fn new_output(
         &mut self,
         _conn: &Connection,
@@ -902,6 +916,39 @@ impl cctk::wayland_client::Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for App
 }
 
 impl App {
+    /// The output the gesture was invoked on: the display holding the
+    /// focused window.
+    ///
+    /// COSMIC marks the focused window `Activated` (the seat's focused
+    /// or active output picks it), and a toplevel reports its geometry
+    /// relative to every output it is visible on: the entry whose origin
+    /// falls inside that output's logical bounds names the display the
+    /// window sits on. No activated toplevel (the empty desktop, or the
+    /// overlay itself holding the keyboard) falls back to the first
+    /// output.
+    fn invoking_output(&self) -> Option<wl_output::WlOutput> {
+        let mut fallback = None;
+        for info in self.toplevel_info_state.toplevels() {
+            if !info.state.contains(&CosmicState::Activated) {
+                continue;
+            }
+            for output in &info.output {
+                fallback.get_or_insert_with(|| output.clone());
+                let size = output
+                    .data::<OutputData>()
+                    .and_then(|data| data.with_output_info(|info| info.logical_size));
+                if info
+                    .geometry
+                    .get(output)
+                    .is_some_and(|geometry| origin_on_output(geometry, size))
+                {
+                    return Some(output.clone());
+                }
+            }
+        }
+        fallback.or_else(|| self.first_output.clone())
+    }
+
     /// Unmaps the overlay if one is up. Dropping the layer surface is the
     /// unmap: its `Drop` destroys the role object.
     pub(crate) fn overlay_hide(&mut self, reason: &str) {
@@ -1596,37 +1643,42 @@ impl Session {
         Ok(true)
     }
 
-    /// The render scale for overlays hosted on the first output:
-    /// `max(2, output scale)`, so HiDPI outputs get native pixels
-    /// instead of an upscaled blur. The floor comes from the 12-px
-    /// era, when the 3/2 font scale needed scale ≥ 2 to keep every
-    /// font pixel a whole number of device pixels; the re-pinned 1×
-    /// font scale is whole-pixel exact at every scale, so nothing the
-    /// font needs still pins it, kept unchanged pending the scale-1
-    /// hardware pass. Re-read on every overlay build, so a
-    /// display-scale change applies from the next gesture session.
+    /// The output the gesture opens on: the display holding the focused
+    /// window (see [`App::invoking_output`]), falling back to the first
+    /// output while nothing is focused.
+    pub fn invoking_output(&self) -> Option<wl_output::WlOutput> {
+        self.app.invoking_output()
+    }
+
     /// The invoking output's logical width: what `columns = "auto"`
     /// resolves its tile budget against (read once at open, frozen for
-    /// the session). A pure pass-through over the first output's
-    /// reported logical size; `None` when no output has reported one
-    /// (the caller falls back to a 1080p width).
+    /// the session). A pure pass-through over the output's reported
+    /// logical size; `None` when no output has reported one (the caller
+    /// falls back to a 1080p width).
     pub fn output_logical_width(&self) -> Option<u32> {
-        self.app
-            .first_output
-            .as_ref()
-            .and_then(|output| output.data::<OutputData>())
-            .map(|data| data.with_output_info(|info| info.logical_size))
-            .and_then(|size| size)
+        self.invoking_output()
+            .and_then(|output| {
+                output
+                    .data::<OutputData>()
+                    .and_then(|data| data.with_output_info(|info| info.logical_size))
+            })
             .and_then(|(width, _)| u32::try_from(width).ok().filter(|width| *width > 0))
     }
 
+    /// The render scale for the invoking output: `max(2, output scale)`,
+    /// so HiDPI outputs get native pixels instead of an upscaled blur.
+    /// The floor comes from the 12-px era, when the 3/2 font scale
+    /// needed scale ≥ 2 to keep every font pixel a whole number of
+    /// device pixels; the re-pinned 1× font scale is whole-pixel exact
+    /// at every scale, so nothing the font needs still pins it, kept
+    /// unchanged pending the scale-1 hardware pass. Read once at open
+    /// and frozen for the session: the overlay's own keyboard grab clears
+    /// the focused window's `activated` state, so a mid-gesture re-read
+    /// could fall back to a different display's scale.
     pub fn render_scale(&self) -> u32 {
         let output_scale = self
-            .app
-            .first_output
-            .as_ref()
-            .and_then(|output| output.data::<OutputData>())
-            .map(|data| data.scale_factor())
+            .invoking_output()
+            .and_then(|output| output.data::<OutputData>().map(|data| data.scale_factor()))
             .unwrap_or(1);
         u32::try_from(output_scale).unwrap_or(1).max(2)
     }
@@ -1634,13 +1686,15 @@ impl Session {
     /// Maps the switcher overlay with `model` in the card colors of
     /// `palette` under the text `decision`, or refreshes it if it is
     /// already up. Creation failures are logged, not fatal: a press
-    /// that cannot draw still cycles focus.
+    /// that cannot draw still cycles focus. `scale` is the session's
+    /// frozen render scale; a new surface opens on the invoking output.
     pub fn overlay_show(
         &mut self,
         model: OverlayModel,
         palette: ui::Palette,
         text: crate::text::TextDecision,
         mode: ui::KeyMode,
+        scale: u32,
     ) {
         // The overlay and its text system are sibling fields: borrow
         // them together so a refresh draws through the decision it
@@ -1664,7 +1718,10 @@ impl Session {
             return;
         };
         let qh = self.queue.handle();
-        let scale = self.render_scale();
+        // Resolved at creation, before the surface exists: the layer's
+        // keyboard grab clears the focused window's activated state, so
+        // the invoking output is only readable until the map.
+        let output = self.invoking_output();
         let overlay = Overlay::new(
             model,
             palette,
@@ -1677,7 +1734,7 @@ impl Session {
                 shortcuts: &self.app.shortcuts_inhibit,
                 seat: &seat,
                 qh: &qh,
-                output: self.app.first_output.as_ref(),
+                output: output.as_ref(),
                 scale,
             },
         );
@@ -1835,6 +1892,46 @@ mod tests {
         let mapped = map_state(&HashSet::new());
         assert!(!mapped.contains(crate::switcher::State::MINIMIZED));
         assert!(!mapped.contains(crate::switcher::State::ACTIVATED));
+    }
+
+    #[test]
+    fn origin_on_output_accepts_points_inside_the_bounds() {
+        let geometry = |x, y| cctk::toplevel_info::ToplevelGeometry {
+            x,
+            y,
+            width: 100,
+            height: 100,
+        };
+        assert!(origin_on_output(&geometry(0, 0), Some((1920, 1080))));
+        assert!(origin_on_output(&geometry(1919, 1079), Some((1920, 1080))));
+    }
+
+    #[test]
+    fn origin_on_output_rejects_points_outside_the_bounds() {
+        // A window's origin relative to one output falls outside it when
+        // the window sits on another display: that output is not the
+        // window's own.
+        let geometry = |x, y| cctk::toplevel_info::ToplevelGeometry {
+            x,
+            y,
+            width: 100,
+            height: 100,
+        };
+        assert!(!origin_on_output(&geometry(-1, 0), Some((1920, 1080))));
+        assert!(!origin_on_output(&geometry(0, -1), Some((1920, 1080))));
+        assert!(!origin_on_output(&geometry(1920, 0), Some((1920, 1080))));
+        assert!(!origin_on_output(&geometry(0, 1080), Some((1920, 1080))));
+    }
+
+    #[test]
+    fn origin_on_output_without_a_reported_size_is_false() {
+        let geometry = cctk::toplevel_info::ToplevelGeometry {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        assert!(!origin_on_output(&geometry, None));
     }
 
     fn sample_snapshot() -> Snapshot {

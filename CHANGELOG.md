@@ -14,6 +14,11 @@ observe, not internal mechanics.
   display were missing from the card. The switcher now offers the
   windows of every workspace a display is currently showing, and
   `airlock list` names all of them.
+- **Multi-monitor: the card opens on the display you are using.** It
+  used to always open on the first output, whatever screen held the
+  focused window, and its size and density were read from that output
+  too. Both now follow the display holding the focused window, frozen
+  for the gesture.
 
 ## [0.4.6] — 2026-11-15
 
