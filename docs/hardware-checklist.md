@@ -12,8 +12,12 @@ binary.
 
 ## 1. State layer
 
-- [ ] `airlock list` prints every toplevel with title, app id, state flags,
-      and workspace set, and names the active (visible) workspaces
+- [ ] `airlock list` prints every monitor once with its logical size and
+      scale, every toplevel with title, app id, state flags, workspace set,
+      and the monitors it is on, and every workspace with its monitor,
+      naming the active (visible) workspaces
+- [ ] The `outputs:` line matches the real monitors: name, logical size and
+      scale as COSMIC's Displays settings show them
 - [ ] Output matches what the dock/overview shows for the same windows
 
 ## 2. Terminal cycling and isolation

@@ -25,7 +25,8 @@ pub enum Command {
     QuickToggle,
     /// Take over (or with `--uninstall`, restore) the Alt+Tab keybind.
     Install { uninstall: bool },
-    /// Debug: print toplevels, workspaces, and the active (visible) workspaces.
+    /// Debug: print toplevels, workspaces, the active (visible)
+    /// workspaces, and the monitor each toplevel or workspace is on.
     List,
     /// Print the binary name and version.
     Version,
@@ -105,7 +106,7 @@ commands:
   show-all-windows-previous   cycle backwards through every window on every workspace
   quick-toggle                switch to the previous window without the overlay
   install [--uninstall]       take over (or restore) the Alt+Tab keybind
-  list                        print toplevels, workspaces, and the active (visible) workspaces
+  list                        print toplevels, workspaces, the active (visible) workspaces, and the monitor each is on
   --version                   print the binary name and version
 "
 }
@@ -289,6 +290,15 @@ mod tests {
             parse(&args(&["install", "--uninstall", "extra"])),
             Err(ParseError::Unexpected("extra".to_string()))
         );
+    }
+
+    #[test]
+    fn usage_says_list_names_monitors() {
+        let line = usage()
+            .lines()
+            .find(|line| line.trim_start().starts_with("list "))
+            .expect("usage names the list command");
+        assert!(line.contains("monitor"), "got {line:?}");
     }
 
     #[test]
