@@ -6,9 +6,10 @@ after meaningful changes, and always before calling a build release-ready.
 
 Setup: a COSMIC session with windows on **at least two workspaces**, one of
 them sticky, at least one minimized, and at least one application with two
-windows on the current workspace (a second terminal is enough). Build and
-install first (`just install`), so the presses below exercise the installed
-binary.
+windows on the current workspace (a second terminal is enough). The
+multi-monitor placement checks at the end of section 3 also need a second
+monitor at a different scale. Build and install first (`just install`), so
+the presses below exercise the installed binary.
 
 ## 1. State layer
 
@@ -457,6 +458,20 @@ binary.
       same way (no × needed); closing never adds a window back
 - [ ] Regression: without closing anything, every card, key, and click
       behaves exactly as before
+
+### Multi-monitor placement (the card follows the pointer)
+
+- [ ] With the pointer on each monitor in turn, press Alt+Tab: the card
+      opens on that monitor, at that monitor's density and width
+- [ ] With the keyboard focus on a window on the other monitor, the card
+      still opens where the pointer is
+- [ ] Move the pointer to the other monitor while the card is up: the
+      card stays where it opened
+- [ ] Alt+Esc behaves the same on both monitors
+- [ ] The daemon log shows one `overlay on … (enter)` line per gesture,
+      naming the monitor the card opened on; no fallback line
+- [ ] The card never appears at the wrong density: titles and icons stay
+      crisp on the lower-scale monitor too, no upscaled blur
 
 ## 4. Takeover and restore
 

@@ -575,8 +575,8 @@ A bad config never breaks switching:
 - With the band open, set `columns = 3`, then `columns = 12` — each
   applies on the next press; on `"auto"` the band refits when the
   gesture starts on a different-sized output
-- Focus a window on the second display and press Alt+Tab; the card
-  opens on that display, sized for its scale and width, and lists both
+- Move the pointer to the second display and press Alt+Tab; the card
+  opens there, sized for that display's scale and width, and lists both
   displays' windows
 - Set `width = "100%"`; the next Alt+Tab's card spans the output's
   logical width, its rows or tiles left-aligned inside it. Set

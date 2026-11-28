@@ -40,6 +40,23 @@
 - **Overlay sticks.** A 30 s hard deadline always releases the grab, so
   this should not happen — if it does: `pkill -x airlock`, then press
   Alt+Tab to restart clean.
+- **The card opens on the wrong monitor.** The card opens on the display
+  the pointer is on — the same rule COSMIC uses for its own launcher —
+  and stays there for the gesture. Move the pointer to the display you
+  want before the first Alt+Tab; moving it while the card is up does not
+  move the card. `airlock list` names every monitor and the workspaces
+  and windows on each, so you can check what Airlock sees. The daemon
+  log carries one `overlay on …` line per gesture, in one of three
+  forms:
+  - `overlay on DP-1 (enter)` — the compositor named the monitor the
+    card was placed on, and the card opened there.
+  - `overlay on output 1 (fallback: no enter within 50 ms)` — the
+    compositor did not name a monitor in time, so the first monitor was
+    used. Repeated fallbacks on a multi-monitor desktop are worth
+    reporting.
+  - `overlay on unknown monitor (fallback: no outputs)` — no monitor
+    reported itself, so the card kept the 1080p width and the render
+    floor's density.
 
 Every release build goes through the
 [hardware verification checklist](hardware-checklist.md); if something

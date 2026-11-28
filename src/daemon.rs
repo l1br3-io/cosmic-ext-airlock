@@ -428,7 +428,7 @@ pub fn ring_step(
         }
         let listing = listing.into();
         // A grouped session opens on the frozen tree with its selection
-        // on row 0 (the focused window's entry, its app's parent when
+        // on row 0 (the active window's entry, its app's parent when
         // the app is multi-window), and the opening press is the first
         // linear step past the active window's rows. Flat sessions keep
         // the eligible-list ring, no tree. The frozen window set (the
