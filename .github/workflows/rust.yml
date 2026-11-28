@@ -1,0 +1,54 @@
+# Rust verification and quality gates, mirroring the justfile recipes:
+# `just fmt-check`, `just check` (clippy with warnings denied + shell
+# syntax), `just test`. The same three gates every PR must clear locally
+# (see CONTRIBUTING.md) — CI makes them enforced, not honor-system.
+name: rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Build prerequisites for the Wayland stack the daemon links
+      # (the same pkg-config modules `just deps` checks locally:
+      # wayland-client, xkbcommon). The runner image already carries
+      # the C toolchain.
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev
+
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt, clippy
+
+      - name: Set up just
+        uses: extractions/setup-just@v2
+
+      # Fastest first, so a formatting slip fails the run in seconds.
+      - name: Format check
+        run: just fmt-check
+
+      - name: Clippy and shell syntax
+        run: just check
+
+      - name: Tests
+        run: just test
