@@ -53,7 +53,7 @@ use cctk::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_ke
 use cctk::workspace::{WorkspaceHandler, WorkspaceState};
 
 use crate::ipc::Direction;
-use crate::switcher::{Handle, Snapshot, Toplevel, Workspace, WorkspaceId};
+use crate::switcher::{Handle, Output, OutputId, Snapshot, Toplevel, Workspace, WorkspaceId};
 use crate::ui::{self, GestureInput, GestureKey, OverlayModel, PointerInput, RowKind};
 
 /// The release overlay's layer-shell namespace (dev-identity spec,
@@ -195,6 +195,56 @@ fn origin_on_output(
     })
 }
 
+/// Constants the monitors line prints through: named, so the shape is
+/// one place to read.
+const UNREPORTED_SIZE: &str = "?x?";
+const UNKNOWN_OUTPUT: &str = "?";
+const UNNAMED_OUTPUT: &str = "output";
+
+/// What sctk reports as an output's scale before the compositor describes
+/// it, and the value every scale read before the snapshot carried monitors
+/// fell back to.
+const DEFAULT_OUTPUT_SCALE: i32 = 1;
+
+/// `DP-1` for a named monitor, `output 2` for an unnamed one, `?` for
+/// an id the snapshot does not carry.
+pub fn output_label(outputs: &[Output], id: OutputId) -> String {
+    let Some(output) = outputs.iter().find(|output| output.id == id) else {
+        return UNKNOWN_OUTPUT.to_owned();
+    };
+    match &output.name {
+        Some(name) => name.clone(),
+        None => format!("{UNNAMED_OUTPUT} {}", id.0),
+    }
+}
+
+/// The toolkit's facts about one monitor, trimmed to what a snapshot
+/// carries. Built at the translation boundary only.
+struct OutputFacts {
+    name: Option<String>,
+    logical_size: Option<(i32, i32)>,
+    scale: i32,
+}
+
+/// One monitor as plain data. An undescribed monitor (`facts` is `None`:
+/// the compositor has not sent `info()` yet) keeps its id and takes the
+/// toolkit's defaults, no name and no logical size at scale 1.
+fn plain_output(id: OutputId, facts: Option<OutputFacts>) -> Output {
+    let Some(facts) = facts else {
+        return Output {
+            id,
+            scale: DEFAULT_OUTPUT_SCALE,
+            ..Output::default()
+        };
+    };
+    Output {
+        id,
+        name: facts.name,
+        logical_size: facts.logical_size,
+        scale: facts.scale,
+    }
+}
+
 /// Renders a snapshot as the stable, human-readable `airlock list` output.
 /// Workspaces are listed sorted by coordinates, toplevels by handle.
 pub fn format_snapshot(snapshot: &Snapshot) -> String {
@@ -235,6 +285,32 @@ pub fn format_snapshot(snapshot: &Snapshot) -> String {
             }
             out.push('\n');
         }
+    }
+    // Every monitor once, in toolkit bind order: the same order the
+    // snapshot's `outputs` carries, so a listing can be read against the
+    // monitor sets below.
+    if snapshot.outputs.is_empty() {
+        out.push_str("outputs: none\n");
+    } else {
+        let monitors = snapshot
+            .outputs
+            .iter()
+            .map(|output| {
+                let size = output
+                    .logical_size
+                    .map(|(width, height)| format!("{width}x{height}"))
+                    .unwrap_or_else(|| UNREPORTED_SIZE.to_owned());
+                format!(
+                    "{} {} {} scale {}",
+                    output.id.0,
+                    output_label(&snapshot.outputs, output.id),
+                    size,
+                    output.scale
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("outputs: {monitors}\n"));
     }
     for workspace in &workspaces {
         out.push_str(&format!(
@@ -277,6 +353,28 @@ fn state_names(state: crate::switcher::State) -> Vec<&'static str> {
         }
     }
     names
+}
+
+/// Assigns a protocol handle its stable plain id: first-seen order, the
+/// same id for a handle seen before, and a dead handle's id is never
+/// handed out again because the counter only moves forward.
+fn stable_id<H, I>(
+    ids: &mut HashMap<H, I>,
+    next: &mut u64,
+    handle: &H,
+    id: impl FnOnce(u64) -> I,
+) -> I
+where
+    H: Clone + Eq + std::hash::Hash,
+    I: Copy,
+{
+    if let Some(id) = ids.get(handle) {
+        return *id;
+    }
+    *next += 1;
+    let assigned = id(*next);
+    ids.insert(handle.clone(), assigned);
+    assigned
 }
 
 /// Event-loop state for the compositor connection, shared by the one-shot
@@ -344,29 +442,38 @@ pub(crate) struct App {
     next_workspace_id: u64,
     toplevel_ids: HashMap<ExtForeignToplevelHandleV1, Handle>,
     next_toplevel_id: u64,
+    output_ids: HashMap<wl_output::WlOutput, OutputId>,
+    next_output_id: u64,
     info_done: bool,
     workspace_done: bool,
 }
 
 impl App {
     fn workspace_id(&mut self, handle: &ExtWorkspaceHandleV1) -> WorkspaceId {
-        if let Some(id) = self.workspace_ids.get(handle) {
-            return *id;
-        }
-        self.next_workspace_id += 1;
-        let id = WorkspaceId(self.next_workspace_id);
-        self.workspace_ids.insert(handle.clone(), id);
-        id
+        stable_id(
+            &mut self.workspace_ids,
+            &mut self.next_workspace_id,
+            handle,
+            WorkspaceId,
+        )
     }
 
     fn toplevel_id(&mut self, handle: &ExtForeignToplevelHandleV1) -> Handle {
-        if let Some(id) = self.toplevel_ids.get(handle) {
-            return *id;
-        }
-        self.next_toplevel_id += 1;
-        let id = Handle(self.next_toplevel_id);
-        self.toplevel_ids.insert(handle.clone(), id);
-        id
+        stable_id(
+            &mut self.toplevel_ids,
+            &mut self.next_toplevel_id,
+            handle,
+            Handle,
+        )
+    }
+
+    fn output_id(&mut self, output: &wl_output::WlOutput) -> OutputId {
+        stable_id(
+            &mut self.output_ids,
+            &mut self.next_output_id,
+            output,
+            OutputId,
+        )
     }
 }
 
@@ -1419,6 +1526,8 @@ impl Session {
             next_workspace_id: 0,
             toplevel_ids: HashMap::new(),
             next_toplevel_id: 0,
+            output_ids: HashMap::new(),
+            next_output_id: 0,
             info_done: false,
             workspace_done: false,
         };
@@ -1503,6 +1612,33 @@ impl Session {
     /// so offering them to the switcher would be a dead end.
     pub fn snapshot(&mut self) -> Snapshot {
         self.dirty = false;
+
+        // Monitors first: later modules resolve every monitor set against
+        // this list, and the toolkit's bind order is the fallback order
+        // placement uses. Ids are stable for the session, like every
+        // other plain id.
+        let output_state = &self.app.output_state;
+        let outputs: Vec<(wl_output::WlOutput, Option<OutputFacts>)> = output_state
+            .outputs()
+            .map(|output| {
+                let facts = output_state.info(&output).map(|info| OutputFacts {
+                    name: info.name,
+                    logical_size: info.logical_size,
+                    scale: info.scale_factor,
+                });
+                (output, facts)
+            })
+            .collect();
+        let live_outputs: HashSet<wl_output::WlOutput> =
+            outputs.iter().map(|(output, _)| output.clone()).collect();
+        self.app
+            .output_ids
+            .retain(|output, _| live_outputs.contains(output));
+        let mut plain_outputs = Vec::with_capacity(outputs.len());
+        for (output, facts) in outputs {
+            let id = self.app.output_id(&output);
+            plain_outputs.push(plain_output(id, facts));
+        }
 
         // Clone the protocol state first: the identity maps mutate while
         // translating, and both borrow `app`.
@@ -1594,6 +1730,7 @@ impl Session {
         Snapshot {
             toplevels: plain_toplevels,
             workspaces: plain_workspaces,
+            outputs: plain_outputs,
             visible,
         }
     }
@@ -1934,6 +2071,117 @@ mod tests {
         assert!(!origin_on_output(&geometry, None));
     }
 
+    fn monitor(
+        id: u64,
+        name: Option<&str>,
+        size: Option<(i32, i32)>,
+        scale: i32,
+    ) -> crate::switcher::Output {
+        crate::switcher::Output {
+            id: OutputId(id),
+            name: name.map(str::to_owned),
+            logical_size: size,
+            scale,
+        }
+    }
+
+    #[test]
+    fn identity_assigns_ids_in_first_seen_order() {
+        let mut ids = HashMap::new();
+        let mut next = 0;
+        assert_eq!(
+            stable_id(&mut ids, &mut next, &7u64, WorkspaceId),
+            WorkspaceId(1)
+        );
+        assert_eq!(
+            stable_id(&mut ids, &mut next, &9u64, WorkspaceId),
+            WorkspaceId(2)
+        );
+    }
+
+    #[test]
+    fn identity_keeps_a_live_handles_id() {
+        let mut ids = HashMap::new();
+        let mut next = 0;
+        let first = stable_id(&mut ids, &mut next, &7u64, WorkspaceId);
+        assert_eq!(stable_id(&mut ids, &mut next, &7u64, WorkspaceId), first);
+    }
+
+    #[test]
+    fn identity_never_reuses_a_dead_handles_id() {
+        let mut ids = HashMap::new();
+        let mut next = 0;
+        let dead = stable_id(&mut ids, &mut next, &7u64, WorkspaceId);
+        ids.remove(&7u64);
+        let live = stable_id(&mut ids, &mut next, &9u64, WorkspaceId);
+        assert_ne!(dead, live);
+        assert_eq!(live, WorkspaceId(2));
+    }
+
+    #[test]
+    fn plain_output_carries_the_reported_facts() {
+        let output = plain_output(
+            OutputId(3),
+            Some(OutputFacts {
+                name: Some("DP-1".to_owned()),
+                logical_size: Some((2560, 1440)),
+                scale: 2,
+            }),
+        );
+        assert_eq!(output, monitor(3, Some("DP-1"), Some((2560, 1440)), 2));
+    }
+
+    #[test]
+    fn plain_output_defaults_an_undescribed_monitor() {
+        // sctk reports no info until the compositor describes the output;
+        // the monitor keeps its id as an unnamed, unreported-size, scale-1
+        // entry (the default every scale read fell back to).
+        assert_eq!(plain_output(OutputId(1), None), monitor(1, None, None, 1));
+    }
+
+    #[test]
+    fn output_label_names_a_named_monitor() {
+        let outputs = vec![monitor(1, Some("DP-1"), Some((2560, 1440)), 2)];
+        assert_eq!(output_label(&outputs, OutputId(1)), "DP-1");
+    }
+
+    #[test]
+    fn output_label_numbers_an_unnamed_monitor() {
+        let outputs = vec![monitor(2, None, None, 1)];
+        assert_eq!(output_label(&outputs, OutputId(2)), "output 2");
+    }
+
+    #[test]
+    fn output_label_marks_an_unknown_id() {
+        assert_eq!(output_label(&[], OutputId(4)), "?");
+    }
+
+    #[test]
+    fn format_names_every_monitor_once() {
+        let text = format_snapshot(&sample_snapshot());
+        assert!(
+            text.contains("outputs: 1 DP-1 2560x1440 scale 2, 2 HDMI-A-1 1920x1080 scale 1\n"),
+            "got {text:?}"
+        );
+    }
+
+    #[test]
+    fn format_marks_an_unreported_monitor_size() {
+        let mut snapshot = sample_snapshot();
+        snapshot.outputs = vec![monitor(2, Some("HDMI-A-1"), None, 1)];
+        let text = format_snapshot(&snapshot);
+        assert!(
+            text.contains("outputs: 2 HDMI-A-1 ?x? scale 1\n"),
+            "got {text:?}"
+        );
+    }
+
+    #[test]
+    fn format_reports_no_monitors() {
+        let text = format_snapshot(&Snapshot::default());
+        assert!(text.contains("outputs: none\n"), "got {text:?}");
+    }
+
     fn sample_snapshot() -> Snapshot {
         Snapshot {
             toplevels: vec![
@@ -1967,6 +2215,10 @@ mod tests {
                 },
             ],
             visible: vec![WorkspaceId(2)],
+            outputs: vec![
+                monitor(1, Some("DP-1"), Some((2560, 1440)), 2),
+                monitor(2, Some("HDMI-A-1"), Some((1920, 1080)), 1),
+            ],
         }
     }
 
@@ -1977,6 +2229,7 @@ mod tests {
             text,
             concat!(
                 "active workspace: 2 (Work)\n",
+                "outputs: 1 DP-1 2560x1440 scale 2, 2 HDMI-A-1 1920x1080 scale 1\n",
                 "workspace 1: Home\n",
                 "workspace 2: Work\n",
                 "toplevel 1: \"First\" app_id \"org.example.a\" state (minimized, sticky) workspaces (1, 2)\n",
@@ -2001,6 +2254,6 @@ mod tests {
     #[test]
     fn format_reports_no_active_workspace() {
         let text = format_snapshot(&Snapshot::default());
-        assert_eq!(text, "active workspace: none\n");
+        assert_eq!(text, "active workspace: none\noutputs: none\n");
     }
 }

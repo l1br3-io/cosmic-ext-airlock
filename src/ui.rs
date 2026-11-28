@@ -4631,6 +4631,7 @@ mod tests {
         Snapshot {
             toplevels,
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: workspace.map(switcher::WorkspaceId).into_iter().collect(),
         }
     }
@@ -5131,6 +5132,7 @@ mod tests {
         Snapshot {
             toplevels: (1..=15).map(|n| entry(n, n)).collect(),
             workspaces: Default::default(),
+            outputs: Vec::new(),
             visible: vec![switcher::WorkspaceId(1)],
         }
     }
@@ -6469,6 +6471,7 @@ mod tests {
                     coordinates: vec![2],
                 },
             ],
+            outputs: Vec::new(),
             visible: vec![switcher::WorkspaceId(1)],
         }
     }
@@ -11146,6 +11149,7 @@ mod tests {
                 },
             ],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: vec![switcher::WorkspaceId(1)],
         };
         // The flag-on tree: P-a with live a1 then parked a2, and b's

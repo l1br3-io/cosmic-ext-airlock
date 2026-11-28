@@ -2449,6 +2449,7 @@ fn show_selection(
                     })
                     .collect(),
                 workspaces: snapshot.workspaces.clone(),
+                outputs: snapshot.outputs.clone(),
                 visible: snapshot.visible.clone(),
             };
             // A matched selection is presence-guaranteed by refilter;
@@ -2676,6 +2677,7 @@ mod tests {
         Snapshot {
             toplevels,
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: workspace.map(WorkspaceId).into_iter().collect(),
         }
     }
@@ -5357,6 +5359,7 @@ mod tests {
                 name: "browse".to_owned(),
                 coordinates: vec![0, 0],
             }],
+            outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
         let not_isolated = crate::settings::Settings {
@@ -5388,6 +5391,7 @@ mod tests {
         let unknown = Snapshot {
             toplevels: Vec::new(),
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: vec![WorkspaceId(9)],
         };
         assert_eq!(
@@ -5415,6 +5419,7 @@ mod tests {
                     coordinates: vec![0, 1],
                 },
             ],
+            outputs: Vec::new(),
             visible: vec![WorkspaceId(2)],
         }
     }

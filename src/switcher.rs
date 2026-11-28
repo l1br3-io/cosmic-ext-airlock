@@ -15,6 +15,10 @@ pub struct Handle(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct WorkspaceId(pub u64);
 
+/// Opaque identifier for a monitor, same lifetime rules as [`Handle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct OutputId(pub u64);
+
 /// Toplevel state flags mirroring the `zcosmic_toplevel_handle_v1` states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct State(u8);
@@ -33,6 +37,18 @@ impl State {
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
+}
+
+/// A monitor as plain data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Output {
+    pub id: OutputId,
+    /// The compositor's name (`HDMI-A-1`, `DP-2`, `WL-1`); `None` unnamed.
+    pub name: Option<String>,
+    /// Logical size once the compositor reported it.
+    pub logical_size: Option<(i32, i32)>,
+    /// The compositor's integer buffer scale.
+    pub scale: i32,
 }
 
 /// A toplevel as plain data.
@@ -62,6 +78,9 @@ pub struct Workspace {
 pub struct Snapshot {
     pub toplevels: Vec<Toplevel>,
     pub workspaces: Vec<Workspace>,
+    /// Every monitor in the toolkit's bind order: the first entry is the
+    /// first monitor, the fallback later placement resolves against.
+    pub outputs: Vec<Output>,
     /// Every workspace currently visible on some output, in compositor
     /// order; empty when the compositor marks none active.
     ///
@@ -302,6 +321,7 @@ pub fn app_view(snapshot: &Snapshot, app: &str, listing: impl Into<Listing>) -> 
         return Snapshot {
             toplevels: Vec::new(),
             workspaces: snapshot.workspaces.clone(),
+            outputs: snapshot.outputs.clone(),
             visible: Vec::new(),
         };
     }
@@ -323,6 +343,7 @@ pub fn app_view(snapshot: &Snapshot, app: &str, listing: impl Into<Listing>) -> 
     Snapshot {
         toplevels,
         workspaces: snapshot.workspaces.clone(),
+        outputs: snapshot.outputs.clone(),
         visible: snapshot.visible.clone(),
     }
 }
@@ -785,6 +806,7 @@ mod tests {
                 toplevel(3, &[3], State::default(), 30),
             ],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: vec![WorkspaceId(1), WorkspaceId(2)],
         };
         assert!(switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
@@ -802,6 +824,7 @@ mod tests {
         let snapshot = Snapshot {
             toplevels,
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: Vec::new(),
         };
         assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
@@ -1126,6 +1149,7 @@ mod tests {
                 app_window(5, "editor", &[2], State::default(), 10),
             ],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
         let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
@@ -1143,6 +1167,7 @@ mod tests {
                 app_window(2, "editor", &[2], State::STICKY, 20),
             ],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
         let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
@@ -1174,6 +1199,7 @@ mod tests {
                 workspace(2, &[1, 0]),
                 workspace(3, &[2, 0]),
             ],
+            outputs: Vec::new(),
             visible: vec![WorkspaceId(2)],
         };
         let view = app_view(&snapshot, "editor", Scope::All);
@@ -1197,6 +1223,7 @@ mod tests {
                 app_window(2, "browser", &[1], State::default(), 20),
             ],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
         let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
@@ -1211,6 +1238,7 @@ mod tests {
                 app_window(2, "", &[1], State::default(), 20),
             ],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
         // Even an empty anchor groups nothing.
@@ -1230,6 +1258,7 @@ mod tests {
         let snapshot = Snapshot {
             toplevels: vec![app_window(1, "editor", &[1], State::ACTIVATED, 30)],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: Vec::new(),
         };
         let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
@@ -1429,6 +1458,7 @@ mod tests {
                 toplevel(3, &[1], State::MINIMIZED, 0),
             ],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
         assert!(switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
@@ -1445,6 +1475,7 @@ mod tests {
         let snapshot = Snapshot {
             toplevels: vec![toplevel(1, &[1], State::default(), 0)],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: Vec::new(),
         };
         assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
@@ -1455,6 +1486,7 @@ mod tests {
         let snapshot = Snapshot {
             toplevels: vec![toplevel(1, &[2], State::default(), 0)],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
         assert!(switchable(&snapshot, Handle(1), Scope::All));
@@ -1466,6 +1498,7 @@ mod tests {
         let snapshot = Snapshot {
             toplevels: vec![toplevel(1, &[1], State::default(), 0)],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: Vec::new(),
         };
         assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));

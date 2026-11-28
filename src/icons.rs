@@ -993,6 +993,7 @@ mod tests {
         let snap = Snapshot {
             toplevels: vec![toplevel],
             workspaces: Vec::new(),
+            outputs: Vec::new(),
             visible: vec![switcher::WorkspaceId(1)],
         };
 
