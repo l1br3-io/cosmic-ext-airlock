@@ -18,8 +18,15 @@ PORT="${PORT:-8000}"
 VM_HOME="${VM_HOME:-}"
 VM_BIN="${VM_BIN:-}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-BINARY="$REPO/target/release/airlock"
-URL="http://$BRIDGE_IP:$PORT/airlock"
+# The binary to transfer: the release build by default; the dev instance's
+# image for a dev push (dev-identity spec, 2026-11-29) — build it first
+# (just dev-install stages target/debug/airlock-dev-image), then override:
+#   BINARY="$REPO/target/debug/airlock-dev-image" just vm-push
+# The URL path, the guest download name, and the daemon-stop pattern all
+# derive from this one variable's basename.
+BINARY="${BINARY:-$REPO/target/release/airlock}"
+BIN_NAME="$(basename "$BINARY")"
+URL="http://$BRIDGE_IP:$PORT/$BIN_NAME"
 SERVER_PID=""
 
 die() { echo "vm: error: $*" >&2; exit 1; }
@@ -125,7 +132,8 @@ serve_up() {
     curl -sf -o /dev/null --max-time 2 "$URL" && return 0   # reuse existing
     ss -ltn 2>/dev/null | grep -q ":$PORT " &&
         die "port $PORT is busy with something that is not this transfer — set PORT=<other>"
-    [[ -x "$BINARY" ]] || die "no release binary at $BINARY — build first (just release)"
+    [[ -x "$BINARY" ]] ||
+        die "no binary at $BINARY — build first (just release; for the dev instance: just dev-install)"
     python3 -m http.server "$PORT" --bind "$BRIDGE_IP" --directory "$(dirname "$BINARY")" \
         >/dev/null 2>&1 &
     SERVER_PID=$!
@@ -169,21 +177,26 @@ cmd_push() {
     [[ -n "$downloader" ]] ||
         die "the guest has neither curl nor wget — install one inside the VM: sudo apt install curl"
     case "$downloader" in
-        curl) guest_exec "curl -sf -o /root/airlock '$URL'" ;;
-        wget) guest_exec "wget -q -O /root/airlock '$URL'" ;;
+        curl) guest_exec "curl -sf -o '/root/$BIN_NAME' '$URL'" ;;
+        wget) guest_exec "wget -q -O '/root/$BIN_NAME' '$URL'" ;;
     esac || die "guest could not download $URL"
-    guest_sha="$(guest_exec "sha256sum /root/airlock" | awk '{print $1}')" \
+    guest_sha="$(guest_exec "sha256sum '/root/$BIN_NAME'" | awk '{print $1}')" \
         || die "could not checksum the downloaded file inside the guest"
     [[ "$guest_sha" == "$host_sha" ]] ||
         die "checksum mismatch — host $host_sha, guest $guest_sha; the transfer was corrupted, retry"
-    guest_exec "install -D -o '$VM_USER' -g '$VM_USER' -m 755 /root/airlock '$VM_BIN' && rm /root/airlock"
+    guest_exec "install -D -o '$VM_USER' -g '$VM_USER' -m 755 '/root/$BIN_NAME' '$VM_BIN' && rm '/root/$BIN_NAME'"
     guest_exec "test -x '$VM_BIN'" || die "staging verification failed — $VM_BIN is not executable in the guest"
     serve_down
     trap - EXIT
     # A warm daemon keeps serving the old binary: stop it so the next
-    # keypress spawns this build. Both branches must read as success.
-    if guest_exec "pgrep -x airlock >/dev/null 2>&1"; then
-        guest_exec "pkill -x airlock 2>/dev/null || true"
+    # keypress spawns this build. Both branches must read as success. The
+    # pattern brackets its first character so it cannot match this
+    # guest-exec shell's own command line; the dev image's name also
+    # exceeds comm's 15 characters, so it is matched by full command line,
+    # not `pgrep -x`.
+    pattern="[${BIN_NAME:0:1}]${BIN_NAME:1}"
+    if guest_exec "pgrep -f '$pattern' >/dev/null 2>&1"; then
+        guest_exec "pkill -f '$pattern' 2>/dev/null || true"
         note "stopped the running guest daemon (its in-memory MRU order resets)"
     else
         note "no guest daemon was running"
@@ -311,8 +324,14 @@ Variables (override per run — forms below):
   VM_USER    desktop user inside the guest   default jpt-virt
   VM_HOME    guest home directory            default: looked up in the guest's /etc/passwd
   VM_BIN     guest binary path               default $VM_HOME/.local/bin/airlock
+  BINARY     host binary to transfer         default $REPO/target/release/airlock
   BRIDGE_IP  host IP on the VM NAT bridge    default 192.168.122.1
   PORT       transfer port                   default 8000
+
+The dev instance (docs/vm-development.md): build it first (just
+dev-install), then push and install it beside the release —
+  BINARY="$REPO/target/debug/airlock-dev-image" just vm-push
+  VM_BIN="$VM_HOME/.local/bin/airlock-dev-image" just vm-install
 
 Override forms (VM_USER shown; same for every variable):
   VM_USER=alice just vm-push          environment prefix

@@ -721,9 +721,10 @@ pub struct SettingsSource {
 
 impl SettingsSource {
     /// Source at the user's config path (`$XDG_CONFIG_HOME` absolute else
-    /// `$HOME/.config`, then `airlock/config.toml`: the same rule as the
-    /// installer). `None` path when the environment names neither: every
-    /// check reports [`Reload::NotPresent`] and defaults apply forever.
+    /// `$HOME/.config`, then the identity's directory and `config.toml`:
+    /// the same rule as the installer). `None` path when the environment
+    /// names neither: every check reports [`Reload::NotPresent`] and
+    /// defaults apply forever.
     pub fn new() -> Self {
         let dir = config_dir(
             std::env::var_os("XDG_CONFIG_HOME")
@@ -732,7 +733,7 @@ impl SettingsSource {
             std::env::var_os("HOME").as_deref().map(Path::new),
         );
         Self {
-            path: dir.map(|dir| dir.join("airlock/config.toml")),
+            path: dir.map(|dir| dir.join(CONFIG_SUBDIR).join("config.toml")),
             last_content: None,
         }
     }
@@ -821,6 +822,18 @@ fn config_dir(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<Pat
     home.filter(|home| !home.as_os_str().is_empty())
         .map(|home| home.join(".config"))
 }
+
+/// The release's config directory under the XDG config base
+/// (dev-identity spec, 2026-11-29): byte-stable, pinned by test.
+/// `pub(crate)`: the installer writes the starter config to the same
+/// directory, one surface, one name.
+#[cfg(not(feature = "dev-identity"))]
+pub(crate) const CONFIG_SUBDIR: &str = "airlock";
+
+/// The dev build's config directory: its own files, never the installed
+/// release's — the dropterm rule the owner adopted (2026-11-29).
+#[cfg(feature = "dev-identity")]
+pub(crate) const CONFIG_SUBDIR: &str = "airlock-dev";
 
 #[cfg(test)]
 mod tests {
@@ -2339,6 +2352,24 @@ isolated = false
     fn config_dir_without_home_is_none() {
         assert_eq!(config_dir(Some(Path::new("relative")), None), None);
         assert_eq!(config_dir(None, None), None);
+    }
+
+    /// The dev identity's config directory (dev-identity spec,
+    /// 2026-11-29): the dev daemon reads its own files, never the
+    /// installed release's.
+    #[cfg(feature = "dev-identity")]
+    #[test]
+    fn the_dev_build_reads_the_dev_config_dir() {
+        assert_eq!(CONFIG_SUBDIR, "airlock-dev");
+    }
+
+    /// The release config directory is byte-stable (dev-identity spec,
+    /// 2026-11-29): installed daemons and the starter-config writer
+    /// resolve this name; a dev-form leak fails here.
+    #[cfg(not(feature = "dev-identity"))]
+    #[test]
+    fn the_release_build_reads_the_plain_config_dir() {
+        assert_eq!(CONFIG_SUBDIR, "airlock");
     }
 
     /// Unique disposable directory (no tempfile dependency).

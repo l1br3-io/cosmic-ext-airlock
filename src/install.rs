@@ -30,6 +30,7 @@
 //! there), and uninstall removes it under the same bytes-still-match
 //! rule as the assets.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -57,12 +58,13 @@ const SHOW_ALL_PREV_ARGS: &str = "show-all-windows-previous";
 /// Prefix of every backup marker line install writes.
 const MARKER_PREFIX: &str = "// airlock-v1 ";
 
-/// The bare `airlock <args>` form pre-0.4.6 installs wrote. Still
-/// recognized so a re-install migrates those entries to the absolute form
-/// and an uninstall owns them.
-fn legacy(args: &str) -> String {
-    format!("airlock {args}")
-}
+/// The binary basenames the airlock family installs under (dev-identity
+/// spec, 2026-11-29): the release binary, the dev launcher name, and the
+/// dev image. Ownership recognizes the family by basename — neither
+/// identity knows where the other is installed, and both must be able to
+/// claim the other's takeover so `airlock install` and `airlock-dev
+/// install` flip the gesture in one command each way.
+const AIRLOCK_BIN_NAMES: &[&str] = &["airlock", "airlock-dev", "airlock-dev-image"];
 
 /// The spawn string one binding writes: the binary's absolute path plus
 /// `args`. A path holding whitespace is double-quoted so the shell split
@@ -85,6 +87,68 @@ const ICON_SVG: &[u8] =
     include_bytes!("../res/icons/hicolor/scalable/apps/io.github.l1br3-io.Airlock.svg");
 /// The desktop entry, embedded alongside the icon.
 const DESKTOP_ENTRY: &[u8] = include_bytes!("../res/io.github.l1br3-io.Airlock.desktop");
+
+/// The release's app-id namespaced asset stem (dev-identity spec,
+/// 2026-11-29): the icon and desktop file names are
+/// `{ASSET_STEM}.svg` / `{ASSET_STEM}.desktop`. Byte-stable, pinned by
+/// test.
+#[cfg(not(feature = "dev-identity"))]
+const ASSET_STEM: &str = "io.github.l1br3-io.Airlock";
+
+/// The dev build's asset stem: its own icon and desktop file, so a dev
+/// install never overwrites the installed release's assets.
+#[cfg(feature = "dev-identity")]
+const ASSET_STEM: &str = "io.github.l1br3-io.Airlock.Dev";
+
+/// The desktop entry's install bytes. The release ships the embedded
+/// text as-is; under the dev identity the three identity lines are
+/// rewritten at write time ([`dev_desktop_entry`]), while the shipped
+/// bytes stay the release text — the pin holding every other consumer
+/// of the constant to the release forms.
+fn desktop_entry_bytes() -> Cow<'static, [u8]> {
+    #[cfg(not(feature = "dev-identity"))]
+    {
+        Cow::Borrowed(DESKTOP_ENTRY)
+    }
+    #[cfg(feature = "dev-identity")]
+    {
+        Cow::Owned(dev_desktop_entry(DESKTOP_ENTRY).into_bytes())
+    }
+}
+
+/// Rewrites the shipped desktop entry into the dev identity's
+/// (dev-identity spec, 2026-11-29): `Name` gains " (Dev)", `Exec` runs
+/// the dev launcher (`airlock-dev`, the first word; its arguments ride
+/// unchanged), `Icon` gains the `.Dev` suffix. Every other line —
+/// `NoDisplay`, `Comment`, the categories — rides byte-exact, and a
+/// trailing newline survives. Line-wise on purpose: a line the dev
+/// identity must not touch needs no rule here.
+#[cfg(feature = "dev-identity")]
+fn dev_desktop_entry(release: &[u8]) -> String {
+    let text = std::str::from_utf8(release).expect("the shipped desktop entry is UTF-8");
+    let mut dev = text
+        .lines()
+        .map(|line| {
+            if let Some(name) = line.strip_prefix("Name=") {
+                format!("Name={name} (Dev)")
+            } else if let Some(exec) = line.strip_prefix("Exec=") {
+                match exec.split_once(' ') {
+                    Some((_, args)) => format!("Exec=airlock-dev {args}"),
+                    None => "Exec=airlock-dev".to_string(),
+                }
+            } else if let Some(icon) = line.strip_prefix("Icon=") {
+                format!("Icon={icon}.Dev")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if release.ends_with(b"\n") {
+        dev.push('\n');
+    }
+    dev
+}
 /// The commented starter config. Every setting line ships commented out,
 /// so the file as written parses to the same defaults as no file at all;
 /// it exists so a fresh install surfaces where settings live.
@@ -318,8 +382,7 @@ fn manage_custom(uninstall: bool, locations: &Locations) -> Result<String, Strin
     }
     for retired in &plan.migrated {
         report.push_str(&format!(
-            "; migrated {retired} — quick-toggle retired, rebound to {}",
-            legacy(SHOW_ALL_ARGS)
+            "; migrated {retired} — quick-toggle retired, rebound to show-all-windows"
         ));
     }
     for stale in &plan.orphaned {
@@ -351,8 +414,12 @@ fn manage_custom(uninstall: bool, locations: &Locations) -> Result<String, Strin
 /// written, or removed.
 fn manage_assets(uninstall: bool, locations: &Locations) -> Result<String, String> {
     let assets = [
-        (locations.icon.clone(), ICON_SVG, "icon"),
-        (locations.desktop.clone(), DESKTOP_ENTRY, "desktop entry"),
+        (locations.icon.clone(), Cow::Borrowed(ICON_SVG), "icon"),
+        (
+            locations.desktop.clone(),
+            desktop_entry_bytes(),
+            "desktop entry",
+        ),
     ];
     if uninstall {
         let mut report = Vec::new();
@@ -360,7 +427,7 @@ fn manage_assets(uninstall: bool, locations: &Locations) -> Result<String, Strin
             match fs::read(&path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-                Ok(bytes) if bytes == embedded => {
+                Ok(bytes) if bytes == embedded.as_ref() => {
                     fs::remove_file(&path)
                         .map_err(|error| format!("cannot remove {}: {error}", path.display()))?;
                     report.push(format!("removed {what} {}", path.display()));
@@ -383,7 +450,7 @@ fn manage_assets(uninstall: bool, locations: &Locations) -> Result<String, Strin
             fs::create_dir_all(dir)
                 .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
         }
-        write_atomic(&path, embedded)?;
+        write_atomic(&path, &embedded)?;
     }
     Ok(format!(
         "app assets: icon {} and desktop entry {} (user level)",
@@ -476,9 +543,15 @@ fn default_locations() -> Result<Locations, String> {
             "/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/system_actions",
         ),
         custom: config.join("cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom"),
-        icon: data.join("icons/hicolor/scalable/apps/io.github.l1br3-io.Airlock.svg"),
-        desktop: data.join("applications/io.github.l1br3-io.Airlock.desktop"),
-        config: config.join("airlock/config.toml"),
+        icon: data
+            .join("icons/hicolor/scalable/apps")
+            .join(format!("{ASSET_STEM}.svg")),
+        desktop: data
+            .join("applications")
+            .join(format!("{ASSET_STEM}.desktop")),
+        config: config
+            .join(crate::settings::CONFIG_SUBDIR)
+            .join("config.toml"),
         bin,
     })
 }
@@ -678,17 +751,23 @@ fn restore_without_markers(
     let defaults = split_lines(system_default);
     let mut restored: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
     let mut airlock_owned = false;
-    // An airlock entry is recognized in this install's absolute form or
-    // in the bare form pre-0.4.6 wrote.
-    let next = [
-        (spawn_command(bin, NEXT_ARGS), legacy(NEXT_ARGS)),
-        (spawn_command(bin, PREV_ARGS), legacy(PREV_ARGS)),
-    ];
-    for (key, (absolute, bare)) in [(SWITCHER_KEY, &next[0]), (SWITCHER_PREV_KEY, &next[1])] {
+    // An airlock entry is recognized in this install's absolute form (its
+    // exact quoted form included) or as any family binary carrying the
+    // binding's argument tail — the other identity's takeover included
+    // (dev-identity spec, 2026-11-29); the bare form pre-0.4.6 wrote is
+    // the family's plain name.
+    let next = [spawn_command(bin, NEXT_ARGS), spawn_command(bin, PREV_ARGS)];
+    for (key, (absolute, args)) in [
+        (SWITCHER_KEY, (&next[0], NEXT_ARGS)),
+        (SWITCHER_PREV_KEY, (&next[1], PREV_ARGS)),
+    ] {
         let Some(index) = key_line_index(lines, key) else {
             continue;
         };
-        if !(lines[index].contains(absolute) || lines[index].contains(bare)) {
+        let family = AIRLOCK_BIN_NAMES
+            .iter()
+            .any(|name| lines[index].contains(&format!("{name} {args}")));
+        if !(lines[index].contains(absolute.as_str()) || family) {
             // Someone else's entry: never a byte of it moves.
             continue;
         }
@@ -905,18 +984,18 @@ struct CustomBinding {
     args: &'static str,
     /// What this install writes: [`spawn_command`] over [`CustomBinding::args`].
     command: String,
-    /// The bare `airlock <args>` form pre-0.4.6 installs wrote, for
-    /// recognition.
-    legacy_command: String,
     /// Description cosmic-settings shows for the entry.
     description: String,
 }
 
 impl CustomBinding {
     /// Whether `entry` spawns this binding's command: the absolute form
-    /// this install writes or the bare form an earlier release wrote.
+    /// this install writes, the bare form an earlier release wrote, or
+    /// any other family binary carrying this binding's argument tail
+    /// (the other identity's takeover — the dev-identity family rule,
+    /// 2026-11-29).
     fn spawned_by(&self, entry: &CustomEntry) -> bool {
-        entry.spawns(&self.command) || entry.spawns(&self.legacy_command)
+        entry.spawns_family(self.args)
     }
 
     /// Whether this binding is part of the all-windows family, the only
@@ -946,7 +1025,6 @@ fn custom_bindings(all_windows_key: &str, bin: &Path) -> Vec<CustomBinding> {
             legacy_keys: Vec::new(),
             args: SAME_APP_ARGS,
             command: spawn_command(bin, SAME_APP_ARGS),
-            legacy_command: legacy(SAME_APP_ARGS),
             description: "Airlock: same app windows".to_owned(),
         },
         CustomBinding {
@@ -956,7 +1034,6 @@ fn custom_bindings(all_windows_key: &str, bin: &Path) -> Vec<CustomBinding> {
             legacy_keys: Vec::new(),
             args: SAME_APP_PREV_ARGS,
             command: spawn_command(bin, SAME_APP_PREV_ARGS),
-            legacy_command: legacy(SAME_APP_PREV_ARGS),
             description: "Airlock: same app windows, backwards".to_owned(),
         },
         CustomBinding {
@@ -966,7 +1043,6 @@ fn custom_bindings(all_windows_key: &str, bin: &Path) -> Vec<CustomBinding> {
             legacy_keys: esc_legacy,
             args: SHOW_ALL_ARGS,
             command: spawn_command(bin, SHOW_ALL_ARGS),
-            legacy_command: legacy(SHOW_ALL_ARGS),
             description: "Airlock: every workspace's windows".to_owned(),
         },
         CustomBinding {
@@ -976,7 +1052,6 @@ fn custom_bindings(all_windows_key: &str, bin: &Path) -> Vec<CustomBinding> {
             legacy_keys: Vec::new(),
             args: SHOW_ALL_PREV_ARGS,
             command: spawn_command(bin, SHOW_ALL_PREV_ARGS),
-            legacy_command: legacy(SHOW_ALL_PREV_ARGS),
             description: "Airlock: every workspace's windows, backwards".to_owned(),
         },
     ]
@@ -1000,6 +1075,16 @@ struct RetiredBinding {
     keys: &'static [&'static str],
     /// Command the retired binding spawned.
     command: &'static str,
+}
+
+impl RetiredBinding {
+    /// The argument tail the retired command spawned, after its binary.
+    fn args(&self) -> &str {
+        self.command
+            .split_once(' ')
+            .map(|(_, args)| args)
+            .unwrap_or(self.command)
+    }
 }
 
 const RETIRED_BINDINGS: &[RetiredBinding] = &[RetiredBinding {
@@ -1105,11 +1190,12 @@ impl CustomEntry {
     }
 
     /// Whether this entry is a stale retired binding airlock once wrote:
-    /// the key held and the retired command spawned.
+    /// the key held and the retired command spawned by any family binary
+    /// (the dev-identity family rule, 2026-11-29).
     fn is_retired_ours(&self) -> bool {
         RETIRED_BINDINGS
             .iter()
-            .any(|retired| self.holds_retired(retired) && self.spawns(retired.command))
+            .any(|retired| self.holds_retired(retired) && self.spawns_family(retired.args()))
     }
 
     /// Whether this entry is an airlock-written orphan of a previous
@@ -1146,13 +1232,36 @@ impl CustomEntry {
         name
     }
 
-    /// Whether this entry spawns `command`: airlock's own entry, however
-    /// it got serialized.
-    fn spawns(&self, command: &str) -> bool {
-        self.action
-            .find("Spawn")
-            .and_then(|start| quoted_string(&self.action[start..]))
-            .is_some_and(|spawned| spawned == command)
+    /// The spawn payload's binary token and argument tail: an embedded
+    /// quoted path (`"…/airlock" args`) is unwrapped, a plain path is
+    /// split at the first space. `None` when the action spawns nothing
+    /// recognizable.
+    fn spawned_parts(&self) -> Option<(String, String)> {
+        let start = self.action.find("Spawn")?;
+        let quoted = quoted_string(&self.action[start..])?;
+        let (bin, args) = if let Some(rest) = quoted.strip_prefix('"') {
+            let end = rest.find('"')?;
+            let bin = rest[..end].to_string();
+            let args = rest[end + 1..].trim_start().to_string();
+            (bin, args)
+        } else {
+            let (bin, args) = quoted.split_once(' ')?;
+            (bin.to_string(), args.to_string())
+        };
+        Some((bin, args))
+    }
+
+    /// Whether this entry spawns any airlock-family binary carrying
+    /// exactly `args` (dev-identity spec, 2026-11-29): the absolute form
+    /// either identity writes, the dev image, or the bare pre-0.4.6 form.
+    /// A foreign basename with airlock-like args (`myairlock-tools
+    /// same-app`) matches nothing: the family is the three binaries, not
+    /// the argument tail alone.
+    fn spawns_family(&self, args: &str) -> bool {
+        self.spawned_parts().is_some_and(|(bin, tail)| {
+            let basename = bin.rsplit('/').next().unwrap_or(&bin);
+            tail == args && AIRLOCK_BIN_NAMES.contains(&basename)
+        })
     }
 }
 
@@ -1339,7 +1448,7 @@ fn custom_install_content(
         .filter(|retired| {
             entries
                 .iter()
-                .any(|entry| entry.holds_retired(retired) && entry.spawns(retired.command))
+                .any(|entry| entry.holds_retired(retired) && entry.spawns_family(retired.args()))
         })
         .map(|retired| retired.display)
         .collect();

@@ -11,8 +11,15 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Socket file name inside the runtime directory.
+/// The release's socket file name inside the runtime directory
+/// (dev-identity spec, 2026-11-29): byte-stable, pinned by test.
+#[cfg(not(feature = "dev-identity"))]
 pub const SOCKET_NAME: &str = "airlock.sock";
+
+/// The dev build's socket: its own singleton slot, so a dev daemon and
+/// an installed release run side by side, each answering its own stubs.
+#[cfg(feature = "dev-identity")]
+pub const SOCKET_NAME: &str = "airlock-dev.sock";
 
 /// Ack byte the daemon writes after applying a command.
 pub const ACK: u8 = b'a';
@@ -300,8 +307,26 @@ mod tests {
     fn socket_path_joins_the_runtime_dir() {
         assert_eq!(
             socket_path_from(Some("/run/user/1000")),
-            Some(PathBuf::from("/run/user/1000/airlock.sock"))
+            Some(Path::new("/run/user/1000").join(SOCKET_NAME))
         );
+    }
+
+    /// The dev identity's socket (dev-identity spec, 2026-11-29): a dev
+    /// daemon and an installed release each own their own singleton slot,
+    /// never contending for one socket file.
+    #[cfg(feature = "dev-identity")]
+    #[test]
+    fn the_dev_build_owns_the_dev_socket_name() {
+        assert_eq!(SOCKET_NAME, "airlock-dev.sock");
+    }
+
+    /// The release socket is byte-stable (dev-identity spec, 2026-11-29):
+    /// installed stubs and daemons resolve this name; a dev-form leak into
+    /// the release build fails here.
+    #[cfg(not(feature = "dev-identity"))]
+    #[test]
+    fn the_release_build_owns_the_plain_socket_name() {
+        assert_eq!(SOCKET_NAME, "airlock.sock");
     }
 
     #[test]

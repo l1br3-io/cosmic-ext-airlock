@@ -87,6 +87,41 @@ terminal convenience: the guest shell reads `~/.profile` at login, so a
 log out/in is needed once if you want the bare command. Later pushes to
 the same path need nothing.
 
+### The dev instance beside the stock release
+
+The dev-identity feature (2026-11-29) gives the dev tree its own
+complete identity — socket `airlock-dev.sock`, config
+`~/.config/airlock-dev/`, desktop entry and icon `…Airlock.Dev.*` — so a
+dev build runs beside an installed release instead of clobbering it. The
+gesture itself is one shared keybind: `airlock-dev install` points
+Alt+Tab at the dev image, `airlock install` points it back; the two
+daemons coexist either way, each answering its own stubs.
+
+The host-side harness stages the dev identity (`just dev-install`:
+builds the dev leg, installs the fence launcher `~/.local/bin/airlock-dev`
+and the dev desktop file; `just dev-reload`, `dev-stop`, `dev-uninstall`
+touch only the dev instance). Inside the VM, the flow rides the same
+push/install plumbing with two overrides:
+
+```bash
+just dev-install                     # host: build the dev leg + stage the launcher
+BINARY="$PWD/target/debug/airlock-dev-image" just vm-push
+VM_BIN="$VM_HOME/.local/bin/airlock-dev-image" just vm-install
+```
+
+Typical rehearsal: stock release installed first (`just vm-push` +
+`vm-install` as above), then the dev push/install — the guest now runs
+both identities, and each `install` flips the gesture to its own binary.
+`airlock-dev install --uninstall` restores whatever the release takeover
+replaced (the marker chain is shared and identity-agnostic), and the
+install report names every claim it made.
+
+The fence: every launch through the `airlock-dev` launcher rides a
+systemd-run user scope capped at `AIRLOCK_DEV_MEM_MAX` (4 GiB) high
+watermark `AIRLOCK_DEV_MEM_HIGH` (3 GiB), so a runaway dev build dies at
+its own cgroup. Keybind spawns go straight to the image path (outside
+the fence) — the same absolute-path property the release has.
+
 ### Manual bootstrap (before the guest agent exists)
 
 ```bash

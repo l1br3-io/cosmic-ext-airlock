@@ -56,6 +56,16 @@ use crate::ipc::Direction;
 use crate::switcher::{Handle, Snapshot, Toplevel, Workspace, WorkspaceId};
 use crate::ui::{self, GestureInput, GestureKey, OverlayModel, PointerInput, RowKind};
 
+/// The release overlay's layer-shell namespace (dev-identity spec,
+/// 2026-11-29): byte-stable, pinned by test.
+#[cfg(not(feature = "dev-identity"))]
+const LAYER_NAMESPACE: &str = "airlock";
+
+/// The dev overlay's namespace: its own surface identity, so compositor
+/// tooling can tell a dev card from an installed release's.
+#[cfg(feature = "dev-identity")]
+const LAYER_NAMESPACE: &str = "airlock-dev";
+
 /// A required protocol the compositor does not offer at a sufficient version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MissingProtocol {
@@ -1081,8 +1091,13 @@ impl Overlay {
             scale,
         } = env;
         let surface = compositor.create_surface(qh);
-        let layer =
-            layer_shell.create_layer_surface(qh, surface, Layer::Overlay, Some("airlock"), output);
+        let layer = layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some(LAYER_NAMESPACE),
+            output,
+        );
         // No anchor edges: the surface centers in its output.
         layer.set_anchor(Anchor::empty());
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
@@ -1726,6 +1741,22 @@ mod tests {
     #[test]
     fn check_passes_when_all_protocols_present() {
         assert_eq!(check_protocols(true, Some(3), true, true), Ok(()));
+    }
+
+    /// The dev overlay's namespace (dev-identity spec, 2026-11-29):
+    /// compositor tooling can tell a dev card from the release's.
+    #[cfg(feature = "dev-identity")]
+    #[test]
+    fn the_dev_overlay_namespaces_itself_airlock_dev() {
+        assert_eq!(LAYER_NAMESPACE, "airlock-dev");
+    }
+
+    /// The release namespace is byte-stable (dev-identity spec,
+    /// 2026-11-29); a dev-form leak into the release build fails here.
+    #[cfg(not(feature = "dev-identity"))]
+    #[test]
+    fn the_release_overlay_namespaces_itself_airlock() {
+        assert_eq!(LAYER_NAMESPACE, "airlock");
     }
 
     #[test]

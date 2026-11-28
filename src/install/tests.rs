@@ -1041,13 +1041,23 @@ fn read_file(path: &Path) -> String {
 fn locations_for(dir: &Path) -> Locations {
     let shortcuts = dir.join("config/cosmic/com.system76.CosmicSettings.Shortcuts/v1");
     let data = dir.join("share");
+    // The asset and config names follow the identity under test, so the
+    // fixtures exercise whichever build this leg compiled (dev-identity
+    // spec, 2026-11-29).
     Locations {
         system_actions: shortcuts.join("system_actions"),
         system_default: dir.join("usr-share/system_actions"),
         custom: shortcuts.join("custom"),
-        icon: data.join("icons/hicolor/scalable/apps/io.github.l1br3-io.Airlock.svg"),
-        desktop: data.join("applications/io.github.l1br3-io.Airlock.desktop"),
-        config: dir.join("config/airlock/config.toml"),
+        icon: data
+            .join("icons/hicolor/scalable/apps")
+            .join(format!("{ASSET_STEM}.svg")),
+        desktop: data
+            .join("applications")
+            .join(format!("{ASSET_STEM}.desktop")),
+        config: dir
+            .join("config")
+            .join(crate::settings::CONFIG_SUBDIR)
+            .join("config.toml"),
         bin: PathBuf::from(TEST_BIN),
     }
 }
@@ -1367,7 +1377,9 @@ fn install_places_both_assets_from_the_binary() {
     assert_eq!(fs::read(&locations.icon).expect("icon placed"), ICON_SVG);
     assert_eq!(
         fs::read(&locations.desktop).expect("desktop entry placed"),
-        DESKTOP_ENTRY
+        // The identity's install bytes: the shipped text in the release
+        // leg, the dev rewrite under dev-identity (spec 2026-11-29).
+        desktop_entry_bytes().as_ref()
     );
     assert!(
         report.contains("app assets"),
@@ -1387,8 +1399,8 @@ fn reinstall_rewrites_the_same_asset_bytes() {
     run_at(false, &locations).expect("re-install");
     assert_eq!(
         fs::read(&locations.desktop).expect("desktop entry placed"),
-        DESKTOP_ENTRY,
-        "re-install must rewrite the embedded bytes"
+        desktop_entry_bytes().as_ref(),
+        "re-install must rewrite the identity's bytes"
     );
 }
 
@@ -1508,4 +1520,288 @@ fn a_binary_path_with_whitespace_is_quoted_in_the_spawn_string() {
         spawn_command(Path::new("/opt/airlock"), SHOW_ALL_ARGS),
         "/opt/airlock show-all-windows"
     );
+}
+
+// --- dev-identity: per-leg asset pins (spec 2026-11-29) ---------------
+
+/// The release build installs the plain app-id names: byte-stable, so
+/// installed stubs and desktop lookups resolve them; a dev-form leak into
+/// the release build fails here.
+#[cfg(not(feature = "dev-identity"))]
+#[test]
+fn the_release_build_installs_the_plain_asset_names() {
+    assert_eq!(
+        format!("{ASSET_STEM}.svg"),
+        "io.github.l1br3-io.Airlock.svg"
+    );
+    assert_eq!(
+        format!("{ASSET_STEM}.desktop"),
+        "io.github.l1br3-io.Airlock.desktop"
+    );
+    assert_eq!(
+        crate::settings::CONFIG_SUBDIR,
+        "airlock",
+        "the release starter config lives under the plain dir"
+    );
+    assert_eq!(
+        desktop_entry_bytes(),
+        Cow::Borrowed(DESKTOP_ENTRY),
+        "the release desktop bytes are the shipped text, unmodified"
+    );
+}
+
+/// The dev build installs its own names and its own desktop content:
+/// Name gains "(Dev)", Exec runs the dev launcher, Icon names the dev
+/// icon — the three identity lines; every other line rides unchanged.
+#[cfg(feature = "dev-identity")]
+#[test]
+fn the_dev_build_installs_the_dev_asset_names_and_content() {
+    assert_eq!(
+        format!("{ASSET_STEM}.svg"),
+        "io.github.l1br3-io.Airlock.Dev.svg"
+    );
+    assert_eq!(
+        format!("{ASSET_STEM}.desktop"),
+        "io.github.l1br3-io.Airlock.Dev.desktop"
+    );
+    assert_eq!(
+        crate::settings::CONFIG_SUBDIR,
+        "airlock-dev",
+        "the dev starter config lives under the dev dir"
+    );
+
+    let dev = dev_desktop_entry(DESKTOP_ENTRY);
+    let release = String::from_utf8(DESKTOP_ENTRY.to_vec()).expect("utf-8");
+    assert_eq!(
+        dev.lines()
+            .filter(|line| line.starts_with("Name=")
+                || line.starts_with("Exec=")
+                || line.starts_with("Icon="))
+            .collect::<Vec<_>>(),
+        vec![
+            "Name=Airlock (Dev)",
+            "Exec=airlock-dev list",
+            "Icon=io.github.l1br3-io.Airlock.Dev",
+        ],
+        "the three identity lines carry the dev forms"
+    );
+    let untouched: Vec<&str> = dev
+        .lines()
+        .filter(|line| {
+            !line.starts_with("Name=") && !line.starts_with("Exec=") && !line.starts_with("Icon=")
+        })
+        .collect();
+    let release_untouched: Vec<&str> = release
+        .lines()
+        .filter(|line| {
+            !line.starts_with("Name=") && !line.starts_with("Exec=") && !line.starts_with("Icon=")
+        })
+        .collect();
+    assert_eq!(
+        untouched, release_untouched,
+        "every other line rides unchanged"
+    );
+    assert!(
+        dev.starts_with(&format!(
+            "{}\n",
+            release.lines().next().expect("shipped entry has a header")
+        )),
+        "the header line survives"
+    );
+    assert!(dev.ends_with('\n'), "the trailing newline survives");
+}
+
+// --- dev-identity: cross-identity ownership (spec 2026-11-29) ----------
+
+/// The binary the *other* identity installs, as seen from this leg: the
+/// release's cargo path under the dev feature, the dev image under the
+/// plain leg. Neither identity knows where the other is installed, so
+/// ownership must recognize the family by basename.
+fn foreign_bin() -> &'static str {
+    if cfg!(feature = "dev-identity") {
+        "/usr/bin/airlock"
+    } else {
+        "/home/u/dev/target/debug/airlock-dev-image"
+    }
+}
+
+/// The flip workflow: a takeover written by the other identity holds the
+/// same keys while spawning its own commands. This install claims those
+/// entries and rebinds them — never reported as user-held, never skipped.
+#[test]
+fn an_install_claims_the_other_identitys_custom_entries() {
+    let user = concat!(
+        "{\n",
+        "    (\n",
+        "        modifiers: [\n",
+        "            Alt,\n",
+        "        ],\n",
+        "        key: \"grave\",\n",
+        "    ): Spawn(\"FOREIGN same-app\"),\n",
+        "    (\n",
+        "        modifiers: [\n",
+        "            Super,\n",
+        "        ],\n",
+        "        key: \"A\",\n",
+        "    ): Spawn(\"xeyes\"),\n",
+        "}\n",
+    )
+    .replace("FOREIGN same-app", &format!("{} same-app", foreign_bin()));
+    let install =
+        custom_install_content(Some(&user), "Escape", Path::new(TEST_BIN)).expect("install");
+    assert!(
+        install.skipped.is_empty(),
+        "the other identity's entry is claimed, not skipped: {:?}",
+        install.skipped
+    );
+    assert!(
+        install.in_place.contains(&"Alt+grave".to_string()),
+        "the grave binding lands in place: {:?}",
+        install.in_place
+    );
+    // The other identity's entry is gone from the rebuilt content; the
+    // user's unrelated entry rides unchanged.
+    assert!(
+        !install
+            .content
+            .contains(&format!("{} same-app", foreign_bin())),
+        "the foreign command is rebinding away: {}",
+        install.content
+    );
+    assert!(install.content.contains("Spawn(\"xeyes\")"));
+}
+
+/// The same claim, markerless: a hand-edited `system_actions` file whose
+/// switcher keys run the other identity's binary is airlock's own, so
+/// uninstall restores the system defaults instead of reporting
+/// "no airlock takeover" and stranding the other install's entries.
+#[test]
+fn an_uninstall_restores_the_other_identitys_markerless_takeover() {
+    let user = concat!(
+        "{\n",
+        "    WindowSwitcher: \"FOREIGN alt-tab\",\n",
+        "    WindowSwitcherPrevious: \"FOREIGN shift-alt-tab\",\n",
+        "}\n",
+    )
+    .replace("FOREIGN", foreign_bin());
+    match uninstall_content(&user, SYSTEM_DEFAULT, Path::new(TEST_BIN)).expect("uninstall") {
+        UninstallOutcome::Restored { content, .. } => {
+            // The restore swaps the two switcher lines for the system
+            // default's and preserves every other byte of the file.
+            let expected = concat!(
+                "{\n",
+                "    WindowSwitcher: \"cosmic-launcher alt-tab\",\n",
+                "    WindowSwitcherPrevious: \"cosmic-launcher shift-alt-tab\",\n",
+                "}\n",
+            );
+            assert_eq!(content, expected, "the foreign takeover restores");
+        }
+        other => panic!("expected Restored, got {other:?}"),
+    }
+}
+
+/// The retired quick-toggle matcher recognizes the whole family: an
+/// Alt+Escape entry spawning the other identity's `quick-toggle` is
+/// airlock's own stale binding, migrated away rather than skipped as
+/// user-held.
+#[test]
+fn the_other_identitys_retired_quick_toggle_migrates() {
+    let user = concat!(
+        "{\n",
+        "    (modifiers: [Alt], key: \"Escape\", description: Some(\"Airlock: quick toggle\")): Spawn(\"FOREIGN quick-toggle\"),\n",
+        "}\n",
+    )
+    .replace("FOREIGN", foreign_bin());
+    let install =
+        custom_install_content(Some(&user), "Escape", Path::new(TEST_BIN)).expect("install");
+    assert_eq!(
+        install.migrated,
+        vec!["Alt+Esc"],
+        "the stale entry migrates"
+    );
+    assert!(
+        install.skipped.is_empty(),
+        "the migrated binding is not skipped: {:?}",
+        install.skipped
+    );
+}
+
+/// A genuinely user-held binding that merely *mentions* an airlock-family
+/// name in its own program is still never taken: the family rule matches
+/// the family binaries with the binding's argument tail, nothing else.
+#[test]
+fn a_user_program_with_family_like_args_is_still_skipped() {
+    let user = concat!(
+        "{\n",
+        "    (\n",
+        "        modifiers: [\n",
+        "            Alt,\n",
+        "        ],\n",
+        "        key: \"grave\",\n",
+        "    ): Spawn(\"/opt/myairlock-tools same-app\"),\n",
+        "}\n",
+    );
+    let install =
+        custom_install_content(Some(user), "Escape", Path::new(TEST_BIN)).expect("install");
+    assert_eq!(
+        install.skipped,
+        vec!["Alt+grave".to_string()],
+        "a foreign basename with airlock-like args stays user-held"
+    );
+}
+
+/// The marker chain survives a release → dev → dev-uninstall →
+/// release-uninstall round trip (dev-identity spec, 2026-11-29): the
+/// dev install keeps the release's first backup, the dev uninstall
+/// restores the pristine pre-release file byte-exactly, and the release
+/// uninstall then finds nothing left to do.
+#[test]
+fn the_marker_chain_survives_a_release_dev_release_round_trip() {
+    let bin_release = Path::new("/opt/airlock/airlock");
+    let bin_dev = Path::new("/home/u/dev/target/debug/airlock-dev-image");
+
+    // Release install over a pre-existing user file: the backup records
+    // the user's original switcher lines.
+    let installed =
+        install_content(Some(USER_EXISTING), SYSTEM_DEFAULT, bin_release).expect("release install");
+    assert!(
+        installed.contains(&format!("{MARKER_PREFIX}{SWITCHER_KEY}=")),
+        "the release backup rides the marker lines:\n{installed}"
+    );
+    let first_marker = installed
+        .lines()
+        .find(|line| line.starts_with(MARKER_PREFIX))
+        .expect("a marker line exists")
+        .to_string();
+
+    // Dev install over it: the first backup is authoritative and kept, the
+    // switcher lines rebind to the dev image.
+    let dev_installed =
+        install_content(Some(&installed), SYSTEM_DEFAULT, bin_dev).expect("dev install");
+    assert!(
+        dev_installed.contains(&spawn_command(bin_dev, NEXT_ARGS)),
+        "the dev install claims the switcher lines:\n{dev_installed}"
+    );
+    assert!(
+        dev_installed.contains(&first_marker),
+        "the dev install never overwrites the first backup:\n{dev_installed}"
+    );
+
+    // Dev uninstall: restores the marked originals byte-exactly.
+    match uninstall_content(&dev_installed, SYSTEM_DEFAULT, bin_dev).expect("dev uninstall") {
+        UninstallOutcome::Restored {
+            content,
+            best_effort,
+        } => {
+            assert!(!best_effort, "a marked restore is exact");
+            assert_eq!(content, USER_EXISTING, "the chain ends pristine");
+        }
+        other => panic!("expected Restored, got {other:?}"),
+    }
+
+    // Release uninstall: nothing airlock remains.
+    assert!(matches!(
+        uninstall_content(USER_EXISTING, SYSTEM_DEFAULT, bin_release).expect("release uninstall"),
+        UninstallOutcome::NotInstalled
+    ));
 }

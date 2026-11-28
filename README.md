@@ -245,6 +245,11 @@ the GitHub org. A Launchpad PPA and Flathub are on the roadmap without dates
   keybind keeps working regardless of repo state
 - `just run` — daemon from the dev tree; `just stop` first if the installed
   one is serving (single-instance socket)
+- `just dev-install` — a second, parallel `airlock-dev` identity beside
+  any installed release: its own socket, config, and desktop files, with
+  `dev-reload` / `dev-stop` / `dev-uninstall` touching only it. Takeover
+  flips with `airlock-dev install` / `airlock install` — see the
+  [VM guide](https://github.com/l1br3-io/cosmic-ext-airlock/blob/main/docs/vm-development.md)
 - Gates: `just test`, `just check` (clippy, warnings denied), `just
   fmt-check`. Runtime needs COSMIC hardware — the
   [hardware checklist](https://github.com/l1br3-io/cosmic-ext-airlock/blob/main/docs/hardware-checklist.md)

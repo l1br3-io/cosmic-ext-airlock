@@ -40,10 +40,15 @@ build: (quietly "cargo build")
 # Release build (COSMIC justfile convention).
 release: (quietly "cargo build --release")
 
-# Quality gate: clippy with warnings denied; the shell scripts parse
-# (install.sh must stay POSIX sh: it is piped to `sh`; vm.sh is bash).
+# Quality gate: clippy with warnings denied, run twice — the plain leg
+# (the release identity) and the dev-identity leg (the dev forms):
+# cfg'd-out dev code otherwise never compiles and breaks invisibly (the
+# dropterm lesson; dev-identity spec, 2026-11-29). The shell scripts
+# parse on the plain leg (install.sh must stay POSIX sh: it is piped to
+# `sh`; vm.sh is bash).
 check:
-	{{just_executable()}} quietly 'cargo clippy --all-targets --all-features --locked -- -D warnings'
+	{{just_executable()}} quietly 'cargo clippy --all-targets --locked -- -D warnings'
+	{{just_executable()}} quietly 'cargo clippy --all-targets --features=dev-identity --locked -- -D warnings'
 	sh -n scripts/install.sh
 	bash -n scripts/vm.sh
 
@@ -55,8 +60,14 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
-# Verification gate: full test suite.
-test: (quietly "cargo test --all-targets --all-features")
+# Verification gate: full test suite, twice — the plain leg pins the
+# release identity, the dev-identity leg pins the dev forms. --all-features
+# can no longer be the gate: with a feature in the tree it flips the
+# identity, which would silently stop testing the release forms
+# (dev-identity spec, 2026-11-29).
+test:
+    {{just_executable()}} quietly 'cargo test --all-targets --locked'
+    {{just_executable()}} quietly 'cargo test --all-targets --features=dev-identity --locked'
 
 # Dev loop: build and run the daemon from the dev tree (foreground). Only
 # one daemon can run at a time: if the installed daemon is serving, stop
@@ -70,6 +81,99 @@ run:
 # `just install` (a running daemon keeps the old code until stopped).
 stop:
 	-@pkill -x airlock
+
+# --- dev instance (dev-identity spec, 2026-11-29) ------------------------
+#
+# A second, parallel `airlock-dev` identity beside any installed release:
+# the dev-identity feature build under its own image name, a fence
+# launcher, and recipes that touch only the dev instance — its socket,
+# config, and desktop files are its own, so the two identities coexist and
+# `airlock install` / `airlock-dev install` flip the gesture in one
+# command each way. The takeover itself runs inside a COSMIC session (the
+# VM: see docs/vm-development.md) — never on the host, same rule as the
+# release.
+
+# Where the dev launcher lives (XDG_BIN_HOME's own convention).
+dev-bin-dir := env('XDG_BIN_HOME', home_directory() / '.local' / 'bin')
+dev-bin := dev-bin-dir / 'airlock-dev'
+
+# The dev identity's own binary image: the feature-flagged debug build
+# installed under its dev name. Every consumer — the launcher, dev-reload,
+# the keybinds an `airlock-dev install` writes — runs the image, never the
+# shared debug bin, so process matching can never confuse the identities.
+dev-image := justfile_directory() / 'target/debug/airlock-dev-image'
+
+# The dev instance's memory fence (dropterm's carried armor): every launch
+# rides a systemd-run scope, so a runaway dev build dies at its own cgroup
+# instead of OOM-ing the machine. Launch-time env overridable.
+dev-mem-max := env('AIRLOCK_DEV_MEM_MAX', '4G')
+dev-mem-high := env('AIRLOCK_DEV_MEM_HIGH', '3G')
+
+# `pkill -f` pattern matching only the dev instance. One alternative on
+# purpose: every dev command line — the launcher, the image, a
+# systemd-run scope wrapping it — contains the plain substring
+# `airlock-dev`, so a second image-path alternative would be redundant
+# AND self-defeating (its own text would carry the plain substring the
+# first alternative matches, as the recipe's own `sh -c` command line
+# does). The one bracket `[a]` breaks exactly that self-reference: the
+# recipe line holds `[a]irlock-dev`, which contains no plain
+# `airlock-dev`. The installed release never matches: leaving it running
+# through a dev cycle is the point of the dev-identity split.
+dev-kill-pattern := '[a]irlock-dev'
+
+# Where the dev identity's desktop file lands.
+dev-data-dir := env('XDG_DATA_HOME', home_directory() / '.local' / 'share')
+dev-desktop := dev-data-dir / 'applications' / 'io.github.l1br3-io.Airlock.Dev.desktop'
+
+# Builds the dev leg and stages everything the dev identity runs from: the
+# dev image, the fence launcher at ~/.local/bin/airlock-dev, and the dev
+# desktop file (Name "(Dev)", Exec through the launcher, dev icon) derived
+# from the shipped entry. rm BEFORE writing the launcher: an older one may
+# be a symlink to the image, and `cat >` through it would overwrite the
+# BINARY with this script (dropterm's 2026-11-18 recursion — every launch
+# then exec'd the script on itself). Removing first guarantees a regular
+# file. The takeover is a separate, session-side step: `airlock-dev
+# install` (dev-reload keeps an existing takeover working without it).
+dev-install: (quietly "cargo build --features=dev-identity")
+	#!/usr/bin/env sh
+	set -eu
+	install -Dm0755 target/debug/airlock "{{dev-image}}"
+	install -d "{{dev-bin-dir}}"
+	rm -f "{{dev-bin}}"
+	cat > "{{dev-bin}}" <<'EOF'
+	#!/bin/sh
+	exec systemd-run --user --scope --quiet \
+	  -p MemoryMax="${AIRLOCK_DEV_MEM_MAX:-4G}" \
+	  -p MemoryHigh="${AIRLOCK_DEV_MEM_HIGH:-3G}" \
+	  -p MemorySwapMax=0 -- "{{dev-image}}" "$@"
+	EOF
+	chmod 0755 "{{dev-bin}}"
+	install -d "{{dev-data-dir / 'applications'}}"
+	sed -e 's/^Name=.*/Name=Airlock (Dev)/' -e 's/^Exec=.*/Exec=airlock-dev list/' -e 's|^Icon=.*|Icon=io.github.l1br3-io.Airlock.Dev|' res/io.github.l1br3-io.Airlock.desktop > "{{dev-desktop}}"
+
+# Kills the running dev instance only, rebuilds, reinstalls the image,
+# restarts under the fence. An installed release keeps running — the two
+# identities coexist, each answering its own launcher and socket. An
+# existing takeover keeps working across reloads: the keybinds spawn the
+# image path, which this recipe just refreshed.
+dev-reload:
+	{{just_executable()}} quietly 'cargo build --features=dev-identity'
+	install -Dm0755 target/debug/airlock "{{dev-image}}"
+	-pkill -f '{{dev-kill-pattern}}'
+	sleep 0.3
+	systemd-run --user --scope --quiet -p MemoryMax={{dev-mem-max}} \
+	  -p MemoryHigh={{dev-mem-high}} -p MemorySwapMax=0 -- "{{dev-image}}"
+
+# Stops the dev instance only. The release daemon — and today's
+# `just stop` — is untouched.
+dev-stop:
+	-pkill -f '{{dev-kill-pattern}}'
+
+# Removes the dev footprint — the launcher and the dev desktop file. The
+# dev config and socket (~/.config/airlock-dev/, $XDG_RUNTIME_DIR/
+# airlock-dev.sock) stay behind for the user to keep or delete.
+dev-uninstall:
+	rm -f "{{dev-bin}}" "{{dev-desktop}}"
 
 # Regenerate docs/img/overlay-card.png (the README hero) and its
 # byte-identical site/assets/overlay-card.png copy: the overlay-preview

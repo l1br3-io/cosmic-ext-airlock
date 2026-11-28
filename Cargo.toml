@@ -44,6 +44,18 @@ pkg-url = "{ repo }/releases/download/v{ version }/airlock-{ target }-v{ version
 bin-dir = "{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
+# The dev build's identity (dev-identity spec, 2026-11-29, modeled on
+# cosmic-ext-dropterm's same-named feature): every runtime name carries
+# its dev form — its own singleton socket, config directory, desktop
+# entry, and layer namespace — so a dev build never shares files with,
+# or contends with, an installed release. Never default: release
+# artifacts carry the plain identity. A cargo feature, not an
+# environment variable: cargo does not fingerprint env vars, so an
+# `option_env!` identity would silently reuse stale binaries between
+# identity flips.
+[features]
+dev-identity = []
+
 [dependencies]
 cosmic-client-toolkit = "0.2.0"
 # The card's typeface, per docs/research/cosmic-appearance-stores.md and
