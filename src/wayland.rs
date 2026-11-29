@@ -266,6 +266,23 @@ impl DisplayChoice {
     }
 }
 
+/// What the compositor offers the glass card (cosmic-glass, 2026-11-29):
+/// the one seam the daemon's resolution consults, so a card is never
+/// painted translucent without a blur behind it. Each part is true
+/// exactly when its binding is in hand: `blur`, the background-effect
+/// manager; `capability`, that manager's blur bit; `corners`, the
+/// corner-radius manager. All false is the solid card.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GlassSupport {
+    /// The compositor advertises `ext_background_effect_manager_v1`.
+    pub blur: bool,
+    /// The compositor advertises the corner-radius manager, the one
+    /// that shapes a layer surface's blur.
+    pub corners: bool,
+    /// The background-effect manager answered with the blur bit.
+    pub capability: bool,
+}
+
 /// The render scale for a reported output scale: `max(2, scale)`, so
 /// HiDPI outputs get native pixels instead of an upscaled blur, and a
 /// compositor's placeholder scale of 1 never draws below the floor.
@@ -2125,6 +2142,13 @@ impl Session {
                 .find_map(|(output, mapped)| (*mapped == id).then(|| output.clone())),
             DisplayChoice::NoOutputs => None,
         }
+    }
+
+    /// What this session's compositor offers the glass card, read once
+    /// at open beside the palette and frozen with it. All false while
+    /// the session binds neither protocol: the card is solid.
+    pub fn glass_support(&self) -> GlassSupport {
+        GlassSupport::default()
     }
 
     /// The logical width a monitor reported: what `columns = "auto"`

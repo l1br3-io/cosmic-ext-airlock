@@ -956,6 +956,27 @@ impl Palette {
         self
     }
 
+    /// The glass card (cosmic-glass, 2026-11-29): the same colors with
+    /// the card's alpha byte replaced by the desktop's own see-through
+    /// level. The text stays opaque. The three derived fills take the
+    /// byte too, which is exactly what recomputing them over the
+    /// frosted card gives, because [`blend_over`] keeps the card's
+    /// alpha and blends the channels alone. The near-opaque pin governs
+    /// the solid card; this is the one place a palette leaves it, and
+    /// the daemon calls it only behind a blur the compositor offers.
+    pub fn frosted(mut self, alpha: u8) -> Palette {
+        let byte = u32::from(alpha) << 24;
+        for fill in [
+            &mut self.background,
+            &mut self.selected_bg,
+            &mut self.border,
+            &mut self.muted,
+        ] {
+            *fill = byte | (*fill & 0x00FF_FFFF);
+        }
+        self
+    }
+
     /// The custom card from the paired `card`/`text` keys: the two
     /// chosen colors as given, the three computed colors by the same
     /// blend system as the built-ins (band 20 %, muted 55 %, the border
@@ -10728,6 +10749,87 @@ mod tests {
             0xFA,
             "the card's near-opaque byte survives"
         );
+    }
+
+    // --- the frosted palette (cosmic-glass G3) -----------------------------
+
+    #[test]
+    fn a_frosted_palette_carries_the_alpha_on_every_fill_and_keeps_the_text_opaque() {
+        // Both polarities, the built-in cards and the followed pairs
+        // alike: the one byte that moves is the card's alpha, and the
+        // three derived fills carry it because `blend_over` keeps the
+        // card's alpha.
+        for solid in [
+            Palette::dark(),
+            Palette::light(),
+            Palette::custom(0x2B_2E_34, 0xC8_D5_E8),
+            Palette::custom(0xD7_D7_D7, 0x06_06_06),
+        ] {
+            let glass = solid.frosted(0xF0);
+            assert_eq!(
+                glass.background,
+                0xF0_00_00_00 | (solid.background & 0x00FF_FFFF)
+            );
+            for (name, glass_fill, solid_fill) in [
+                ("selected_bg", glass.selected_bg, solid.selected_bg),
+                ("border", glass.border, solid.border),
+                ("muted", glass.muted, solid.muted),
+            ] {
+                assert_eq!(glass_fill >> 24, 0xF0, "{name} carries the card's alpha");
+                assert_eq!(
+                    glass_fill & 0x00FF_FFFF,
+                    solid_fill & 0x00FF_FFFF,
+                    "{name} keeps the solid card's color"
+                );
+            }
+            assert_eq!(glass.text, solid.text, "the text stays opaque");
+            assert_eq!(glass.is_dark, solid.is_dark, "the polarity never moves");
+            // The derived fills are the same blends over the frosted
+            // card, by construction.
+            let border = if glass.is_dark { 18 } else { 22 };
+            assert_eq!(
+                glass.selected_bg,
+                blend_over(glass.background, glass.text, 20)
+            );
+            assert_eq!(
+                glass.border,
+                blend_over(glass.background, glass.text, border)
+            );
+            assert_eq!(glass.muted, blend_over(glass.background, glass.text, 55));
+        }
+    }
+
+    #[test]
+    fn a_frosted_accent_band_keeps_its_blend_at_the_frosted_alpha() {
+        let solid = Palette::custom(0x2B_2E_34, 0xC8_D5_E8)
+            .with_selection(SelectionSetting::Accent, Some(0x63_D0_DF));
+        let glass = solid.frosted(0xC2);
+        assert_eq!(
+            glass.selected_bg,
+            blend_over(glass.background, 0x63_D0_DF, 20),
+            "the band is still the accent at 20 % over the card"
+        );
+        assert_eq!(glass.selected_bg >> 24, 0xC2);
+    }
+
+    #[test]
+    fn the_solid_card_is_the_frosted_card_at_its_own_alpha() {
+        // Frosting at the solid byte is the identity, byte for byte: the
+        // solid card is one end of the same rule, not a special case.
+        for solid in [Palette::dark(), Palette::light()] {
+            assert_eq!(solid.frosted(0xFA), solid);
+        }
+    }
+
+    #[test]
+    fn a_frosted_corner_pixel_premultiplies_by_coverage_times_alpha() {
+        // The card's anti-aliased corners scale every channel, alpha
+        // included, by coverage: a frosted corner fades into the blur
+        // behind it instead of showing a hard edge.
+        let glass = Palette::dark().frosted(0xC2);
+        let half = coverage_argb(glass.background, 128);
+        assert_eq!(half >> 24, (0xC2 * 128 + 127) / 255);
+        assert_eq!(coverage_argb(glass.background, 255), glass.background);
     }
 
     #[test]

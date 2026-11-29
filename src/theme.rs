@@ -387,11 +387,6 @@ const FROSTED_ALPHA_FLOOR: u8 = 0x80;
 /// The frosted alpha when no store rung answers: `Medium` at 0.76154,
 /// cosmic-theme's default `frosted` strength through its default
 /// `alpha_map` (record §11.3), the byte the system store carries.
-// The daemon's resolution consumes it (cosmic-glass G3); the read lands
-// and pins before its caller, the unconsumed-API precedent
-// (`container_base`, `dragged_window`): an `allow`, not an `expect`,
-// until the first caller arrives.
-#[allow(dead_code)]
 pub const FROSTED_ALPHA_DEFAULT: u8 = 0xC2;
 
 /// Whether the desktop frosts its system interface for one polarity
@@ -401,9 +396,6 @@ pub const FROSTED_ALPHA_DEFAULT: u8 = 0xC2;
 /// bare RON bool. `None` on any miss (never a broken switch) with one
 /// aggregated diagnostic naming every rung that missed; the caller
 /// keeps the solid card.
-// Unconsumed until the daemon's resolution (cosmic-glass G3), the
-// precedent above.
-#[allow(dead_code)]
 pub fn frosted_system_interface(dark: bool) -> Option<bool> {
     let (value, missed) = frosted_system_interface_at(
         user_cosmic_root().as_deref(),
@@ -443,9 +435,6 @@ fn frosted_system_interface_at(
 /// decoded. `None` on any miss and on a value below [`FROSTED_ALPHA_FLOOR`]
 /// (never an invisible card), with one aggregated diagnostic; the
 /// caller then uses [`FROSTED_ALPHA_DEFAULT`].
-// Unconsumed until the daemon's resolution (cosmic-glass G3), the
-// precedent above.
-#[allow(dead_code)]
 pub fn frosted_alpha(dark: bool) -> Option<u8> {
     let (value, missed) = frosted_alpha_at(
         user_cosmic_root().as_deref(),

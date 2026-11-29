@@ -2641,6 +2641,29 @@ fn step_and_show(
                 .then(|| crate::theme::accent_base(palette.is_dark))
                 .flatten();
             palette = palette.with_selection(settings.settings.selection, accent_base);
+            // The frost resolves once the palette is final, at open,
+            // and freezes with it (cosmic-glass, 2026-11-29): the
+            // setting, the desktop's toggle, a custom pair and the
+            // compositor's support decide it through one pure rule; the
+            // two store reads run only where they can matter, and a
+            // frosted card takes the desktop's own see-through level on
+            // every fill. One journal line names the outcome and its
+            // reason. Whatever the desktop says, no blur means solid.
+            let (frost, word) = glass_decision(
+                settings.settings.glass,
+                settings.settings.pair.is_some(),
+                palette.is_dark,
+                session.glass_support(),
+                crate::theme::frosted_system_interface,
+                crate::theme::frosted_alpha,
+            );
+            if let Some(alpha) = frost {
+                palette = palette.frosted(alpha);
+            }
+            eprintln!(
+                "airlock daemon: glass {}: {word}",
+                if frost.is_some() { "on" } else { "off" }
+            );
             // The shape follows, per open like the palette: the
             // desktop's style and density derive the card's radius and
             // rhythm (a store miss is the Round + Standard default,
@@ -2812,6 +2835,79 @@ fn followed_pair(
     pair.is_none()
         .then(|| read(crate::ui::Palette::resolve(setting, system_prefers_dark, None).is_dark))
         .flatten()
+}
+
+/// Whether one open's card is frosted, and the journal's reason
+/// (cosmic-glass, 2026-11-29): one pure rule over the `glass` setting,
+/// the desktop's flag, the pair and the compositor's support.
+///
+/// - `Off` is solid and never consults the flag: "the setting".
+/// - A custom `card`/`text` pair is always solid: "a custom
+///   `card`/`text` pair".
+/// - `Auto` follows the flag, an unreadable one (`None`) being off:
+///   "the desktop". `On` skips the flag.
+/// - The support must be whole, each missing part named in turn: "no
+///   blur protocol", "no corner protocol", "no blur capability".
+///
+/// What is left is frosted: "the desktop's system interface is frosted"
+/// under `Auto`, "forced by `glass`" under `On`.
+fn resolve_glass(
+    glass: crate::ui::GlassSetting,
+    flag: Option<bool>,
+    pair_present: bool,
+    support: wayland::GlassSupport,
+) -> (bool, &'static str) {
+    use crate::ui::GlassSetting;
+    if glass == GlassSetting::Off {
+        return (false, "the setting");
+    }
+    if pair_present {
+        return (false, "a custom `card`/`text` pair");
+    }
+    let on_word = if glass == GlassSetting::On {
+        "forced by `glass`"
+    } else if flag == Some(true) {
+        "the desktop's system interface is frosted"
+    } else {
+        return (false, "the desktop");
+    };
+    if !support.blur {
+        return (false, "no blur protocol");
+    }
+    if !support.corners {
+        return (false, "no corner protocol");
+    }
+    if !support.capability {
+        return (false, "no blur capability");
+    }
+    (true, on_word)
+}
+
+/// The glass decision of one open over its two store reads, each
+/// through a closure so it runs only where it can matter: the flag is
+/// read under `Auto` without a pair, for the resolved card's polarity
+/// (`dark`); the alpha only once [`resolve_glass`] says frosted, a miss
+/// being the desktop's default level ([`crate::theme::FROSTED_ALPHA_DEFAULT`]).
+/// `Some(alpha)` is the byte the card frosts at, `None` the solid
+/// card; the second item is the journal's word. The caller passes the
+/// reads as closures; tests inject their own answer.
+fn glass_decision(
+    glass: crate::ui::GlassSetting,
+    pair_present: bool,
+    dark: bool,
+    support: wayland::GlassSupport,
+    read_flag: impl FnOnce(bool) -> Option<bool>,
+    read_alpha: impl FnOnce(bool) -> Option<u8>,
+) -> (Option<u8>, &'static str) {
+    let flag = (glass == crate::ui::GlassSetting::Auto && !pair_present)
+        .then(|| read_flag(dark))
+        .flatten();
+    let (frosted, word) = resolve_glass(glass, flag, pair_present, support);
+    let alpha = frosted
+        .then(|| read_alpha(dark))
+        .flatten()
+        .unwrap_or(crate::theme::FROSTED_ALPHA_DEFAULT);
+    (frosted.then_some(alpha), word)
 }
 
 /// The session's card width floor: the `width`/`min-width` pair
@@ -10087,6 +10183,444 @@ mod tests {
             open.as_ref().expect("open").glass,
             crate::ui::GlassSetting::Off,
             "the setting survives a step"
+        );
+    }
+
+    // --- the glass decision (cosmic-glass G3) -----------------------------
+
+    /// Every part of the compositor's glass support.
+    fn full_glass_support() -> wayland::GlassSupport {
+        wayland::GlassSupport {
+            blur: true,
+            corners: true,
+            capability: true,
+        }
+    }
+
+    /// The words the journal prints for a solid card, one per reason.
+    const GLASS_OFF_WORDS: [&str; 6] = [
+        "the setting",
+        "the desktop",
+        "a custom `card`/`text` pair",
+        "no blur protocol",
+        "no corner protocol",
+        "no blur capability",
+    ];
+
+    /// The two words the journal prints for a frosted card.
+    const GLASS_ON_WORDS: [&str; 2] = [
+        "the desktop's system interface is frosted",
+        "forced by `glass`",
+    ];
+
+    /// `glass_decision` over recording reads: `flags` and `alphas`
+    /// remember the polarity each read was asked for, `None` when it
+    /// never ran. `flag` is what the flag read answers.
+    fn decide_glass(
+        glass: crate::ui::GlassSetting,
+        pair_present: bool,
+        dark: bool,
+        support: wayland::GlassSupport,
+        flag: Option<bool>,
+        flags: &std::cell::Cell<Option<bool>>,
+        alphas: &std::cell::Cell<Option<bool>>,
+    ) -> (Option<u8>, &'static str) {
+        glass_decision(
+            glass,
+            pair_present,
+            dark,
+            support,
+            |asked| {
+                flags.set(Some(asked));
+                flag
+            },
+            |asked| {
+                alphas.set(Some(asked));
+                Some(0xF0)
+            },
+        )
+    }
+
+    #[test]
+    fn resolve_glass_follows_the_setting_before_anything_else() {
+        use crate::ui::GlassSetting;
+        let full = full_glass_support();
+        // `off` never consults the flag: a frosted desktop changes
+        // nothing, and an unreadable one is not the reason.
+        for flag in [Some(true), Some(false), None] {
+            assert_eq!(
+                resolve_glass(GlassSetting::Off, flag, false, full),
+                (false, "the setting"),
+                "{flag:?}"
+            );
+        }
+        // `auto` follows the flag; `None` (no readable answer) is off.
+        assert_eq!(
+            resolve_glass(GlassSetting::Auto, Some(true), false, full),
+            (true, "the desktop's system interface is frosted")
+        );
+        assert_eq!(
+            resolve_glass(GlassSetting::Auto, Some(false), false, full),
+            (false, "the desktop")
+        );
+        assert_eq!(
+            resolve_glass(GlassSetting::Auto, None, false, full),
+            (false, "the desktop")
+        );
+        // `on` skips the flag.
+        for flag in [Some(false), None] {
+            assert_eq!(
+                resolve_glass(GlassSetting::On, flag, false, full),
+                (true, "forced by `glass`"),
+                "{flag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_glass_never_frosts_a_custom_pair() {
+        use crate::ui::GlassSetting;
+        // The user's own card is always solid, whatever else is true.
+        for glass in [GlassSetting::Auto, GlassSetting::On] {
+            assert_eq!(
+                resolve_glass(glass, Some(true), true, full_glass_support()),
+                (false, "a custom `card`/`text` pair"),
+                "{glass:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_glass_needs_every_part_of_the_compositor_support() {
+        use crate::ui::GlassSetting;
+        let full = full_glass_support();
+        // Each missing part is named, the others all present.
+        assert_eq!(
+            resolve_glass(
+                GlassSetting::On,
+                None,
+                false,
+                wayland::GlassSupport {
+                    blur: false,
+                    ..full
+                }
+            ),
+            (false, "no blur protocol")
+        );
+        assert_eq!(
+            resolve_glass(
+                GlassSetting::On,
+                None,
+                false,
+                wayland::GlassSupport {
+                    corners: false,
+                    ..full
+                }
+            ),
+            (false, "no corner protocol")
+        );
+        assert_eq!(
+            resolve_glass(
+                GlassSetting::On,
+                None,
+                false,
+                wayland::GlassSupport {
+                    capability: false,
+                    ..full
+                }
+            ),
+            (false, "no blur capability")
+        );
+        // Nothing offered: the first missing part is the word.
+        assert_eq!(
+            resolve_glass(
+                GlassSetting::On,
+                None,
+                false,
+                wayland::GlassSupport::default()
+            ),
+            (false, "no blur protocol")
+        );
+    }
+
+    #[test]
+    fn the_glass_matrix_is_on_only_when_every_condition_holds() {
+        use crate::ui::GlassSetting;
+        let mut frosted = 0;
+        for glass in [GlassSetting::Auto, GlassSetting::On, GlassSetting::Off] {
+            for flag in [Some(true), Some(false), None] {
+                for pair_present in [false, true] {
+                    for blur in [false, true] {
+                        for corners in [false, true] {
+                            for capability in [false, true] {
+                                let support = wayland::GlassSupport {
+                                    blur,
+                                    corners,
+                                    capability,
+                                };
+                                let (on, word) = resolve_glass(glass, flag, pair_present, support);
+                                let follows = match glass {
+                                    GlassSetting::Off => false,
+                                    GlassSetting::On => true,
+                                    GlassSetting::Auto => flag == Some(true),
+                                };
+                                assert_eq!(
+                                    on,
+                                    !pair_present && blur && corners && capability && follows,
+                                    "{glass:?} {flag:?} pair {pair_present} {support:?}"
+                                );
+                                assert!(
+                                    if on {
+                                        GLASS_ON_WORDS.contains(&word)
+                                    } else {
+                                        GLASS_OFF_WORDS.contains(&word)
+                                    },
+                                    "{glass:?} {flag:?} pair {pair_present} {support:?}: {word}"
+                                );
+                                frosted += usize::from(on);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Auto frosts one way (flag true, no pair, all support); `on`
+        // frosts under each of the three flag answers.
+        assert_eq!(frosted, 4);
+    }
+
+    #[test]
+    fn the_glass_reads_run_only_when_they_can_matter() {
+        use crate::ui::GlassSetting;
+        let full = full_glass_support();
+        let flags = std::cell::Cell::new(None);
+        let alphas = std::cell::Cell::new(None);
+
+        // `off` reads neither.
+        assert_eq!(
+            decide_glass(
+                GlassSetting::Off,
+                false,
+                true,
+                full,
+                Some(true),
+                &flags,
+                &alphas
+            ),
+            (None, "the setting")
+        );
+        assert_eq!(
+            (flags.get(), alphas.get()),
+            (None, None),
+            "`off` reads nothing"
+        );
+
+        // A present pair reads neither, under `auto` and under `on`.
+        for glass in [GlassSetting::Auto, GlassSetting::On] {
+            assert_eq!(
+                decide_glass(glass, true, true, full, Some(true), &flags, &alphas),
+                (None, "a custom `card`/`text` pair"),
+                "{glass:?}"
+            );
+            assert_eq!(
+                (flags.get(), alphas.get()),
+                (None, None),
+                "a pair reads nothing under {glass:?}"
+            );
+        }
+
+        // `on` skips the flag and reads the alpha.
+        assert_eq!(
+            decide_glass(
+                GlassSetting::On,
+                false,
+                true,
+                full,
+                Some(false),
+                &flags,
+                &alphas
+            ),
+            (Some(0xF0), "forced by `glass`")
+        );
+        assert_eq!((flags.get(), alphas.get()), (None, Some(true)));
+
+        // `auto` reads the flag; a desktop that is not frosted stops
+        // there, and the alpha is never asked for.
+        let flags = std::cell::Cell::new(None);
+        let alphas = std::cell::Cell::new(None);
+        assert_eq!(
+            decide_glass(
+                GlassSetting::Auto,
+                false,
+                false,
+                full,
+                Some(false),
+                &flags,
+                &alphas
+            ),
+            (None, "the desktop")
+        );
+        assert_eq!((flags.get(), alphas.get()), (Some(false), None));
+
+        // A frosted desktop reads the alpha too, for the same polarity.
+        assert_eq!(
+            decide_glass(
+                GlassSetting::Auto,
+                false,
+                false,
+                full,
+                Some(true),
+                &flags,
+                &alphas
+            ),
+            (Some(0xF0), "the desktop's system interface is frosted")
+        );
+        assert_eq!((flags.get(), alphas.get()), (Some(false), Some(false)));
+
+        // Without the compositor's support the flag is still read (the
+        // setting follows the desktop) but the alpha is not: it cannot
+        // matter on a solid card.
+        let flags = std::cell::Cell::new(None);
+        let alphas = std::cell::Cell::new(None);
+        assert_eq!(
+            decide_glass(
+                GlassSetting::Auto,
+                false,
+                true,
+                wayland::GlassSupport::default(),
+                Some(true),
+                &flags,
+                &alphas
+            ),
+            (None, "no blur protocol")
+        );
+        assert_eq!((flags.get(), alphas.get()), (Some(true), None));
+    }
+
+    #[test]
+    fn a_missed_alpha_read_frosts_at_the_desktops_default() {
+        use crate::ui::GlassSetting;
+        // No store rung answers (or one answered below the floor): the
+        // card frosts at cosmic-theme's own `Medium`, never solid, and
+        // never at an Airlock-chosen level.
+        assert_eq!(
+            glass_decision(
+                GlassSetting::On,
+                false,
+                true,
+                full_glass_support(),
+                |_| None,
+                |_| None
+            ),
+            (
+                Some(crate::theme::FROSTED_ALPHA_DEFAULT),
+                "forced by `glass`"
+            )
+        );
+        assert_eq!(crate::theme::FROSTED_ALPHA_DEFAULT, 0xC2);
+        // A read that answers is the answer, not the default.
+        assert_eq!(
+            glass_decision(
+                GlassSetting::On,
+                false,
+                true,
+                full_glass_support(),
+                |_| None,
+                |_| Some(0xF0)
+            )
+            .0,
+            Some(0xF0)
+        );
+    }
+
+    #[test]
+    fn a_solid_decision_leaves_the_palette_byte_identical() {
+        use crate::ui::GlassSetting;
+        let palette = Palette::custom(0x2B_2E_34, 0xC8_D5_E8)
+            .with_selection(crate::ui::SelectionSetting::Accent, Some(0x63_D0_DF));
+        let (frost, word) = decide_glass(
+            GlassSetting::Off,
+            false,
+            true,
+            full_glass_support(),
+            Some(true),
+            &std::cell::Cell::new(None),
+            &std::cell::Cell::new(None),
+        );
+        assert_eq!((frost, word), (None, "the setting"));
+        assert_eq!(
+            frost.map_or(palette, |alpha| palette.frosted(alpha)),
+            palette
+        );
+    }
+
+    #[test]
+    fn an_open_session_keeps_its_frozen_frosted_palette_across_a_glass_edit() {
+        // The freeze, the followed palette's twin: the frosted card is
+        // resolved once at open and baked into the palette the session
+        // freezes, so a desktop toggle landing mid-gesture (here: the
+        // solid card the next press would paint) changes nothing until
+        // the session closes.
+        let snap = snapshot(
+            vec![
+                toplevel(1, &[1], State::ACTIVATED, 30),
+                toplevel(2, &[1], State::default(), 20),
+            ],
+            Some(1),
+        );
+        let (frost, _) = decide_glass(
+            crate::ui::GlassSetting::Auto,
+            false,
+            true,
+            full_glass_support(),
+            Some(true),
+            &std::cell::Cell::new(None),
+            &std::cell::Cell::new(None),
+        );
+        let frosted = Palette::custom(0x2B_2E_34, 0xC8_D5_E8).frosted(frost.expect("frosted"));
+        let mut open = None;
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            frosted,
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        assert_eq!(open.as_ref().expect("session opened").palette, frosted);
+
+        // The desktop's toggle goes off between presses; the open
+        // session still paints the frosted card it was opened with.
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            Palette::custom(0x2B_2E_34, 0xC8_D5_E8),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        assert_eq!(
+            open.as_ref().expect("session still open").palette,
+            frosted,
+            "a mid-gesture glass edit must not repaint the open session"
         );
     }
 
