@@ -48,6 +48,12 @@ observe, not internal mechanics.
 
 ### Changed
 
+- **The width keys accept `"800px"`.** `width`, `min-width` and
+  `max-width` read a pixel count written as a string with its unit the
+  same as the bare number, so `min-width = "800px"` now sets the floor
+  instead of failing the whole settings file. A quoted bare number,
+  `"640"`, is still an error, and a bad value still keeps the last-good
+  settings.
 - **`airlock list` names your monitors.** It prints an `outputs:` line
   with each monitor's name, logical size and scale, and every workspace
   and window line now carries the monitor it is on, so a multi-monitor

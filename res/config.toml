@@ -24,10 +24,10 @@
                         # card ignores it
 # width = "auto"        # a floor above the card's 512 px minimum:
                         # "auto" (no floor above it), a percentage like
-                        # "100%" (1–100), or a pixel count (1 at least).
-                        # A floor below the card's width changes nothing
-                        # — a title never clips; a pixel count past the
-                        # screen clamps to it.
+                        # "100%" (1–100), or a pixel count (1 at least):
+                        # 800 or "800px". A floor below the card's width
+                        # changes nothing — a title never clips; a pixel
+                        # count past the screen clamps to it.
 # min-width = "auto"    # the same floor, same values as `width`;
                         # the two collapse to the wider floor
 # max-width = "auto"    # a ceiling on the card's width: "auto" (no

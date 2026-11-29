@@ -206,6 +206,10 @@ the presses below exercise the installed binary.
       the 512 px minimum and the daemon log says the floor wins; on the
       band, `columns = 12` with `max-width = 600` still paints the same
       twelve tiles (screenshot the tall card)
+- [ ] `max-width = "600px"` beside another edited key: the next Alt+Tab
+      applies both and the tall card is exactly 600 px wide, as with the
+      bare number; `"600 px"` names `max-width` in a diagnostic and the
+      last-good settings hold
 
 ### Rows (list density)
 

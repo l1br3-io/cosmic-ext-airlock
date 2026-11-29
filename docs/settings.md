@@ -408,7 +408,8 @@ three take the same values:
   card and the tile shape on the band. An unset key is `"auto"`.
 - **`"100%"`** — the whole invoking output's logical width. A
   percentage from `"1%"` to `"100%"` is a share of that width.
-- **A whole number** — that many logical pixels.
+- **A whole number** — that many logical pixels. The same count may be
+  written as a string with its unit, `"800px"`, and reads the same.
 
 `width` and `min-width` set a floor: the card grows to the largest of
 the minimum, the two keys, and its content. A value below what the card
@@ -678,7 +679,8 @@ A bad config never breaks switching:
   number between 3 and 12") and the last-good settings apply.
 - **A bad `width`, `min-width` or `max-width` value** — anything but
   `"auto"`, a percentage 1–100 (`"0%"`, `"101%"`), or a whole pixel
-  count of 1 or more (`0`, `-640`, `"640"`, `640.5`) — is named per key
+  count of 1 or more, bare or with its unit (`0`, `-640`, `"640"`,
+  `"0px"`, `"800 px"`, `640.5`) — is named per key
   ("`width` must be \"auto\", a percentage like \"100%\" (1–100), or a
   pixel count (1 at least)") and the last-good settings apply. A pixel
   count past the invoking output is not an error: it clamps to the
