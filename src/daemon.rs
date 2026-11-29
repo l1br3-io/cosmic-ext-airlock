@@ -1289,28 +1289,89 @@ fn refilter(session: &mut Switch, snapshot: &Snapshot) {
     }
 }
 
+/// The set a close resolves to (`group-close`, 2026-11-29): a window
+/// row's press closes that one window; an app row's press closes every
+/// live window of the app, its liveness-filtered children in frozen
+/// MRU order (the rule [`strip_windows`] applies to the strip's runs).
+/// The parent row is looked up by kind and handle, since a parent and
+/// its front child share one handle and the press's flag is what says
+/// which row was hit; an `app` flag that resolves no parent row falls
+/// back to the one handle.
+fn doomed_handles(
+    tree: &switcher::Grouping,
+    snapshot: &Snapshot,
+    visible: &[WorkspaceId],
+    listing: impl Into<Listing>,
+    handle: Handle,
+    app: bool,
+) -> Vec<Handle> {
+    if !app {
+        return vec![handle];
+    }
+    let Some(parent) = tree
+        .rows()
+        .iter()
+        .position(|row| row.kind == switcher::RowKind::Parent && row.handle == handle)
+    else {
+        return vec![handle];
+    };
+    strip_windows(tree, snapshot, visible, listing, parent)
+        .into_iter()
+        .map(|index| tree.rows()[index].handle)
+        .collect()
+}
+
+/// The open card's doomed set for a press on `handle`: an app row's
+/// windows, or the one window every other row closes. A card with no
+/// tree (flat, or a querying session, whose rows are windows) has no
+/// app rows, so the flag never reaches [`doomed_handles`] there.
+fn doomed_for_open(
+    open: &Option<Switch>,
+    snapshot: &Snapshot,
+    handle: Handle,
+    app: bool,
+) -> Vec<Handle> {
+    let Some(session) = open.as_ref() else {
+        return vec![handle];
+    };
+    let Some(tree) = session.tree.as_ref() else {
+        return vec![handle];
+    };
+    doomed_handles(
+        tree,
+        snapshot,
+        &session.domain,
+        session.listing,
+        handle,
+        app,
+    )
+}
+
 /// Advance-then-close (`close-window`): move the selection off the
-/// doomed window *before* the compositor request: `session_holds`
+/// doomed rows *before* the compositor request: `session_holds`
 /// must never observe a dead selection, and the card recomposes around
-/// a selection already past the closing row. The next *live* row of
+/// a selection already past the closing rows. The next *live* row of
 /// the card's current sequence (the querying ring, the tree's visible
-/// rows, or the flat ring), wrapping, rows carrying the doomed window
-/// excluded (a group's header and its front child are one window).
-/// Returns whether the session holds anything left; the caller sends
-/// the close request only for a session that does, and dismisses one
-/// that does not.
+/// rows, or the flat ring), wrapping, rows carrying a doomed window
+/// excluded (a group's header and its front child are one window; an
+/// app row's close dooms the whole group). Returns whether the session
+/// holds anything left; the caller sends the close requests only for a
+/// session that does, and dismisses one that does not.
 fn advance_off_doomed(
     session: &mut Switch,
     snapshot: &Snapshot,
     expanded: &std::collections::HashSet<String>,
-    doomed: Handle,
+    doomed: &[Handle],
 ) -> bool {
     // A close that does not sit under the selection moves nothing: the
-    // pointer path (the ×) closes any hovered window while the
+    // pointer path (the ×) closes any hovered row while the
     // keyboard's selection stays on its own. The key path always
     // passes the selection's own handle, so the rule changes nothing
     // there.
-    if session.selected_handle() != Some(doomed) {
+    if !session
+        .selected_handle()
+        .is_some_and(|handle| doomed.contains(&handle))
+    {
         return true;
     }
     // The querying walk: the narrowed ring's handles.
@@ -1333,17 +1394,18 @@ fn advance_off_doomed(
     } else {
         session.ring.handles().to_vec()
     };
-    // The doomed row's own position: the scan starts one past it and
-    // wraps, so the selection moves to the walk's NEXT live row, not
-    // the list's first (repeated handles, a header and its front
-    // child, sit before or on the position and never resurface).
-    let Some(position) = sequence.iter().position(|&handle| handle == doomed) else {
+    // The doomed rows' own positions: the scan starts one past the
+    // first of them and wraps, so the selection moves to the walk's
+    // NEXT live row, not the list's first (repeated handles, a header
+    // and its front child, sit before or on the position and never
+    // resurface).
+    let Some(position) = sequence.iter().position(|handle| doomed.contains(handle)) else {
         return session.selected_handle().is_some();
     };
     let len = sequence.len();
     for step in 1..=len {
         let handle = sequence[(position + step) % len];
-        if handle != doomed
+        if !doomed.contains(&handle)
             && switcher::switchable(snapshot, handle, &session.domain, session.listing)
             && select_fresh(session, snapshot, expanded, handle)
         {
@@ -1483,32 +1545,35 @@ fn drag_to(
 /// The session-side half of a close (`close-window`), pure over the
 /// open session: forget the pointer's hovered row (the card
 /// recomposes; the × returns on the next motion), move the selection
-/// off the doomed window when it rests there, and report whether
+/// off the doomed rows when it rests there, and report whether
 /// anything eligible remains: the caller dismisses a card that does
 /// not.
 fn prepare_close(
     session: &mut Switch,
     snapshot: &Snapshot,
     expanded: &std::collections::HashSet<String>,
-    doomed: Handle,
+    doomed: &[Handle],
 ) -> bool {
     session.hovered = None;
     advance_off_doomed(session, snapshot, expanded, doomed)
 }
 
-/// Closes one window of the open card (`close-window`'s shared path:
-/// the Alt+minus key and the pointer's ×): prepare the session
-/// (advance off the doomed selection, forget the hover), send the
-/// request, repaint what survives. The session survives for repeated
-/// closes; a card with nothing left dismisses.
-fn close_window(
+/// Closes a set of windows of the open card (`close-window`'s shared
+/// path: the Alt+minus key, the pointer's ×, and an app row's × with
+/// every window of the app): prepare the session (advance off the
+/// doomed selection, forget the hover), send one polite `close`
+/// request per window, repaint what survives. The session survives for
+/// repeated closes; a card with nothing left dismisses. A request the
+/// compositor refuses costs only that window: the card keeps its row
+/// and the walk continues.
+fn close_set(
     session: &mut wayland::Session,
     gesture: &mut Gesture,
     open: &mut Option<Switch>,
     snapshot: &Snapshot,
     expanded: &std::collections::HashSet<String>,
     icons: &mut crate::icons::Cache,
-    doomed: Handle,
+    doomed: &[Handle],
 ) -> Result<(), RunError> {
     let holds = open
         .as_mut()
@@ -1518,14 +1583,29 @@ fn close_window(
         gesture.close();
         *open = None;
     }
-    // The request rides whatever the compositor does with it: honored,
-    // the closed event drops the row off the card on the next poll;
-    // refused, the card keeps the window and the walk continues.
-    session.close(doomed).map_err(RunError::Session)?;
+    // One request per doomed window, in the order the set was derived:
+    // a failed request returns at once, the ones already sent standing.
+    for &handle in doomed {
+        session.close(handle).map_err(RunError::Session)?;
+    }
     if holds {
         show_selection(session, gesture, open, snapshot, expanded, icons);
     }
     Ok(())
+}
+
+/// Closes one window of the open card: the one-handle form of
+/// [`close_set`], shared by the Alt+minus key and a window row's ×.
+fn close_window(
+    session: &mut wayland::Session,
+    gesture: &mut Gesture,
+    open: &mut Option<Switch>,
+    snapshot: &Snapshot,
+    expanded: &std::collections::HashSet<String>,
+    icons: &mut crate::icons::Cache,
+    doomed: Handle,
+) -> Result<(), RunError> {
+    close_set(session, gesture, open, snapshot, expanded, icons, &[doomed])
 }
 
 /// Closes the selected row's window (`close-window`'s key path):
@@ -2151,18 +2231,19 @@ pub fn run() -> Result<(), RunError> {
                 }
                 PointerInput::Close { handle } => {
                     // The × (`close-window`): the press-time capture
-                    // closes the hovered row's window through the
+                    // closes the hovered row's windows through the
                     // shared close path: the selection and query stay
-                    // wherever the gesture left them unless the doomed
+                    // wherever the gesture left them unless a doomed
                     // window sits under the selection.
-                    close_window(
+                    let doomed = doomed_for_open(&open, &snapshot, handle, false);
+                    close_set(
                         &mut session,
                         &mut gesture,
                         &mut open,
                         &snapshot,
                         &expanded,
                         &mut icons,
-                        handle,
+                        &doomed,
                     )?;
                 }
                 PointerInput::Hover { row, handle } => {
@@ -7660,7 +7741,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(2)
+            &[Handle(2)]
         ));
         assert_eq!(
             open.as_ref().expect("open").selected_handle(),
@@ -7671,7 +7752,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(3)
+            &[Handle(3)]
         ));
         assert_eq!(
             open.as_ref().expect("open").selected_handle(),
@@ -7687,7 +7768,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(1)
+            &[Handle(1)]
         ));
     }
 
@@ -7705,13 +7786,173 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(1)
+            &[Handle(1)]
         ));
         assert_eq!(
             open.as_ref().expect("open").selected_handle(),
             Some(Handle(3)),
             "lands on b's entry — a's own child a2 is not next in sequence"
         );
+    }
+
+    /// Three windows of one app beside a single-window app: MRU a1,
+    /// a2, a3, b1. Tree: [P-a1, C-a1, C-a2, C-a3, L-b1].
+    fn grouped_three_windows() -> Snapshot {
+        snapshot(
+            vec![
+                app_toplevel(1, "app.a", &[1], State::ACTIVATED, 40),
+                app_toplevel(2, "app.a", &[1], State::default(), 30),
+                app_toplevel(3, "app.a", &[1], State::default(), 20),
+                app_toplevel(4, "app.b", &[1], State::default(), 10),
+            ],
+            Some(1),
+        )
+    }
+
+    #[test]
+    fn an_app_row_closes_every_live_window_in_mru_order() {
+        // The app row's × (group-close): its doomed set is the app's
+        // liveness-filtered children in frozen MRU order, the same
+        // reading order the strip's runs apply.
+        let snap = grouped_three_windows();
+        let (open, _) = grouped_session(&snap);
+        let session = open.as_ref().expect("open");
+        let tree = session.tree.as_ref().expect("tree");
+        assert_eq!(
+            doomed_handles(
+                tree,
+                &snap,
+                &session.domain,
+                session.listing,
+                Handle(1),
+                true
+            ),
+            vec![Handle(1), Handle(2), Handle(3)]
+        );
+    }
+
+    #[test]
+    fn an_app_row_leaves_out_parked_and_off_listing_windows() {
+        // The doomed set is re-validated against live state at the
+        // press: a parked window the minimized listing admits, and a
+        // window off the narrowed workspace domain, are not closed by
+        // the app row's ×.
+        let snap = snapshot(
+            vec![
+                app_toplevel(1, "app.a", &[1], State::ACTIVATED, 40),
+                app_toplevel(2, "app.a", &[2], State::default(), 30),
+                app_toplevel(3, "app.a", &[1], State::MINIMIZED, 20),
+            ],
+            Some(1),
+        );
+        let tree = switcher::Grouping::new(
+            &snap.toplevels,
+            &snap.workspaces,
+            &snap.visible,
+            Listing {
+                scope: Scope::All,
+                minimized: true,
+                display: None,
+            },
+        );
+        assert_eq!(tree.rows().len(), 4, "the parent and all three windows");
+        assert_eq!(
+            doomed_handles(
+                &tree,
+                &snap,
+                &snap.visible,
+                Scope::CurrentWorkspace,
+                Handle(1),
+                true
+            ),
+            vec![Handle(1)],
+            "the parked and the off-workspace windows are left open"
+        );
+    }
+
+    #[test]
+    fn a_one_window_press_gives_the_one_handle() {
+        // A window row's press (a leaf, a child, anything the app
+        // lookup does not resolve) closes that one window: the app
+        // flag alone picks the set.
+        let snap = grouped_two_apps();
+        let (open, _) = grouped_session(&snap);
+        let session = open.as_ref().expect("open");
+        let tree = session.tree.as_ref().expect("tree");
+        let one = |handle: Handle, app: bool| {
+            doomed_handles(tree, &snap, &session.domain, session.listing, handle, app)
+        };
+        assert_eq!(one(Handle(2), false), vec![Handle(2)], "a child row");
+        assert_eq!(
+            one(Handle(99), false),
+            vec![Handle(99)],
+            "an unknown handle"
+        );
+
+        let snap = grouped_lone_parent();
+        let (open, _) = grouped_session(&snap);
+        let session = open.as_ref().expect("open");
+        let tree = session.tree.as_ref().expect("tree");
+        assert_eq!(
+            doomed_handles(
+                tree,
+                &snap,
+                &session.domain,
+                session.listing,
+                Handle(3),
+                true
+            ),
+            vec![Handle(3)],
+            "a leaf, flagged app: no parent row resolves"
+        );
+        assert_eq!(
+            doomed_handles(
+                tree,
+                &snap,
+                &session.domain,
+                session.listing,
+                Handle(99),
+                true
+            ),
+            vec![Handle(99)],
+            "an app flag that resolves no parent row"
+        );
+    }
+
+    #[test]
+    fn closing_an_app_row_advances_past_the_whole_group() {
+        // The selection on the app row moves to the walk's next live
+        // row past the whole group, never onto a doomed child.
+        let snap = grouped_three_windows();
+        let (mut open, expanded) = grouped_session(&snap);
+        open.as_mut().expect("open").tree_sel = 0;
+        assert!(prepare_close(
+            open.as_mut().expect("open"),
+            &snap,
+            &expanded,
+            &[Handle(1), Handle(2), Handle(3)]
+        ));
+        let session = open.as_ref().expect("open");
+        assert_eq!(session.selected_handle(), Some(Handle(4)));
+        assert_eq!(session.tree_sel, 4, "b's leaf row, past a's children");
+    }
+
+    #[test]
+    fn a_group_close_leaves_a_selection_elsewhere_alone() {
+        // The pointer path's rule holds for a set: a close that does
+        // not sit under the selection moves nothing.
+        let snap = grouped_three_windows();
+        let (mut open, expanded) = grouped_session(&snap);
+        open.as_mut().expect("open").tree_sel = 4;
+        assert!(prepare_close(
+            open.as_mut().expect("open"),
+            &snap,
+            &expanded,
+            &[Handle(1), Handle(2), Handle(3)]
+        ));
+        let session = open.as_ref().expect("open");
+        assert_eq!(session.selected_handle(), Some(Handle(4)));
+        assert_eq!(session.tree_sel, 4);
     }
 
     #[test]
@@ -7784,7 +8025,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(1)
+            &[Handle(1)]
         ));
         assert_eq!(
             open.as_ref().expect("open").selected_handle(),
@@ -7812,7 +8053,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(1)
+            &[Handle(1)]
         ));
         assert_eq!(
             open.as_ref().expect("open").selected_handle(),
@@ -7836,7 +8077,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(2)
+            &[Handle(2)]
         ));
         assert_eq!(
             open.as_ref().expect("open").hovered,
@@ -9049,12 +9290,12 @@ mod tests {
         let (mut open, expanded) = combined_session(&snap);
         let session = open.as_mut().expect("open");
         session.tree_sel = 1; // a's front child, the run open
-        assert!(prepare_close(session, &snap, &expanded, Handle(1)));
+        assert!(prepare_close(session, &snap, &expanded, &[Handle(1)]));
         assert_eq!(session.tree_sel, 2, "the run's own next: a's second window");
         // Closing a's second window instead advances onto b's tile.
         let session = open.as_mut().expect("open");
         session.tree_sel = 2; // a's second child
-        assert!(prepare_close(session, &snap, &expanded, Handle(2)));
+        assert!(prepare_close(session, &snap, &expanded, &[Handle(2)]));
         assert_eq!(session.tree_sel, 3, "b's tile, the sequence's next");
     }
 
