@@ -91,6 +91,13 @@ pub struct Settings {
     /// Missing key = `false`: parked windows stay off every listing, so
     /// the no-config card is unchanged.
     pub show_minimized: bool,
+    /// Whether the card paints its Ctrl+N numbers (hint-toggle,
+    /// 2026-11-29): the tall card's right-edge digits and the strip's
+    /// tile badges. `false` hides the labels only: every Ctrl+N chord
+    /// keeps addressing the entries it addresses, and the tall card
+    /// drops the band it reserved for them. Missing key = `true`, so
+    /// the no-config card is unchanged.
+    pub show_hint_numbers: bool,
     /// Which way the card lays its list out; missing key =
     /// [`LayoutSetting::Vertical`], the card, so the no-config
     /// card is unchanged.
@@ -148,6 +155,7 @@ impl Default for Settings {
             grouping: false,
             show_workspace: false,
             show_minimized: false,
+            show_hint_numbers: true,
             layout: LayoutSetting::Vertical,
             columns: ColumnsSetting::Auto,
             width: WidthSetting::Auto,
@@ -294,6 +302,12 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
             problem: "`show_minimized` must be a boolean",
         })?,
     };
+    let show_hint_numbers = match root.get("show_hint_numbers") {
+        None => true,
+        Some(value) => value.as_bool().ok_or(SettingsError::InvalidFile {
+            problem: "`show_hint_numbers` must be a boolean",
+        })?,
+    };
     let layout = match root.get("layout") {
         None => LayoutSetting::Vertical,
         Some(value) => match value.as_str() {
@@ -437,6 +451,7 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
             grouping,
             show_workspace,
             show_minimized,
+            show_hint_numbers,
             layout,
             columns,
             width,
@@ -465,6 +480,7 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
         grouping,
         show_workspace,
         show_minimized,
+        show_hint_numbers,
         layout,
         columns,
         width,
@@ -871,6 +887,7 @@ isolated = false
                 grouping: false,
                 show_workspace: false,
                 show_minimized: false,
+                show_hint_numbers: true,
                 layout: LayoutSetting::Vertical,
                 columns: ColumnsSetting::Auto,
                 width: WidthSetting::Auto,
@@ -1522,6 +1539,67 @@ isolated = false
         assert_eq!(settings.workspaces.len(), 1);
     }
 
+    // --- The show_hint_numbers key (hint-toggle N1) -----------------------
+
+    #[test]
+    fn parse_reads_the_show_hint_numbers_key() {
+        for (config, shown) in [
+            (&b"show_hint_numbers = true\n"[..], true),
+            (b"show_hint_numbers = false\n", false),
+        ] {
+            let settings = Settings::parse(config).expect("valid show_hint_numbers value");
+            assert_eq!(
+                settings.show_hint_numbers,
+                shown,
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_without_a_show_hint_numbers_key_defaults_to_true() {
+        // An empty file and a rules-only file alike: no key, the numbers
+        // paint, so the no-config card is unchanged.
+        assert!(Settings::parse(b"").expect("empty").show_hint_numbers);
+        let rules_only = Settings::parse(b"[[workspace]]\nname = \"a\"\n").expect("valid");
+        assert!(rules_only.show_hint_numbers);
+        assert!(Settings::default().show_hint_numbers);
+    }
+
+    #[test]
+    fn parse_rejects_a_non_boolean_show_hint_numbers() {
+        // `show_hint_numbers = 1` and `show_hint_numbers = "yes"` both
+        // name the key in one diagnostic; the whole file fails, so
+        // last-good settings hold.
+        for config in [
+            &b"show_hint_numbers = 1\n"[..],
+            b"show_hint_numbers = \"yes\"\n",
+        ] {
+            let error = Settings::parse(config).expect_err("non-boolean show_hint_numbers");
+            assert_eq!(
+                error,
+                SettingsError::InvalidFile {
+                    problem: "`show_hint_numbers` must be a boolean"
+                },
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_coexists_show_hint_numbers_with_the_other_keys() {
+        // The rules path builds its own `Settings` literal: the parsed
+        // value must ride it, not the default.
+        let config = b"theme = \"light\"\nrows = 6\nshow_hint_numbers = false\n\n[[workspace]]\nname = \"code\"\n";
+        let settings = Settings::parse(config).expect("valid config");
+        assert!(!settings.show_hint_numbers);
+        assert_eq!(settings.theme, ThemeSetting::Light);
+        assert_eq!(settings.rows, 6);
+        assert_eq!(settings.workspaces.len(), 1);
+    }
+
     // --- The show_workspace key (workspace-label W1) ----------------------
 
     #[test]
@@ -2087,21 +2165,8 @@ isolated = false
     #[test]
     fn scope_for_matches_a_named_workspace_by_name() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![rule(WorkspaceRef::Name("browse".to_owned()), false)],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2116,21 +2181,8 @@ isolated = false
     #[test]
     fn scope_for_matches_an_unnamed_workspace_by_position() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![rule(WorkspaceRef::Position(2), false)],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2146,24 +2198,11 @@ isolated = false
     fn scope_for_prefers_the_name_rule_for_a_named_workspace() {
         // Both rules point at the same workspace; the name rule wins.
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![
                 rule(WorkspaceRef::Position(1), true),
                 rule(WorkspaceRef::Name("code".to_owned()), false),
             ],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2178,21 +2217,8 @@ isolated = false
     #[test]
     fn scope_for_falls_back_to_the_position_rule_for_a_named_workspace() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![rule(WorkspaceRef::Position(1), false)],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2207,21 +2233,8 @@ isolated = false
     #[test]
     fn scope_for_on_an_out_of_range_position_matches_nothing() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![rule(WorkspaceRef::Position(9), false)],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2236,24 +2249,11 @@ isolated = false
     #[test]
     fn scope_for_last_duplicate_rule_wins() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![
                 rule(WorkspaceRef::Name("browse".to_owned()), false),
                 rule(WorkspaceRef::Name("browse".to_owned()), true),
             ],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2268,21 +2268,8 @@ isolated = false
     #[test]
     fn scope_for_without_a_matching_rule_is_current_workspace() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![rule(WorkspaceRef::Name("elsewhere".to_owned()), false)],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2542,6 +2529,7 @@ isolated = false
                 grouping: false,
                 show_workspace: false,
                 show_minimized: false,
+                show_hint_numbers: true,
                 layout: LayoutSetting::Vertical,
                 columns: ColumnsSetting::Auto,
                 width: WidthSetting::Auto,

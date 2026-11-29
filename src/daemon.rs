@@ -176,6 +176,13 @@ pub struct Switch {
     /// output, so a short title cannot shrink the card to its ink.
     /// `None` only on the session as constructed, before that write.
     width_floor: Option<u32>,
+    /// Whether this session's card paints its Ctrl+N numbers
+    /// (hint-toggle, 2026-11-29), resolved once at open from the
+    /// `show_hint_numbers` setting and frozen like the width floor: a
+    /// config edit landing mid-gesture never repaints the open card.
+    /// Written by the serve loop the moment the session opens, exactly
+    /// the `width_floor` pattern: `ring_step` never sees the settings.
+    show_hint_numbers: bool,
     /// The card's monitor's render scale, frozen at open with the
     /// width floor. The monitor is named once, at open, from the surface
     /// the compositor placed (or the first monitor when it names none);
@@ -499,6 +506,10 @@ pub fn ring_step(
             // (see the field's note); ring_step itself never sees the
             // monitor.
             width_floor: None,
+            // Filled in by the serve loop the moment this session opens
+            // (see the field's note); ring_step itself never sees the
+            // settings.
+            show_hint_numbers: true,
             // Filled in by the serve loop the moment this session opens
             // (see the field's note): the monitor is named by the
             // compositor, and ring_step never sees the surface.
@@ -2266,8 +2277,13 @@ fn step_and_show(
     // scale and the monitor itself freeze by the same rule: the
     // compositor names the monitor once, at open, and the card cannot
     // move afterwards. The workspace label freezes the same way:
-    // replayed frozen, derived fresh only at open.
+    // replayed frozen, derived fresh only at open. So do the hint
+    // numbers (hint-toggle, 2026-11-29): read from the settings by the
+    // open that starts a session, replayed as the same value after.
     let mut width_floor = open.as_ref().and_then(|session| session.width_floor);
+    let mut hint_numbers = open
+        .as_ref()
+        .is_none_or(|session| session.show_hint_numbers);
     let mut scale = open
         .as_ref()
         .map_or(wayland::RENDER_SCALE_FLOOR, |session| session.scale);
@@ -2313,6 +2329,7 @@ fn step_and_show(
         }
         None => {
             settings.refresh();
+            hint_numbers = settings.settings.show_hint_numbers;
             // The surface comes first, bufferless, created with no output:
             // the compositor places it on the monitor the pointer is on and
             // names it on the first commit. Nothing draws until that name
@@ -2465,10 +2482,12 @@ fn step_and_show(
     // loop (the one place that does) writes the resolved floor onto it
     // here. A mid-gesture step replays the frozen value above and this
     // write is a no-op. The monitor, the render scale, the workspace
-    // label and the session's workspace ride the same write (W4): named
-    // and frozen at open, replayed as the same value every step after.
+    // label and the session's workspace ride the same write (W4), and
+    // so do the hint numbers (hint-toggle, 2026-11-29): named and
+    // frozen at open, replayed as the same value every step after.
     if let Some(session) = open.as_mut() {
         session.width_floor = width_floor;
+        session.show_hint_numbers = hint_numbers;
         session.scale = scale;
         session.display = display;
         session.workspace_label = label;
@@ -5460,6 +5479,7 @@ mod tests {
             columns: crate::ui::ColumnsSetting::Auto,
             tiles: TILES,
             width_floor: None,
+            show_hint_numbers: true,
             scale: crate::wayland::RENDER_SCALE_FLOOR,
             display: None,
             tree: None,
@@ -5638,24 +5658,11 @@ mod tests {
             visible: vec![WorkspaceId(1)],
         };
         let not_isolated = crate::settings::Settings {
-            theme: crate::ui::ThemeSetting::Auto,
-            rows: DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: crate::ui::LayoutSetting::Vertical,
-            columns: crate::ui::ColumnsSetting::Auto,
-            width: crate::ui::WidthSetting::Auto,
-            min_width: crate::ui::WidthSetting::Auto,
-            pair: None,
-            selection: crate::ui::SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: crate::ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![crate::settings::WorkspaceRule {
                 reference: crate::settings::WorkspaceRef::Name("browse".to_owned()),
                 isolated: false,
             }],
+            ..crate::settings::Settings::default()
         };
         assert_eq!(resolve_scope(&snap, &not_isolated, None).scope, Scope::All);
         // No settings, no rule, or an unknown workspace: v1 default.
@@ -6289,6 +6296,31 @@ mod tests {
         std::fs::write(&path, b"grouping = \"yes\"\n").expect("rewrite bad");
         live.refresh();
         assert!(live.settings.grouping, "a non-bool grouping must not apply");
+    }
+
+    #[test]
+    fn refresh_adopts_a_show_hint_numbers_change() {
+        // Live apply, the show_hint_numbers twin: editing the key takes
+        // effect on the refresh a next invocation performs: no daemon
+        // restart. A non-bool edit keeps the last-good value, like every
+        // setting.
+        let dir = TempDir::new("hint-numbers-edit");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, b"show_hint_numbers = false\n").expect("write");
+        let mut live = live_at(path.clone());
+        live.refresh();
+        assert!(!live.settings.show_hint_numbers);
+
+        std::fs::write(&path, b"show_hint_numbers = true\n").expect("rewrite");
+        live.refresh();
+        assert!(live.settings.show_hint_numbers);
+
+        std::fs::write(&path, b"show_hint_numbers = \"yes\"\n").expect("rewrite bad");
+        live.refresh();
+        assert!(
+            live.settings.show_hint_numbers,
+            "a non-bool show_hint_numbers must not apply"
+        );
     }
 
     /// The palette twin of the frozen-scope seam: the card is resolved
@@ -9215,5 +9247,22 @@ mod tests {
         assert_eq!(session.width_floor, Some(900), "the floor survives ↓");
         assert!(exit_band(session), "↑ closes the run");
         assert_eq!(session.width_floor, Some(900), "the floor survives ↑");
+    }
+
+    #[test]
+    fn the_hint_numbers_freeze_across_down_and_up() {
+        // The freeze seam beside the width floor twin: the serve loop
+        // writes the setting the open read onto the freshly opened
+        // session and it rides the session's life: ↓ and ↑ reflow the
+        // strip without ever re-reading the setting.
+        let snap = combined_three_apps();
+        let (mut open, _expanded) = combined_session(&snap);
+        open.as_mut().expect("open").show_hint_numbers = false;
+        let session = open.as_mut().expect("open");
+        session.tree_sel = 3; // b's parent tile
+        assert!(enter_band(session, &snap), "↓ opens the run");
+        assert!(!session.show_hint_numbers, "hidden survives ↓");
+        assert!(exit_band(session), "↑ closes the run");
+        assert!(!session.show_hint_numbers, "hidden survives ↑");
     }
 }
