@@ -1730,6 +1730,11 @@ pub struct Viewport {
 pub struct Windowing {
     pub rows: usize,
     pub width_floor: Option<u32>,
+    /// The session's frozen `max-width` ceiling, `None` for `Auto`: the
+    /// card never grows past it and titles elide to fit (max-width,
+    /// 2026-11-29). Read with the floor; the floor wins when the two
+    /// meet.
+    pub width_ceil: Option<u32>,
     pub prev: Option<Viewport>,
     /// Whether the card paints its Ctrl+N digits, the session's frozen
     /// `show_hint_numbers`: `false` drops the band the card reserves.
@@ -1748,6 +1753,10 @@ pub struct Windowing {
 pub struct Banding {
     pub tiles: usize,
     pub width_floor: Option<u32>,
+    /// The session's frozen `max-width` ceiling, `None` for `Auto`. The
+    /// strip carries it and ignores it: its floor is the structural
+    /// minimum and the minimum wins (max-width, 2026-11-29).
+    pub width_ceil: Option<u32>,
     pub prev: Option<Viewport>,
     /// Whether the tiles paint their Ctrl+N badges, the session's
     /// frozen `show_hint_numbers`. The tiles keep their size, pitch and
@@ -2535,6 +2544,7 @@ pub fn no_matches_model(
         Windowing {
             rows: DEFAULT_ROWS,
             width_floor,
+            width_ceil: None,
             prev: None,
             // Built without a session's decision: the verdict card
             // keeps its band.
@@ -4747,6 +4757,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers,
             },
@@ -4778,6 +4789,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -5048,6 +5060,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -5085,6 +5098,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -5263,6 +5277,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -5303,6 +5318,7 @@ mod tests {
                 Windowing {
                     rows: DEFAULT_ROWS,
                     width_floor: None,
+                    width_ceil: None,
                     prev: None,
                     hint_numbers: true,
                 },
@@ -5338,6 +5354,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -5426,6 +5443,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -6854,6 +6872,7 @@ mod tests {
             Banding {
                 tiles,
                 width_floor: None,
+                width_ceil: None,
                 prev,
                 hint_numbers,
             },
@@ -6968,6 +6987,7 @@ mod tests {
             Banding {
                 tiles: 4,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -7092,6 +7112,7 @@ mod tests {
                 Banding {
                     tiles: 3,
                     width_floor: floor,
+                    width_ceil: None,
                     prev: None,
                     hint_numbers: true,
                 },
@@ -7500,6 +7521,7 @@ mod tests {
             Banding {
                 tiles: 2,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -7994,6 +8016,7 @@ mod tests {
             Windowing {
                 rows,
                 width_floor: None,
+                width_ceil: None,
                 prev,
                 hint_numbers: true,
             },
@@ -8029,6 +8052,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers,
             },
@@ -8255,6 +8279,7 @@ mod tests {
             Windowing {
                 rows: 3,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -11798,6 +11823,7 @@ mod tests {
             Banding {
                 tiles,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers,
             },
@@ -11844,6 +11870,7 @@ mod tests {
             Banding {
                 tiles,
                 width_floor,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -11930,6 +11957,7 @@ mod tests {
             Banding {
                 tiles: 4,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -12388,6 +12416,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -12433,6 +12462,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -12461,6 +12491,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },
@@ -12536,6 +12567,7 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
                 hint_numbers: true,
             },

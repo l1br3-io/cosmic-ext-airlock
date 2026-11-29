@@ -176,6 +176,14 @@ pub struct Switch {
     /// output, so a short title cannot shrink the card to its ink.
     /// `None` only on the session as constructed, before that write.
     width_floor: Option<u32>,
+    /// The `max-width` setting resolved against the card's monitor at
+    /// open, `None` for `Auto`: the card never grows past it, titles
+    /// eliding to fit. A pixel count past the output clamps back to it,
+    /// and the effective floor above wins when the ceiling is below it.
+    /// Written by the serve loop beside the floor and frozen with it
+    /// (max-width, 2026-11-29); `None` until that write, exactly the
+    /// `width_floor` pattern.
+    width_ceil: Option<u32>,
     /// Whether this session's card paints its Ctrl+N numbers
     /// (hint-toggle, 2026-11-29), resolved once at open from the
     /// `show_hint_numbers` setting and frozen like the width floor: a
@@ -506,6 +514,9 @@ pub fn ring_step(
             // (see the field's note); ring_step itself never sees the
             // monitor.
             width_floor: None,
+            // Filled in by the serve loop beside the floor the moment
+            // this session opens (see the field's note).
+            width_ceil: None,
             // Filled in by the serve loop the moment this session opens
             // (see the field's note); ring_step itself never sees the
             // settings.
@@ -2281,6 +2292,9 @@ fn step_and_show(
     // numbers (hint-toggle, 2026-11-29): read from the settings by the
     // open that starts a session, replayed as the same value after.
     let mut width_floor = open.as_ref().and_then(|session| session.width_floor);
+    // The width ceiling replays and freezes by the floor's rule
+    // (max-width, 2026-11-29).
+    let mut width_ceil = open.as_ref().and_then(|session| session.width_ceil);
     let mut hint_numbers = open
         .as_ref()
         .is_none_or(|session| session.show_hint_numbers);
@@ -2399,11 +2413,16 @@ fn step_and_show(
             scale = session.render_scale_for(chosen.as_ref());
             // The card's width floor resolves beside it, once (the pair
             // collapsing to one floor is `card_width_floor`'s, below).
-            width_floor = Some(card_width_floor(
+            // The ceiling resolves against that effective floor, so a
+            // value below it is raised rather than squeezing the card
+            // under its minimum (max-width, 2026-11-29).
+            let floor = card_width_floor(
                 settings.settings.width,
                 settings.settings.min_width,
                 output_width,
-            ));
+            );
+            width_floor = Some(floor);
+            width_ceil = card_width_ceiling(settings.settings.max_width, floor, output_width);
             if rows < configured_rows {
                 eprintln!(
                     "airlock daemon: {density:?} density at {} px text: rows {configured_rows} clamps to {rows} to keep the card inside {} px; the setting keeps its value",
@@ -2487,6 +2506,7 @@ fn step_and_show(
     // frozen at open, replayed as the same value every step after.
     if let Some(session) = open.as_mut() {
         session.width_floor = width_floor;
+        session.width_ceil = width_ceil;
         session.show_hint_numbers = hint_numbers;
         session.scale = scale;
         session.display = display;
@@ -2496,6 +2516,23 @@ fn step_and_show(
         }
     }
     show_selection(session, gesture, open, snapshot, expanded, icons);
+}
+
+/// One configured width key against the monitor: [`crate::ui::resolved_width`]'s
+/// answer, with a pixel count past the output clamped back to it and
+/// the key's own diagnostic. `None` is `Auto` (no configured width).
+/// The one clamp both the floor pair and the ceiling share.
+fn configured_width(key: &str, setting: crate::ui::WidthSetting, output_width: u32) -> Option<u32> {
+    crate::ui::resolved_width(setting, output_width).map(|px| {
+        if px > output_width {
+            eprintln!(
+                "airlock daemon: {key} {px} clamps to the card's monitor width {output_width}; the setting keeps its value"
+            );
+            output_width
+        } else {
+            px
+        }
+    })
 }
 
 /// The session's card width floor: the `width`/`min-width` pair
@@ -2510,25 +2547,40 @@ fn card_width_floor(
     min_width: crate::ui::WidthSetting,
     output_width: u32,
 ) -> u32 {
-    let resolve = |key: &str, setting: crate::ui::WidthSetting| {
-        crate::ui::resolved_width(setting, output_width).map(|px| {
-            if px > output_width {
-                eprintln!(
-                    "airlock daemon: {key} {px} clamps to the card's monitor width {output_width}; the setting keeps its value"
-                );
-                output_width
-            } else {
-                px
-            }
-        })
-    };
-    let configured = resolve("width", width).max(resolve("min-width", min_width));
+    let configured = configured_width("width", width, output_width).max(configured_width(
+        "min-width",
+        min_width,
+        output_width,
+    ));
     // A configured floor below the structural minimum is a no-op; the
     // final clamp keeps the card whole on an output narrower than it.
     configured
         .unwrap_or(0)
         .max(crate::ui::CARD_FLOOR_W)
         .min(output_width)
+}
+
+/// The session's card width ceiling, the floor's mirror: the `max-width`
+/// setting resolved against the chosen monitor's logical width, a pixel
+/// count past the output clamped back to it with the same diagnostic
+/// (`None` for `Auto`). The minimum wins: a ceiling below the effective
+/// floor `card_width_floor` returned is raised to it with one line
+/// naming both, so nothing ever shrinks below what the card must show
+/// (max-width, 2026-11-29).
+fn card_width_ceiling(
+    setting: crate::ui::WidthSetting,
+    floor: u32,
+    output_width: u32,
+) -> Option<u32> {
+    let ceiling = configured_width("max-width", setting, output_width)?;
+    if ceiling < floor {
+        eprintln!(
+            "airlock daemon: `max-width` {ceiling} is below the card's floor {floor}; the floor wins"
+        );
+        Some(floor)
+    } else {
+        Some(ceiling)
+    }
 }
 
 /// The session's text decision, resolved once at open: the zero-fonts
@@ -2628,6 +2680,7 @@ fn show_selection(
         let windowing = crate::ui::Windowing {
             rows: current.rows,
             width_floor: current.width_floor,
+            width_ceil: None,
             prev: current.viewport,
             hint_numbers: current.show_hint_numbers,
         };
@@ -2683,6 +2736,7 @@ fn show_selection(
                             crate::ui::Banding {
                                 tiles: current.tiles,
                                 width_floor: current.width_floor,
+                                width_ceil: None,
                                 prev: current.viewport,
                                 hint_numbers: current.show_hint_numbers,
                             },
@@ -2732,6 +2786,7 @@ fn show_selection(
                 crate::ui::Banding {
                     tiles: current.tiles,
                     width_floor: current.width_floor,
+                    width_ceil: None,
                     prev: current.viewport,
                     hint_numbers: current.show_hint_numbers,
                 },
@@ -2780,6 +2835,7 @@ fn show_selection(
                             crate::ui::Banding {
                                 tiles: current.tiles,
                                 width_floor: current.width_floor,
+                                width_ceil: None,
                                 prev: current.viewport,
                                 hint_numbers: current.show_hint_numbers,
                             },
@@ -5483,6 +5539,7 @@ mod tests {
             columns: crate::ui::ColumnsSetting::Auto,
             tiles: TILES,
             width_floor: None,
+            width_ceil: None,
             show_hint_numbers: true,
             scale: crate::wayland::RENDER_SCALE_FLOOR,
             display: None,
@@ -9234,6 +9291,59 @@ mod tests {
             card_width_floor(WidthSetting::Auto, WidthSetting::Auto, 400),
             400
         );
+    }
+
+    #[test]
+    fn card_width_ceiling_is_the_floors_mirror() {
+        use crate::ui::{CARD_FLOOR_W, WidthSetting};
+        // Auto adds no ceiling.
+        assert_eq!(
+            card_width_ceiling(WidthSetting::Auto, CARD_FLOOR_W, 1920),
+            None
+        );
+        // A pixel count under the output is verbatim.
+        assert_eq!(
+            card_width_ceiling(WidthSetting::Px(640), CARD_FLOOR_W, 1920),
+            Some(640)
+        );
+        // A pixel count past the output rides back down to it.
+        assert_eq!(
+            card_width_ceiling(WidthSetting::Px(4000), CARD_FLOOR_W, 1920),
+            Some(1920)
+        );
+        // A ceiling below the effective floor is raised to it: the
+        // minimum wins, keeping the card legible.
+        assert_eq!(
+            card_width_ceiling(WidthSetting::Px(400), CARD_FLOOR_W, 1920),
+            Some(CARD_FLOOR_W)
+        );
+        // A percentage is the output's share.
+        assert_eq!(
+            card_width_ceiling(WidthSetting::Percent(50), CARD_FLOOR_W, 1920),
+            Some(960)
+        );
+    }
+
+    #[test]
+    fn the_width_ceiling_freezes_across_down_and_up() {
+        // The freeze seam beside the width floor twin: a fresh session
+        // starts unset and the serve loop writes the resolved ceiling
+        // onto it at open; it rides the session's life, ↓ and ↑ reflow
+        // the strip inside the same ceiling rather than re-deriving it.
+        let snap = combined_three_apps();
+        let (mut open, _expanded) = combined_session(&snap);
+        assert_eq!(
+            open.as_ref().expect("open").width_ceil,
+            None,
+            "a fresh session starts unset, like the floor"
+        );
+        open.as_mut().expect("open").width_ceil = Some(600);
+        let session = open.as_mut().expect("open");
+        session.tree_sel = 3; // b's parent tile
+        assert!(enter_band(session, &snap), "↓ opens the run");
+        assert_eq!(session.width_ceil, Some(600), "the ceiling survives ↓");
+        assert!(exit_band(session), "↑ closes the run");
+        assert_eq!(session.width_ceil, Some(600), "the ceiling survives ↑");
     }
 
     #[test]
