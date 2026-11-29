@@ -53,7 +53,9 @@ use cctk::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_ke
 use cctk::workspace::{WorkspaceHandler, WorkspaceState};
 
 use crate::ipc::Direction;
-use crate::switcher::{Handle, Output, OutputId, Snapshot, Toplevel, Workspace, WorkspaceId};
+use crate::switcher::{
+    Handle, Output, OutputId, Snapshot, Toplevel, WindowScope, Workspace, WorkspaceId,
+};
 use crate::ui::{self, GestureInput, GestureKey, OverlayModel, PointerInput, RowKind};
 
 /// The release overlay's layer-shell namespace (dev-identity spec,
@@ -246,10 +248,12 @@ impl DisplayChoice {
 
     /// The one line the open logs: `overlay on DP-1 (enter)`,
     /// `overlay on output 1 (fallback: no enter within 50 ms)`, or
-    /// `overlay on unknown monitor (fallback: no outputs)`. The wait
+    /// `overlay on unknown monitor (fallback: no outputs)`, each with
+    /// the resolved window scope appended: `, windows: this display` or
+    /// `, windows: all displays` (display-scope, 2026-11-29). The wait
     /// figure comes from [`ENTER_WAIT`].
-    pub fn log_line(&self, outputs: &[Output]) -> String {
-        match self {
+    pub fn log_line(&self, outputs: &[Output], scope: WindowScope) -> String {
+        let form = match self {
             Self::Entered(id) => format!("overlay on {} (enter)", output_label(outputs, *id)),
             Self::First(id) => format!(
                 "overlay on {} (fallback: no enter within {} ms)",
@@ -257,7 +261,8 @@ impl DisplayChoice {
                 ENTER_WAIT.as_millis()
             ),
             Self::NoOutputs => "overlay on unknown monitor (fallback: no outputs)".to_owned(),
-        }
+        };
+        format!("{form}, windows: {}", scope.log_word())
     }
 }
 
@@ -2531,8 +2536,8 @@ mod tests {
     fn display_choice_logs_the_entered_monitor() {
         let outputs = vec![monitor(1, Some("DP-1"), Some((2560, 1440)), 2)];
         assert_eq!(
-            DisplayChoice::Entered(OutputId(1)).log_line(&outputs),
-            "overlay on DP-1 (enter)"
+            DisplayChoice::Entered(OutputId(1)).log_line(&outputs, WindowScope::EveryDisplay),
+            "overlay on DP-1 (enter), windows: all displays"
         );
     }
 
@@ -2541,8 +2546,8 @@ mod tests {
         // The surface is on a monitor the snapshot does not name: the
         // enter still wins, and the label falls to `output_label`'s `?`.
         assert_eq!(
-            DisplayChoice::Entered(OutputId(9)).log_line(&[]),
-            "overlay on ? (enter)"
+            DisplayChoice::Entered(OutputId(9)).log_line(&[], WindowScope::EveryDisplay),
+            "overlay on ? (enter), windows: all displays"
         );
     }
 
@@ -2550,16 +2555,36 @@ mod tests {
     fn display_choice_logs_the_first_monitor_when_enter_never_comes() {
         let outputs = vec![monitor(1, None, None, 1)];
         assert_eq!(
-            DisplayChoice::First(OutputId(1)).log_line(&outputs),
-            "overlay on output 1 (fallback: no enter within 50 ms)"
+            DisplayChoice::First(OutputId(1)).log_line(&outputs, WindowScope::EveryDisplay),
+            "overlay on output 1 (fallback: no enter within 50 ms), windows: all displays"
+        );
+    }
+
+    #[test]
+    fn display_choice_logs_this_display_on_every_form() {
+        // The narrowed word rides every form the same way: the open line
+        // names the scope a multi-monitor report turns on (display-scope,
+        // 2026-11-29).
+        let outputs = vec![monitor(1, Some("DP-1"), Some((2560, 1440)), 2)];
+        assert_eq!(
+            DisplayChoice::Entered(OutputId(1)).log_line(&outputs, WindowScope::ThisDisplay),
+            "overlay on DP-1 (enter), windows: this display"
+        );
+        assert_eq!(
+            DisplayChoice::First(OutputId(1)).log_line(&outputs, WindowScope::ThisDisplay),
+            "overlay on DP-1 (fallback: no enter within 50 ms), windows: this display"
+        );
+        assert_eq!(
+            DisplayChoice::NoOutputs.log_line(&[], WindowScope::ThisDisplay),
+            "overlay on unknown monitor (fallback: no outputs), windows: this display"
         );
     }
 
     #[test]
     fn display_choice_logs_no_monitors() {
         assert_eq!(
-            DisplayChoice::NoOutputs.log_line(&[]),
-            "overlay on unknown monitor (fallback: no outputs)"
+            DisplayChoice::NoOutputs.log_line(&[], WindowScope::EveryDisplay),
+            "overlay on unknown monitor (fallback: no outputs), windows: all displays"
         );
     }
 

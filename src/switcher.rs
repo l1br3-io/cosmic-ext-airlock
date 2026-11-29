@@ -136,10 +136,6 @@ impl Snapshot {
     /// predicate); when that workspace carries no monitor information
     /// the domain is that one workspace. `None` is every visible
     /// workspace, the unnarrowed set. Empty when nothing is visible.
-    //
-    // The open path consumes this at display-scope S3; until then the
-    // tests pin it (the `Grouping` precedent).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn visible_on(&self, display: Option<OutputId>) -> Vec<WorkspaceId> {
         let Some(display) = display else {
             return self.visible.clone();
@@ -236,6 +232,30 @@ impl From<Scope> for Listing {
             scope,
             minimized: false,
             display: None,
+        }
+    }
+}
+
+/// Which displays a gesture's window list covers, as the open line names
+/// it (display-scope, 2026-11-29): the one word a multi-monitor report
+/// turns on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowScope {
+    /// The invoking monitor's workspaces only: "Displays have separate
+    /// workspaces" with a current-workspace listing.
+    ThisDisplay,
+    /// Every visible workspace, the default: the spanning mode, the
+    /// all-windows surfaces, and any open without a known monitor.
+    #[default]
+    EveryDisplay,
+}
+
+impl WindowScope {
+    /// The words the open line appends after the monitor form.
+    pub fn log_word(self) -> &'static str {
+        match self {
+            Self::ThisDisplay => "this display",
+            Self::EveryDisplay => "all displays",
         }
     }
 }

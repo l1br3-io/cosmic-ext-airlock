@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::ipc::{self, Direction, IpcError};
 use crate::settings::{self, ReadError, Reload, SettingsSource};
 use crate::switcher::{
-    self, Handle, Listing, OutputId, Scope, Snapshot, State, Toplevel, WorkspaceId,
+    self, Handle, Listing, OutputId, Scope, Snapshot, State, Toplevel, WindowScope, WorkspaceId,
 };
 use crate::ui::{Gesture, GestureInput, GestureOutput, PointerHover, PointerInput};
 use crate::wayland;
@@ -1541,9 +1541,60 @@ fn resolve_scope(
                 settings::scope_for(active, settings)
             }),
         minimized: settings.show_minimized,
-        // The monitor the list narrows to; S3 resolves it from the
-        // gesture's mode and invoking monitor. None today.
+        // The monitor the list narrows to is [`window_domain`]'s call:
+        // scope and domain resolve from the same inputs, and the domain
+        // writes the field.
         display: None,
+    }
+}
+
+/// One gesture's window domain, resolved once at open (display-scope,
+/// 2026-11-29): the visible workspaces the session lists from, the
+/// monitor its listing freezes, and the words the open line appends.
+/// All three come from the same inputs, so the line and the list cannot
+/// disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowDomain {
+    /// The visible workspaces the ring, the tree and the card list from.
+    workspaces: Vec<WorkspaceId>,
+    /// The monitor the listing freezes (`Listing::display`): `Some`
+    /// exactly when the list narrowed, so the sticky arm follows the
+    /// same decision.
+    display: Option<OutputId>,
+    /// Which displays the list covers, as the open line names it.
+    scope: WindowScope,
+}
+
+/// The gesture's window domain: narrowed to the invoking monitor exactly
+/// when all three hold (display-scope, 2026-11-29): the desktop runs
+/// "Displays have separate workspaces" (`OutputBound`), the listing's
+/// scope is `CurrentWorkspace`, and the gesture knows its monitor.
+///
+/// Everything else keeps today's set: the spanning mode at any scope,
+/// `Scope::All` (the `isolated = false` rules and the all-windows key),
+/// and an open that names no monitor. `all displays` covers those, and
+/// quick toggle never reaches here: it opens no card and names no
+/// monitor.
+fn window_domain(
+    snapshot: &Snapshot,
+    mode: crate::workspace_mode::WorkspaceMode,
+    display: Option<OutputId>,
+    listing: Listing,
+) -> WindowDomain {
+    let narrows = mode == crate::workspace_mode::WorkspaceMode::OutputBound
+        && listing.scope == Scope::CurrentWorkspace
+        && display.is_some();
+    if !narrows {
+        return WindowDomain {
+            workspaces: snapshot.visible.clone(),
+            display: None,
+            scope: WindowScope::EveryDisplay,
+        };
+    }
+    WindowDomain {
+        workspaces: snapshot.visible_on(display),
+        display,
+        scope: WindowScope::ThisDisplay,
     }
 }
 
@@ -2229,12 +2280,11 @@ fn step_and_show(
     // invoking monitor only at open (display-workspace, 2026-11-29).
     let mut workspace = open.as_ref().map(|session| session.workspace);
     // The workspace domain the session lists from: replayed frozen for an
-    // open session, today's visible set at a fresh open (display-scope,
-    // 2026-11-29 narrows it once the mode is read).
-    let domain = open.as_ref().map_or_else(
-        || snapshot.visible.clone(),
-        |session| session.domain.clone(),
-    );
+    // open session; a fresh open resolves it below from the mode, the
+    // monitor and the scope (display-scope, 2026-11-29).
+    let mut domain = open
+        .as_ref()
+        .map_or_else(Vec::new, |session| session.domain.clone());
     let (listing, palette, profile, rows, grouping, layout, columns, tiles, text) = match open {
         Some(open) => {
             // A surface that is no longer mapped (the compositor dropped
@@ -2267,7 +2317,6 @@ fn step_and_show(
             // is in, because scale and width resolve from it.
             session.overlay_open(None);
             let choice = session.await_display(wayland::ENTER_WAIT);
-            eprintln!("airlock daemon: {}", choice.log_line(&snapshot.outputs));
             display = Some(choice);
             let chosen = session.display_output(choice);
             // The invoking monitor: what the workspace rules, the label
@@ -2310,6 +2359,11 @@ fn step_and_show(
             // and clamp when it binds, and the setting keeps its value.
             let style = crate::theme::style().unwrap_or_default();
             let density = crate::theme::density().unwrap_or_default();
+            // The desktop's workspace mode, read once per gesture beside
+            // the shape reads: it decides whether the window list narrows
+            // to this monitor (display-scope, 2026-11-29). No cache and
+            // no key of airlock's own.
+            let workspace_mode = crate::workspace_mode::mode();
             let profile = crate::ui::StyleProfile::resolve(style, density)
                 .with_text(crate::ui::TextProfile::new(settings.settings.font_size));
             let configured_rows = settings.settings.rows;
@@ -2359,6 +2413,17 @@ fn step_and_show(
             if let Some(scope) = step.scope_override {
                 listing.scope = scope;
             }
+            // The window domain resolves after the override, because the
+            // override decides the scope and the scope decides whether
+            // the list narrows. The open line prints the same answer the
+            // ring and the card list from.
+            let windows = window_domain(snapshot, workspace_mode, invoking, listing);
+            listing.display = windows.display;
+            domain = windows.workspaces;
+            eprintln!(
+                "airlock daemon: {}",
+                choice.log_line(&snapshot.outputs, windows.scope)
+            );
             // The invoking monitor's active workspace: rules and label
             // already resolved against it above; the session's own
             // workspace follows it for `session_holds`.
@@ -5768,6 +5833,193 @@ mod tests {
         assert_eq!(
             resolve_scope(&snap, &follows("web"), Some(OutputId(9))).scope,
             Scope::All
+        );
+    }
+
+    // --- The gesture's window domain (display-scope S3, 2026-11-29) -----
+
+    use crate::workspace_mode::WorkspaceMode;
+
+    fn two_monitor_windows() -> Snapshot {
+        let mut snap = two_monitor_snapshot();
+        snap.toplevels = vec![
+            // Monitor 1's workspace.
+            toplevel(1, &[1], State::ACTIVATED, 30),
+            // Monitor 2's workspace, the more recent of the two.
+            toplevel(2, &[2], State::default(), 40),
+        ];
+        snap
+    }
+
+    #[test]
+    fn window_domain_narrows_to_the_invoking_monitor_under_output_bound() {
+        let snap = two_monitor_windows();
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            Some(OutputId(1)),
+            Listing::from(Scope::CurrentWorkspace),
+        );
+        assert_eq!(windows.workspaces, vec![WorkspaceId(1)]);
+        assert_eq!(windows.display, Some(OutputId(1)));
+        assert_eq!(windows.scope, WindowScope::ThisDisplay);
+        let other = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            Some(OutputId(2)),
+            Listing::from(Scope::CurrentWorkspace),
+        );
+        assert_eq!(other.workspaces, vec![WorkspaceId(2)]);
+        assert_eq!(other.display, Some(OutputId(2)));
+        assert_eq!(other.scope, WindowScope::ThisDisplay);
+    }
+
+    #[test]
+    fn window_domain_keeps_the_global_set_under_the_spanning_mode() {
+        let snap = two_monitor_windows();
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::Global,
+            Some(OutputId(1)),
+            Listing::from(Scope::CurrentWorkspace),
+        );
+        assert_eq!(windows.workspaces, snap.visible);
+        assert_eq!(windows.display, None, "the sticky arm never narrows");
+        assert_eq!(windows.scope, WindowScope::EveryDisplay);
+    }
+
+    #[test]
+    fn window_domain_keeps_the_global_set_for_an_all_scope_listing() {
+        // The isolated = false rules and the all-windows key are the
+        // explicit every-window escape hatch.
+        let snap = two_monitor_windows();
+        for mode in [WorkspaceMode::OutputBound, WorkspaceMode::Global] {
+            let windows = window_domain(&snap, mode, Some(OutputId(1)), Listing::from(Scope::All));
+            assert_eq!(windows.workspaces, snap.visible, "under {mode:?}");
+            assert_eq!(windows.display, None, "under {mode:?}");
+            assert_eq!(windows.scope, WindowScope::EveryDisplay, "under {mode:?}");
+        }
+    }
+
+    #[test]
+    fn window_domain_keeps_the_global_set_without_a_monitor() {
+        let snap = two_monitor_windows();
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            None,
+            Listing::from(Scope::CurrentWorkspace),
+        );
+        assert_eq!(windows.workspaces, snap.visible);
+        assert_eq!(windows.display, None);
+        assert_eq!(windows.scope, WindowScope::EveryDisplay);
+    }
+
+    #[test]
+    fn window_domain_with_an_unknown_monitor_narrows_to_the_first_visible_set() {
+        // The monitor the compositor named is not in the snapshot: the
+        // domain falls back to the first visible workspace's set, the
+        // primary_on rule, and still freezes that monitor on the listing.
+        let snap = two_monitor_windows();
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            Some(OutputId(9)),
+            Listing::from(Scope::CurrentWorkspace),
+        );
+        assert_eq!(windows.workspaces, vec![WorkspaceId(2)]);
+        assert_eq!(windows.display, Some(OutputId(9)));
+        assert_eq!(windows.scope, WindowScope::ThisDisplay);
+    }
+
+    #[test]
+    fn an_output_bound_session_lists_only_the_invoking_monitors_windows() {
+        // Criterion 3 through the real chain: the pure core's domain
+        // feeds `eligible`, with the listing the core freezes. Sticky
+        // joins only where it sits; a straddling sticky joins both.
+        let mut snap = two_monitor_windows();
+        let mut on_one = toplevel(3, &[], State::STICKY, 20);
+        on_one.outputs = HashSet::from([OutputId(1)]);
+        let mut on_both = toplevel(4, &[], State::STICKY, 10);
+        on_both.outputs = HashSet::from([OutputId(1), OutputId(2)]);
+        snap.toplevels.extend([on_one, on_both]);
+        let listing = Listing::from(Scope::CurrentWorkspace);
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            Some(OutputId(2)),
+            listing,
+        );
+        let frozen = Listing {
+            display: windows.display,
+            ..listing
+        };
+        let handles = switcher::eligible(
+            &snap.toplevels,
+            &snap.workspaces,
+            &windows.workspaces,
+            frozen,
+        );
+        // Monitor 2's window (40) and the straddling sticky (10); monitor
+        // 1's window and its own sticky stay out.
+        assert_eq!(handles, vec![Handle(2), Handle(4)]);
+    }
+
+    #[test]
+    fn a_frozen_domain_cannot_readmit_the_other_monitors_window() {
+        let snap = two_monitor_windows();
+        let listing = Listing::from(Scope::CurrentWorkspace);
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            Some(OutputId(2)),
+            listing,
+        );
+        let frozen = Listing {
+            display: windows.display,
+            ..listing
+        };
+        let mut open = None;
+        ring_step(
+            &mut open,
+            &snap,
+            &windows.workspaces,
+            Direction::Next,
+            frozen,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        let mut open = open.expect("session opened");
+        assert_eq!(open.domain, vec![WorkspaceId(2)]);
+        // Monitor 1's window is not on the frozen card: the model, the
+        // pointer and the chords all address the frozen set.
+        assert_eq!(open.select_handle(Handle(1)), None);
+        assert_eq!(commit_target(&open, &snap), Some(Handle(2)));
+        // A switch on the other monitor neither voids the gesture nor
+        // re-admits its window.
+        let mut other_switched = snap.clone();
+        other_switched.visible = vec![WorkspaceId(3), WorkspaceId(2)];
+        assert!(session_holds(&open, &other_switched));
+        assert_eq!(commit_target(&open, &other_switched), Some(Handle(2)));
+        assert_eq!(open.select_handle(Handle(1)), None);
+    }
+
+    #[test]
+    fn quick_toggle_keeps_the_global_list_across_monitors() {
+        // Decision 4: quick toggle opens no card and names no monitor, so
+        // it keeps today's global list and first-visible rule.
+        let snap = two_monitor_windows();
+        assert_eq!(
+            quick_toggle_target(&snap, Scope::CurrentWorkspace),
+            Some(Handle(1)),
+            "monitor 1's window is the MRU second, so the toggle crosses displays as today"
         );
     }
 

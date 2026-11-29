@@ -52,11 +52,6 @@ pub enum WorkspaceMode {
 /// The desktop's workspace mode, or [`WorkspaceMode::OutputBound`] on
 /// any miss. No diagnostic: cosmic-comp itself falls back there, so
 /// the fallback matches the running desktop.
-//
-// The open path consumes this at display-scope S3; until then it is the
-// `Grouping` precedent: built and pinned, dead in the binary for one task.
-// An `allow`, not an `expect`: the tests pin `resolve` instead.
-#[allow(dead_code)]
 pub fn mode() -> WorkspaceMode {
     resolve(
         theme::user_cosmic_root().as_deref(),
