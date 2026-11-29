@@ -6,7 +6,9 @@
 //! row carries the structural `Ctrl+N` hint band (number-select rev 2);
 //! long lists keep `rows` windows in view with `…` continuation rows at the
 //! truncated edges (list-viewport), built here exactly as `overlay_model`
-//! builds them. The closing scenarios judge the accent-following
+//! builds them; the scroll bar's thumb is judged at the head, the middle
+//! and the tail of one long list (list-scroll). The closing scenarios judge
+//! the accent-following
 //! selection band (palette) over both polarities and a custom card — the
 //! plain scenarios are the `selection = "neutral"` side of the comparison.
 //!
@@ -1217,6 +1219,30 @@ fn scenarios(
         model: capped(long, icons[0].clone(), 600, ui::StyleProfile::default()),
         palette: base,
     });
+    // The scroll bar (list-scroll L3): one long list with the bar at the
+    // head, the middle and the tail of the list, so the thumb's length,
+    // its travel and its two flush ends are judged beside the plain
+    // cards above. The geometry is the model's own: `scrollbar_for` at
+    // the card's settled width.
+    for (sel, start) in [(0usize, None), (8, Some(5usize)), (14, Some(10usize))] {
+        let prev = start.map(|start| ui::Viewport {
+            start,
+            ..ui::Viewport::default()
+        });
+        let mut model = windowed(
+            20,
+            sel,
+            ui::DEFAULT_ROWS,
+            prev,
+            icons,
+            ui::StyleProfile::default(),
+        );
+        model.scrollbar = ui::scrollbar_for(model.width, model.viewport, 20, model.profile);
+        sheet.push(Scenario {
+            model,
+            palette: base,
+        });
+    }
     // The querying family (`type-filter`, TF3): the strip over a
     // narrowed list, the overflowing tail, and the no-matches verdict —
     // judged like every other scenario on both polarities.

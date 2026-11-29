@@ -1759,6 +1759,40 @@ fn paint_close_badge(
     );
 }
 
+/// Paints the bar's thumb over the card (list-scroll, 2026-11-29): the
+/// palette's `muted` under the same area-sampled coverage as the card's
+/// corners, so the 4-px bar ends in the pill arcs [`SCROLLBAR_RADIUS`]
+/// names. No track, no groove, no motion: the thumb is the whole bar.
+fn paint_scrollbar_thumb(
+    canvas: &mut [u8],
+    stride: u32,
+    scale: u32,
+    bar: &Scrollbar,
+    palette: &Palette,
+) {
+    let (left, top, right, bottom) = bar.thumb;
+    let (width, height) = (right - left, bottom - top);
+    for ly in top..bottom {
+        for lx in left..right {
+            let cov = shape_cov(lx - left, ly - top, width, height, SCROLLBAR_RADIUS, 0);
+            if cov == 0 {
+                continue;
+            }
+            for dy in 0..scale {
+                let y = ly * scale + dy;
+                for x in lx * scale..(lx + 1) * scale {
+                    let index = y as usize * stride as usize + x as usize * 4;
+                    if let Some(slot) = canvas.get_mut(index..index + 4) {
+                        let dst = u32::from_le_bytes(slot.try_into().expect("pixel is four bytes"));
+                        let out = mix_pixel(dst, palette.muted, cov);
+                        slot.copy_from_slice(&out.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The slice of a long eligible list one overlay card shows: where the
 /// window starts, how many content rows it holds, and whether a
 /// continuation row replaces the outermost slot at each truncated edge.
@@ -3535,6 +3569,14 @@ pub fn render(
             }
         }
     }
+    // The scroll bar's thumb (list-scroll, 2026-11-29): the hint
+    // digits' muted ink, rounded by the same coverage sampler as every
+    // shape. Thumb only: no track, no groove, no motion. Painted after
+    // the rows and before the border, so it sits over the card the way
+    // every mark does.
+    if let Some(bar) = &model.scrollbar {
+        paint_scrollbar_thumb(canvas, stride, scale, bar, palette);
+    }
     border_ring(
         canvas,
         stride,
@@ -5067,6 +5109,12 @@ mod tests {
     /// its stride. The dark palette is the behavior TH1 pinned; light
     /// lands in TH2.
     fn rendered(model: &OverlayModel, scale: u32) -> (Vec<u8>, u32) {
+        rendered_with(model, scale, &Palette::dark())
+    }
+
+    /// [`rendered`] under an explicit palette: the bar's ink is judged
+    /// on both polarities (list-scroll L3).
+    fn rendered_with(model: &OverlayModel, scale: u32, palette: &Palette) -> (Vec<u8>, u32) {
         let (w, h) = (model.width * scale, model.height * scale);
         let stride = w * 4;
         let mut canvas = vec![0u8; (stride * h) as usize];
@@ -5077,7 +5125,7 @@ mod tests {
             h,
             stride,
             scale,
-            &Palette::dark(),
+            palette,
             TextBackend::Bitmap,
         );
         (canvas, stride)
@@ -13439,6 +13487,56 @@ mod tests {
             "the fixture's band truncates its tail"
         );
         assert!(model.scrollbar.is_none(), "the strip paints no bar");
+    }
+
+    #[test]
+    fn the_thumb_paints_in_the_muted_ink_and_nowhere_else() {
+        // Criterion 4: the same model with and without the bar differs
+        // only inside the thumb's rectangle, and the thumb's interior is
+        // the palette's muted at full coverage on both polarities.
+        let model = barred_model(20, 8, true).expect("model");
+        let bare = barred_model(20, 8, false).expect("model");
+        let bar = model.scrollbar.expect("bar");
+        let (left, top, right, bottom) = bar.thumb;
+        for palette in [Palette::dark(), Palette::light()] {
+            let (with_bar, stride) = rendered_with(&model, 2, &palette);
+            let (without, _) = rendered_with(&bare, 2, &palette);
+            let mut differed = 0;
+            for y in 0..model.height * 2 {
+                for x in 0..model.width * 2 {
+                    if pixel(&with_bar, stride, x, y) == pixel(&without, stride, x, y) {
+                        continue;
+                    }
+                    differed += 1;
+                    let (lx, ly) = (x / 2, y / 2);
+                    assert!(
+                        (left..right).contains(&lx) && (top..bottom).contains(&ly),
+                        "a pixel outside the thumb changed at ({lx}, {ly}); thumb {bar:?}"
+                    );
+                }
+            }
+            assert!(differed > 0, "the bar painted nothing");
+            // The interior, past the rounded ends: full-coverage muted.
+            let mid_y = (top + bottom) / 2;
+            let mid_x = (left + right) / 2;
+            assert_eq!(
+                pixel(&with_bar, stride, mid_x * 2, mid_y * 2),
+                palette.muted,
+                "the thumb's ink is the hint digits' muted color"
+            );
+        }
+    }
+
+    #[test]
+    fn a_card_without_a_bar_paints_exactly_as_before() {
+        // The default card's bytes are the bar's own absence: a list
+        // that fits with the flag on and one with the flag off render
+        // the same pixels.
+        let fits_on = barred_model(10, 8, true).expect("model");
+        let fits_off = barred_model(10, 8, false).expect("model");
+        let (a, _) = rendered(&fits_on, 2);
+        let (b, _) = rendered(&fits_off, 2);
+        assert_eq!(a, b, "a card without a bar is unchanged");
     }
 
     #[test]
