@@ -12,14 +12,15 @@ observe, not internal mechanics.
   horizontal band's tiles. The Ctrl+1..9 chords keep switching to the
   same windows, and the tall card gets a little narrower. The default,
   `true`, leaves every card as it is.
-- **A long list can be dragged.** When the list outgrows the tall
-  card, a small bar in its own column on the right edge shows where
-  the highlighted window sits and how much of the list is in view; the
-  thumb moves with every Tab or wheel step, and dragging it scrubs the
-  highlight, the window following to keep that row on screen. A press
-  on the bar never switches or closes, and a press in the column
-  outside the thumb does nothing. The horizontal band has no bar, and
-  `scrollbar = false` turns it off and gives the column back.
+- **A long list can be scrolled.** When the list outgrows the tall
+  card, a small bar in its own column on the right edge shows which
+  part of the list is on the card and how much is hidden. Dragging the
+  bar slides the list in whole rows and leaves the highlight on its
+  window, so the highlighted row can scroll out of view; Enter still
+  switches to it, and the next Tab brings it back before stepping on.
+  A press on the bar never switches or closes, and a press in the
+  column outside the thumb does nothing. The horizontal band has no
+  bar, and `scrollbar = false` hides it and gives the column back.
 - **The card can be given a width ceiling.** `max-width` caps how wide
   the tall card grows; a title too long for it elides with `…` instead
   of widening the card. It takes `"auto"` (the default, no ceiling), a
@@ -48,6 +49,11 @@ observe, not internal mechanics.
 
 ### Changed
 
+- **On a long list, the wheel scrolls instead of stepping.** On the
+  tall card the mouse wheel now moves the list one row per click and
+  leaves the highlight where it is; before, every click stepped the
+  highlight like Tab. On a list that fits the card the wheel does
+  nothing. The horizontal band's wheel still steps.
 - **The width keys accept `"800px"`.** `width`, `min-width` and
   `max-width` read a pixel count written as a string with its unit the
   same as the bare number, so `min-width = "800px"` now sets the floor

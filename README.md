@@ -77,9 +77,9 @@ reaches any window regardless of the rules.
   that app at once, with no confirmation step: an app with unsaved
   work still asks on its own. Alt+minus on an app row closes one
   window, the app's most recent
-- **Pointer input** — hover moves the selection, click switches, the
-  wheel steps, and a long list's scroll bar scrubs the highlight (the
-  window follows); the pointing-hand cursor marks every click target
+- **Pointer input** — hover moves the selection, click switches, and a
+  long list rolls on the wheel and on its scroll bar without moving the
+  highlight; the pointing-hand cursor marks every click target
 - **Cycle within app group** — **Alt+`** steps through the app's group windows, then
   the next app; **Alt+Shift+`** steps backwards
 

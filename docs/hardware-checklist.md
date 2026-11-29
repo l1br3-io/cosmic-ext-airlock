@@ -70,16 +70,20 @@ the presses below exercise the installed binary.
       clicked row
 - [ ] A click with the cursor off the card changes nothing; Alt release
       still commits the selection
-- [ ] The wheel steps the list one row per notch, both directions,
-      wrapping at the ends; a same-app overlay wheels within its own
-      filtered list
-- [ ] Rapid multi-notch flicks land exactly one row per detent — a
+- [ ] On the tall card, the wheel rolls the list one row per click, both
+      directions, and the highlight stays on its window; a same-app
+      overlay rolls within its own filtered list; on a list that fits
+      the card the wheel does nothing (the horizontal band is the one
+      layout where the wheel steps: see Layout)
+- [ ] Rapid multi-notch flicks roll exactly one row per detent — a
       detent's machine-made echo (virtualized mice in the COSMIC VM were
-      observed delivering one click twice, 1 ms apart) steps nothing,
-      while real repeats tens of ms apart all step
+      observed delivering one click twice, 1 ms apart) rolls nothing,
+      while real repeats tens of ms apart all roll; a fast flick does
+      not leave the card working through a backlog after the fingers
+      stop
 - [ ] A high-resolution wheel or trackpad scroll (deltas split below one
-      notch) advances the selection linearly — total rotation, not per
-      frame speed, decides the steps; slow and flicks agree
+      click) rolls linearly — total rotation, not per
+      frame speed, decides the rows; slow and flicks agree
 - [ ] A slow mouse scan holds the overlay open (no 2 s idle close); the
       30 s hard close still applies
 - [ ] The cursor stays visible over the card
@@ -233,29 +237,41 @@ the presses below exercise the installed binary.
 
 ### Scroll bar (long list)
 
+Run this section on a release build or the optimized dev image: the
+debug image cannot show the gesture at speed.
+
 - [ ] With 20+ windows and the default `rows = 8`, the tall card paints
       a thumb in its own 20-px column at the right edge, clear of the
       selection band, over both themes and both wallpapers; a card whose
       list fits paints none and keeps its width
-- [ ] Tab through more rows than the card shows: the thumb moves with
-      every step, and the window scrolls only when the highlight
-      reaches an edge
-- [ ] Drag the thumb to the list's tail: the row under the thumb
-      becomes the highlight, the `…` row above updates, and Enter
-      switches to that window; drag back to the head and release
+- [ ] Tab through more rows than the card shows: the thumb stays still
+      while the highlight walks the card, and moves each time the list
+      scrolls
+- [ ] Drag the thumb to the list's tail: the rows slide under it, the
+      `…` row above updates, the thumb follows the pointer, and no row
+      is highlighted; drag back to the head and the highlight is on the
+      same window as before
+- [ ] Roll the wheel one click each way, over the rows and then over
+      the bar: the list moves one row and the highlight does not; a
+      click past either end moves nothing
+- [ ] With the highlight out of view, press Tab: the list jumps back
+      and the highlight is on the first content row (it was above the
+      card) or the last (below it); with it out of view, let go of Alt:
+      the highlighted window focuses
 - [ ] Press in the bar's column outside the thumb: nothing happens (no
       switch, no close)
 - [ ] Hold the drag still past two seconds with Alt held: the card
-      stays up, and releasing the button leaves it on the scrubbed
-      window
+      stays up
 - [ ] `scrollbar = false`: no bar paints, the card is 20 px narrower,
-      and a press at the card's right edge does nothing (no switch, no
-      close)
+      a press at the card's right edge does nothing (no switch, no
+      close), and the wheel still rolls the list
 - [ ] `grouping = true`: the bar covers the tree's visible rows, and a
-      drag to the tail keeps the highlight on a visible tree row
-- [ ] `show_hint_numbers = false`: the bar keeps its place, the digits'
-      band is gone, and a drag still scrubs the highlight (screenshot
-      each)
+      drag to the tail leaves the tree's selection where it was; type a
+      character: the list jumps back to the match
+- [ ] `show_hint_numbers = false`: the bar keeps its place and the
+      digits' band is gone (screenshot each)
+- [ ] `layout = "horizontal"`: no bar, and the wheel still steps the
+      tiles as before
 
 ### Layout (the horizontal card)
 
@@ -429,10 +445,11 @@ fallback, not a failure.
       rows, each entry carrying window-count pips below the app name and
       an inline right-pointing caret, each row's Ctrl+N key shown as a
       bare digit at the right edge (children show none)
-- [ ] Tab / Shift+Tab, ↑/↓, and the wheel are one linear walk over the
+- [ ] Tab / Shift+Tab and ↑/↓ are one linear walk over the
       visible rows, wrapping: entries, leaves, and expanded groups'
       windows together; the walk lands on an expanded entry like any
-      row; Alt+W does nothing
+      row; the wheel rolls the list and moves no selection; Alt+W does
+      nothing
 - [ ] → on an entry expands it and enters — landing one past the window
       you just left when it is your own app — and the caret turns
       down; ← on a child returns to the entry with the group still
@@ -484,7 +501,8 @@ fallback, not a failure.
       windows — collapsed groups' windows match all the same; clearing
       the query restores the tree with the kept window selected
 - [ ] Alt+\` (same-app): typing filters within that app's windows
-- [ ] Tab / arrows / wheel step the matches only; Enter and Alt-release
+- [ ] Tab / arrows step the matches only, and the wheel rolls them;
+      Enter and Alt-release
       commit the selected match
 - [ ] Ctrl+N still instant-commits over the filtered rows; plain digits
       type

@@ -302,8 +302,9 @@ the card is decoration.
 
 - 64-px cell, 48-px icon, title clamped beneath, 8-px gaps; a `…`
   tile at the truncated edge; the band scrolls just enough as the
-  selection steps past it. Ctrl+1..9, hover, click, and the wheel
-  address tiles exactly as they address rows.
+  selection steps past it. Ctrl+1..9, hover, and click address tiles
+  exactly as they address rows; the wheel steps the band's tiles, and
+  is a roll, not a step, on the tall card.
 
 ### Close badge
 
@@ -337,10 +338,12 @@ the card is decoration.
   hints, `…` center) and the column addresses no row
 - **Ink:** muted, the hint digits' color, on both polarities; no
   track, no groove, no motion
-- **Behavior:** the thumb's top follows the highlighted row (row 0 at
-  the track's top, the last row at its bottom); dragging scrubs the
-  highlight and the window follows; a press on the bar is never a row
-  click
+- **Behavior:** the thumb's top follows the window (the list's first
+  rows at the track's top, its last at the bottom) and moves only when
+  the list moves; dragging the thumb, or a wheel click, rolls the list
+  in whole rows and never moves the highlight, so a rolled card can
+  show no selection band until the next Tab brings the highlight back;
+  a press on the bar is never a row click
 
 ## Do's and Don'ts
 

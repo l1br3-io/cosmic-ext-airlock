@@ -213,35 +213,46 @@ right edge beside those `…` rows; see [Scrollbar](#scrollbar).
 
 ## Scrollbar
 
-`scrollbar = false` turns off the bar a long list carries along the
-tall card's right edge: a small thumb that shows where the highlighted
-window sits in the list, and how much of the list is in view. The
-default, `true`, paints it.
+`scrollbar = false` hides the bar a long list carries along the tall
+card's right edge: a small thumb that shows which part of the list is
+on the card, and how much of it is hidden. The default, `true`, paints
+it.
 
 - **It appears only when something is hidden.** A list that fits the
   card paints no bar and adds no column, so the default card looks
   unchanged until a list outgrows it.
 - **Only the thumb paints.** There is no track, no groove, and no
   animation: one muted bar, rounded like the card's other shapes.
-- **The thumb follows the highlight.** Every Tab or wheel step moves
-  it: the first row sits at the top, the last row at the bottom. The
-  window itself still moves only when the highlight reaches its edge,
-  so the rows hold still until there is somewhere to scroll.
+- **The thumb follows the list.** It sits at the top of its track while
+  the card shows the list's first rows, at the bottom while it shows
+  the last ones, and in between for the windows between. It moves when
+  the list moves: a Tab that steps inside the card leaves it still, and
+  a Tab that scrolls the list moves it.
 - **The bar has its own column.** While the bar shows, the card grows
   by 20 px on the right and the thumb sits there, clear of the
   selection band and the titles. A list that fits, or
   `scrollbar = false`, gets no column at all; a drag or press in the
   column outside the thumb does nothing.
-- **Dragging scrubs the highlight.** Press the thumb and drag: the row
-  under it becomes the highlight, in whole rows, and the window follows
-  to keep that row on screen, with the `…` rows keeping their hidden
-  counts. A press on the bar never activates or closes a window.
+- **Dragging rolls the list.** Press the thumb and drag: the rows slide
+  under it in whole rows, the `…` rows keeping their hidden counts, and
+  the highlight stays on its window. A press on the bar never activates
+  or closes a window.
+- **The wheel rolls the list too.** One click moves it one row, forward
+  or back, over the rows or over the bar. On the tall card the wheel
+  never moves the highlight, and on a list that fits it does nothing.
+  The horizontal band is the one place the wheel still steps the
+  highlight.
+- **The highlight can leave the card.** After a roll the highlighted
+  window may be out of view. **Enter**, or letting go of **Alt**, still
+  switches to it. The next **Tab**, arrow key, typed character or
+  hovered row brings it back into view first.
 - **The vertical card only.** The horizontal band has no bar; it
   windows with its `…` tile as before.
 
 The flag is read when a gesture starts and freezes with the session:
-an edit mid-gesture changes nothing until the next press. The drag
-position is not remembered, and a drag never switches or closes:
+an edit mid-gesture changes nothing until the next press. It hides the
+thumb only: with it off, a long list still rolls on the wheel. The
+rolled position is not remembered, and a roll never switches or closes:
 the next gesture opens on its selection as always. Under
 [`max-width`](#width), the ceiling covers the bar's column too, so
 a capped card pays for it out of its title budget instead of growing
@@ -362,7 +373,8 @@ clamps to six.
   step, as aliases — and **Ctrl+1..9** addresses tiles in reading
   order, left to right, the digit shown on each of the first nine.
   The pointer drives the same gesture per tile: hover moves the
-  selection, a click commits, the wheel steps.
+  selection, a click commits, the wheel steps (on the tall card the
+  wheel rolls the list instead; see [Scrollbar](#scrollbar)).
 
 `rows` binds the vertical card only — the band's budget is
 [Columns](#columns). A grouped session (`grouping = true`) renders
@@ -456,13 +468,14 @@ as the daemon runs.
 
 The keys re-bind to the tree:
 
-- **Alt+Tab / Alt+Shift+Tab, ↑/↓, and the mouse wheel** are one and
-  the same walk: one *visible* row at a time, linearly, wrapping —
+- **Alt+Tab / Alt+Shift+Tab and ↑/↓** are one and the same walk: one
+  *visible* row at a time, linearly, wrapping —
   entries, leaves, and the windows of expanded groups together, group
   boundaries crossed without ceremony. A collapsed group contributes
   only its entry; nothing ever descends into a collapsed group, and a
   workspace holding a single collapsed entry simply keeps the
-  selection where it is.
+  selection where it is. The mouse wheel does not join the walk on the
+  tall card: it rolls the list (see [Scrollbar](#scrollbar)).
 - **→** expands the selected group — the state persists — and enters
   its windows, landing on the most recently used one, one past the
   window you just left when entering your own app. On a leaf it does
@@ -750,19 +763,24 @@ A bad config never breaks switching:
 - Set `rows = 10`, then `rows = 3`; the next Alt+Tab keeps that many
   windows in view, `…` rows riding on top — no restart
 - With 20 or more windows open, press Alt+Tab and step down the
-  visible rows: the thumb moves with every step, and the window scrolls
-  only when the highlight reaches its edge
-- Drag the bar's thumb to the list's tail: the row under the thumb
-  becomes the highlight, the `…` row above updates, and Enter switches
-  to that window; drag back to the head
+  visible rows: the thumb stays still until the list scrolls, then
+  moves with it
+- Drag the bar's thumb to the list's tail: the rows slide under it, the
+  `…` row above updates, and no row is highlighted; drag back to the
+  head and the highlight is on the same window as before
+- Roll the wheel one click each way: the list moves one row and the
+  highlight does not; on a list that fits the card the wheel does
+  nothing
+- With the highlight out of view, press Tab: the list jumps back and
+  the highlight is on the first or the last content row; let go of Alt
+  instead, and the highlighted window focuses
 - Press in the bar's column outside the thumb: nothing happens (no
   switch, no close)
 - Hold the bar's drag for several seconds with Alt held: the card stays
-  up and keeps following the pointer, and releasing the button leaves
-  it on the scrubbed window
+  up and keeps following the pointer
 - Set `scrollbar = false`; the next Alt+Tab paints no bar and adds no
-  right-hand column, and a press at the card's right edge selects
-  nothing
+  right-hand column, a press at the card's right edge selects nothing,
+  and the wheel still rolls the list
 - Set `layout = "horizontal"`; the next Alt+Tab lays the same windows
   out as a strip of icon-only tiles under the one caption —
   Left/Right step, the first nine tiles show their digit badges, a

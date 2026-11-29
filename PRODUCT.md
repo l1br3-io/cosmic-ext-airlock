@@ -204,7 +204,11 @@ single-thread daemon against cosmic-launcher's ≈170 MB alt-tab process,
   row (the same outcome as releasing Alt), the wheel steps the list
   (re-decided 2026-11-05, retroactive to the 2026-11-03
   `pointer-select` approval; the 2026-11-01 commitment read
-  "keyboard-only, with pointer pass-through").
+  "keyboard-only, with pointer pass-through"; re-decided 2026-11-30:
+  on the tall card the wheel scrolls a list longer than the card and
+  leaves the highlight alone, the way COSMIC's own switcher scrolls,
+  and does nothing on a list that fits; the horizontal band's wheel
+  still steps).
 - Glance legibility floor: both wallpaper polarities, 12-px text
   (re-pinned 2026-11-07; 16 px was the 2026-11-01 figure, 8 px the
   2026-11-02 one), icon-shape recognition (airlock-design skill,

@@ -189,6 +189,13 @@ stillness — there is no framework here, and the < 50 ms warm-press budget
 user ever sees is the selection fill walking the rows at Tab speed. That's
 the motion vocabulary; adding to it means subtracting from the gesture.
 
+Re-decided 2026-11-30 (list-scroll, second pass): a long list's roll is
+the second motion. Dragging the scroll bar's thumb, or a wheel click,
+slides the rows in whole-row jumps, with no easing and no partial rows,
+and it never moves the selection fill. The highlight may leave the
+card that way, and the first Tab brings it back. The bar itself moves
+only in those jumps.
+
 ## Copy is design
 
 The overlay shows almost no authored language — one string, `(untitled)`.

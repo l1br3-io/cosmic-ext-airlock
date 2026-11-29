@@ -32,8 +32,10 @@ including where the card itself appears, it selects nothing.
 same outcome as releasing **Alt**. Resting the pointer on a row reveals
 a small **×** badge on the row's icon; clicking that closes what the row
 addresses instead (on an app row, every window of the app; see
-[Closing windows](#closing-windows)). The **scroll wheel** steps the
-list one row per notch, forward or back, wrapping like **Tab**. A slow
+[Closing windows](#closing-windows)). The **scroll wheel** moves the
+list one row per click when it is longer than the card, forward or
+back, and does nothing when the card shows all of it; it never moves
+the highlight (see [The card](#the-card)). A slow
 scan never times the overlay out.
 
 ## The frozen list
@@ -54,9 +56,10 @@ Committing an entry activates that app's most recently used window.
 
 The keys re-bind to the tree, one walk:
 
-- **Tab**, **↑/↓**, and the **wheel** are the same linear step: one
+- **Tab** and **↑/↓** are the same linear step: one
   visible row at a time, wrapping, through entries, leaves, and the
-  windows of expanded groups alike.
+  windows of expanded groups alike. The wheel rolls the list and
+  leaves the highlight where it is.
 - A collapsed group contributes only its entry.
 - **→** expands and enters, landing one past the window you just left
   when it is your own app.
@@ -78,7 +81,7 @@ rows, and each keystroke narrows the card to the windows whose title
 or application name contains it, case-insensitive. The selection
 lands on the first match.
 
-- **Tab**, the arrows, and the wheel step the matches.
+- **Tab** and the arrows step the matches; the wheel rolls them.
 - **Enter** or releasing **Alt** switches to the selected one.
 - **Backspace** erases the last character; on an empty query it does
   nothing.
@@ -155,13 +158,14 @@ preference. See [settings.md](settings.md#theme).
 
 A list longer than the card shows a window of it between `…` rows at
 the truncated edges, with a small scroll bar in its own column along
-the card's right edge. The thumb marks where the highlighted window
-sits in the list and how much of the list is in view, and it moves with
-every Tab or wheel step; drag the thumb to scrub the highlight through
-the list, and the window follows to keep that row on screen. Enter
-switches to it, and the keyboard and the wheel carry on from there. The
-bar appears only while the list hides rows, only on the tall card, and
-`scrollbar = false` turns it off. See
+the card's right edge. The thumb shows which part of the list is on the
+card and how much of it is hidden, and it moves when the list moves.
+Dragging the thumb, or rolling the wheel, slides the list in whole
+rows and leaves the highlight on its window, so the highlighted row
+can scroll out of view. Enter still switches to it, and the next Tab
+brings it back before stepping on. The bar appears only while the list
+hides rows, only on the tall card, and `scrollbar = false` hides it
+(the wheel keeps rolling). See
 [settings.md](settings.md#scrollbar).
 
 The `layout = "horizontal"` setting trades the column for a wide,
