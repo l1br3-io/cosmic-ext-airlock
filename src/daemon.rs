@@ -1534,16 +1534,16 @@ fn kept_roll(
     })
 }
 
-/// The scroll inputs of one pointer batch, folded into the one window
-/// they name (list-scroll revision, 2026-11-30). A touchpad flick
+/// The scroll inputs of one run of a pointer batch, folded into the one
+/// window they name (list-scroll revision, 2026-11-30). A touchpad flick
 /// arrives as many clicks per frame and a drag as many motion events;
 /// rebuilt once per input, the card would fall a step behind on each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingRoll {
-    /// The window the batch names so far.
+    /// The window the run names so far.
     target: Option<usize>,
-    /// The window the card shows, where a relative roll counts from
-    /// while nothing has named a window yet.
+    /// The window the card shows when the run is applied, where a
+    /// relative roll counts from while nothing has named a window yet.
     live: Option<usize>,
 }
 
@@ -1554,8 +1554,9 @@ impl PendingRoll {
         Self { target: None, live }
     }
 
-    /// Folds one input. `true` when it was a scroll input; `false` when
-    /// it was anything else, which must run only after a [`Self::flush`].
+    /// Folds one scroll input into the target window. `true` when it was
+    /// one; anything else folds nothing, and the drain never passes it
+    /// here ([`cut_batch`] hands scroll inputs over on their own).
     fn feed(&mut self, input: &PointerInput) -> bool {
         match *input {
             PointerInput::Scroll { start } => self.target = Some(start),
@@ -1569,14 +1570,42 @@ impl PendingRoll {
         }
         true
     }
+}
 
-    /// The window the batch named, and the fold's fresh start from the
-    /// window the card shows after it (`live`). `None` when nothing
-    /// scrolled.
-    fn flush(&mut self, live: Option<usize>) -> Option<usize> {
-        self.live = live;
-        self.target.take()
+/// One run of a pointer batch between two flush points (list-scroll
+/// revision, 2026-11-30): the scroll inputs that fold into one window,
+/// then what runs once that fold is applied, a non-scroll input or the
+/// batch's end.
+#[derive(Debug, PartialEq, Eq)]
+struct Cut {
+    scroll: Vec<PointerInput>,
+    then: Option<PointerInput>,
+}
+
+/// Cuts a pointer batch where the drain must apply a fold (list-scroll
+/// revision, 2026-11-30). Scroll inputs fold. Every other input runs only
+/// once the fold ahead of it is applied, so it ends a cut; and a run of
+/// scroll inputs that ends the batch is a cut of its own, so what it
+/// folded is applied rather than dropped with the batch. That last rule
+/// is the one the first build lacked: every wheel click and every drag
+/// motion ends its batch, so none of them ever rolled the card.
+fn cut_batch(inputs: &[PointerInput]) -> Vec<Cut> {
+    let mut cuts = Vec::new();
+    let mut scroll = Vec::new();
+    for &input in inputs {
+        if input.is_scroll() {
+            scroll.push(input);
+        } else {
+            cuts.push(Cut {
+                scroll: std::mem::take(&mut scroll),
+                then: Some(input),
+            });
+        }
     }
+    if !scroll.is_empty() {
+        cuts.push(Cut { scroll, then: None });
+    }
+    cuts
 }
 
 /// The window the open card shows, `None` with no card up.
@@ -1586,11 +1615,10 @@ fn shown_window(open: &Option<Switch>) -> Option<usize> {
         .map(|viewport| viewport.start)
 }
 
-/// Rolls the card to `named`, the window a run of scroll inputs named
-/// (list-scroll revision, 2026-11-30): one rebuild for the whole run,
-/// and none when it is the window already shown. Returns the fold for
-/// the next run, counted from the window the card shows after it.
-fn flush_roll(
+/// Rolls the card to `named`, the window a run of scroll inputs folded
+/// into (list-scroll revision, 2026-11-30): one rebuild for the whole
+/// run, and none when it is the window already shown.
+fn roll_to(
     session: &mut wayland::Session,
     gesture: &mut Gesture,
     open: &mut Option<Switch>,
@@ -1598,14 +1626,13 @@ fn flush_roll(
     expanded: &std::collections::HashSet<String>,
     icons: &mut crate::icons::Cache,
     named: Option<usize>,
-) -> PendingRoll {
+) {
     if let Some(start) = named
         && let Some(current) = open.as_ref()
         && !current.shows_window(start)
     {
         show_scrolled(session, gesture, open, snapshot, expanded, icons, start);
     }
-    PendingRoll::over(shown_window(open))
 }
 
 /// The session-side half of a close (`close-window`), pure over the
@@ -2266,35 +2293,43 @@ pub fn run() -> Result<(), RunError> {
         if open.is_none() {
             hover.reset();
         }
-        // The batch's scroll inputs fold into one window (list-scroll
-        // revision, 2026-11-30), counted from the window the card shows.
-        let mut roll = PendingRoll::over(shown_window(&open));
-        for input in session.take_pointer_inputs() {
+        // The batch's scroll inputs fold into one window per run
+        // (list-scroll revision, 2026-11-30): the fold is made when its
+        // run is applied, so it counts from the window the card shows
+        // then, including a run a hover or a click left behind.
+        for cut in cut_batch(&session.take_pointer_inputs()) {
+            for _ in &cut.scroll {
+                activity = true;
+                session.overlay_touch();
+            }
+            if !cut.scroll.is_empty() {
+                let mut fold = PendingRoll::over(shown_window(&open));
+                for input in &cut.scroll {
+                    fold.feed(input);
+                }
+                roll_to(
+                    &mut session,
+                    &mut gesture,
+                    &mut open,
+                    &snapshot,
+                    &expanded,
+                    &mut icons,
+                    fold.target,
+                );
+            }
+            let Some(input) = cut.then else {
+                continue;
+            };
             activity = true;
             session.overlay_touch();
-            if roll.feed(&input) {
-                continue;
-            }
-            let named = roll.flush(shown_window(&open));
-            roll = flush_roll(
-                &mut session,
-                &mut gesture,
-                &mut open,
-                &snapshot,
-                &expanded,
-                &mut icons,
-                named,
-            );
             match input {
                 // The bar's drag (list-scroll revision, 2026-11-30):
-                // the boundary carries the grab offset, a `Scroll` names
-                // the window under the thumb, and the press and release
-                // themselves change nothing. The card rolls to that
-                // window and the selection stays where it is.
+                // the boundary carries the grab offset, the drag's motion
+                // is a scroll input that folds ahead of this, and the
+                // press and release themselves change nothing.
                 PointerInput::DragStart | PointerInput::DragEnd => {}
-                // Folded into the roll above, so a run of them is one
-                // rebuild and a run naming the window already shown is
-                // none; every other input runs after that flush.
+                // Never reached: scroll inputs fold, and a cut never
+                // places one after a fold.
                 PointerInput::Scroll { .. } | PointerInput::Roll { .. } => {}
                 PointerInput::Click { handle } => {
                     activate_row(&mut session, &mut gesture, &mut open, &snapshot, handle)?;
@@ -11005,24 +11040,49 @@ mod tests {
         );
     }
 
-    /// The window one batch of pointer inputs names, folded.
-    fn folded(inputs: &[PointerInput]) -> Option<usize> {
-        let mut roll = PendingRoll::over(Some(10));
-        for input in inputs {
-            assert!(roll.feed(input), "a scroll input folds");
+    fn click(rows: isize) -> PointerInput {
+        PointerInput::Roll { rows }
+    }
+
+    fn drag_to(start: usize) -> PointerInput {
+        PointerInput::Scroll { start }
+    }
+
+    fn hover() -> PointerInput {
+        PointerInput::Hover {
+            row: None,
+            handle: None,
         }
-        roll.flush(Some(10))
+    }
+
+    /// The window one run of scroll inputs folds into over a card showing
+    /// window 10.
+    fn folded(inputs: &[PointerInput]) -> Option<usize> {
+        let mut fold = PendingRoll::over(Some(10));
+        for input in inputs {
+            assert!(fold.feed(input), "a scroll input folds");
+        }
+        fold.target
+    }
+
+    /// The cuts of one batch as `(the scroll inputs it folds, the input
+    /// that runs after that flush)`.
+    fn cuts(inputs: &[PointerInput]) -> Vec<(Vec<PointerInput>, Option<PointerInput>)> {
+        cut_batch(inputs)
+            .into_iter()
+            .map(|cut| (cut.scroll, cut.then))
+            .collect()
     }
 
     #[test]
     fn a_burst_of_rolls_names_one_window() {
         // Criterion 11: twenty clicks of one flick count from the window
         // the card shows and name one window, twenty rows on.
-        let clicks: Vec<PointerInput> = (0..20).map(|_| PointerInput::Roll { rows: 1 }).collect();
+        let clicks: Vec<PointerInput> = (0..20).map(|_| click(1)).collect();
         assert_eq!(folded(&clicks), Some(30));
         // And so does a drag's run of motion events: the last window
         // under the thumb wins.
-        let drag: Vec<PointerInput> = (3..9).map(|start| PointerInput::Scroll { start }).collect();
+        let drag: Vec<PointerInput> = (3..9).map(drag_to).collect();
         assert_eq!(folded(&drag), Some(8));
         // Nothing scrolled names nothing.
         assert_eq!(folded(&[]), None);
@@ -11032,43 +11092,44 @@ mod tests {
     fn rolls_and_scrolls_fold_in_order() {
         // A click after a drag counts from the drag's window; a drag
         // after clicks replaces their count.
-        assert_eq!(
-            folded(&[
-                PointerInput::Scroll { start: 4 },
-                PointerInput::Roll { rows: 3 }
-            ]),
-            Some(7)
-        );
-        assert_eq!(
-            folded(&[
-                PointerInput::Roll { rows: 3 },
-                PointerInput::Scroll { start: 4 }
-            ]),
-            Some(4)
-        );
-        assert_eq!(
-            folded(&[
-                PointerInput::Roll { rows: 3 },
-                PointerInput::Roll { rows: -5 }
-            ]),
-            Some(8)
-        );
+        assert_eq!(folded(&[drag_to(4), click(3)]), Some(7));
+        assert_eq!(folded(&[click(3), drag_to(4)]), Some(4));
+        assert_eq!(folded(&[click(3), click(-5)]), Some(8));
         // A roll past either end stops there.
-        assert_eq!(folded(&[PointerInput::Roll { rows: -30 }]), Some(0));
-        assert_eq!(folded(&[PointerInput::Roll { rows: 30 }]), Some(40));
+        assert_eq!(folded(&[click(-30)]), Some(0));
+        assert_eq!(folded(&[click(30)]), Some(40));
+        // With no window drawn a click names nothing and a drag still
+        // does: a drag needs nothing to count from.
+        let mut fold = PendingRoll::over(None);
+        assert!(fold.feed(&click(5)));
+        assert_eq!(fold.target, None, "no window to roll");
+        assert!(fold.feed(&drag_to(3)));
+        assert_eq!(fold.target, Some(3));
     }
 
     #[test]
-    fn any_other_input_flushes_the_pending_roll_first() {
-        // Criterion 11: only scroll inputs fold; a click, a hover, the
-        // strip's wheel step or a close between two runs flushes the
-        // first, and the drag's own press and release change nothing.
+    fn a_scroll_run_that_ends_the_batch_is_still_a_cut() {
+        // The drain once flushed only ahead of the next non-scroll input,
+        // so a run of scroll inputs that ended a batch, which is every
+        // wheel click and every drag motion, was folded and then dropped
+        // (2026-11-30). A batch's last run is a cut of its own: what it
+        // folded is applied.
+        assert_eq!(
+            cuts(&[click(1), click(1), drag_to(4)]),
+            vec![(vec![click(1), click(1), drag_to(4)], None)]
+        );
+        assert_eq!(cuts(&[drag_to(2)]), vec![(vec![drag_to(2)], None)]);
+        assert_eq!(cuts(&[]), Vec::new());
+    }
+
+    #[test]
+    fn every_other_input_runs_after_the_fold_ahead_of_it() {
+        // Criterion 11: only scroll inputs fold. A click on the strip, a
+        // hover, a row click, a close, the drag's press or its release is
+        // the input after a cut, so the fold ahead of it is applied first.
         let others = [
             PointerInput::Wheel(Direction::Next),
-            PointerInput::Hover {
-                row: None,
-                handle: None,
-            },
+            hover(),
             PointerInput::Click { handle: Handle(1) },
             PointerInput::Close {
                 handle: Handle(1),
@@ -11078,31 +11139,88 @@ mod tests {
             PointerInput::DragEnd,
         ];
         for other in others {
-            let mut roll = PendingRoll::over(Some(10));
-            assert!(roll.feed(&PointerInput::Roll { rows: 2 }));
-            assert!(!roll.feed(&other), "{other:?}: flush first");
             assert_eq!(
-                roll.flush(Some(12)),
-                Some(12),
-                "{other:?}: the run's window"
+                cuts(&[click(2), other]),
+                vec![(vec![click(2)], Some(other))],
+                "{other:?}"
+            );
+            assert_eq!(
+                cuts(&[other]),
+                vec![(vec![], Some(other))],
+                "{other:?}: nothing folded ahead of it"
             );
         }
+        // A drag: its press, its motion folded as one run, its release.
+        assert_eq!(
+            cuts(&[
+                PointerInput::DragStart,
+                drag_to(1),
+                drag_to(2),
+                PointerInput::DragEnd
+            ]),
+            vec![
+                (vec![], Some(PointerInput::DragStart)),
+                (vec![drag_to(1), drag_to(2)], Some(PointerInput::DragEnd)),
+            ]
+        );
+        // Two runs in one batch: the input between them splits them.
+        assert_eq!(
+            cuts(&[click(1), hover(), click(1)]),
+            vec![(vec![click(1)], Some(hover())), (vec![click(1)], None)]
+        );
     }
 
     #[test]
-    fn a_flushed_roll_counts_the_next_run_from_the_window_now_shown() {
-        // The flush re-anchors the fold to the window the card shows
-        // after it, so a second run in the same batch continues from
-        // there; with no card window there is nothing to roll.
-        let mut roll = PendingRoll::over(Some(10));
-        assert!(roll.feed(&PointerInput::Roll { rows: 5 }));
-        assert_eq!(roll.flush(Some(15)), Some(15));
-        assert!(roll.feed(&PointerInput::Roll { rows: 1 }));
-        assert_eq!(roll.flush(Some(16)), Some(16));
-        let mut roll = PendingRoll::over(None);
-        assert!(roll.feed(&PointerInput::Roll { rows: 5 }));
-        assert_eq!(roll.flush(None), None, "no window to roll");
-        assert!(roll.feed(&PointerInput::Scroll { start: 3 }));
-        assert_eq!(roll.flush(Some(3)), Some(3), "a drag needs no live window");
+    fn every_input_belongs_to_exactly_one_cut_in_order() {
+        // Over every batch of up to five inputs from a small alphabet:
+        // the cuts replay the batch exactly, nothing is folded after an
+        // input that runs, only a batch's last cut may end the batch, and
+        // then only because something was folded.
+        let alphabet = [
+            click(1),
+            drag_to(2),
+            hover(),
+            PointerInput::DragStart,
+            PointerInput::DragEnd,
+            PointerInput::Wheel(Direction::Previous),
+        ];
+        fn replay(
+            batch: &mut Vec<PointerInput>,
+            alphabet: &[PointerInput],
+            check: &mut dyn FnMut(&[PointerInput]),
+        ) {
+            check(batch);
+            if batch.len() == 5 {
+                return;
+            }
+            for input in alphabet {
+                batch.push(*input);
+                replay(batch, alphabet, check);
+                batch.pop();
+            }
+        }
+        replay(&mut Vec::new(), &alphabet, &mut |batch| {
+            let cuts = cut_batch(batch);
+            let replayed: Vec<PointerInput> = cuts
+                .iter()
+                .flat_map(|cut| cut.scroll.iter().copied().chain(cut.then))
+                .collect();
+            assert_eq!(replayed, batch, "{batch:?}: every input, once, in order");
+            for (index, cut) in cuts.iter().enumerate() {
+                assert!(
+                    !cut.scroll.is_empty() || cut.then.is_some(),
+                    "{batch:?}: cut {index} is empty"
+                );
+                assert!(
+                    cut.then.is_none_or(|input| !input.is_scroll()),
+                    "{batch:?}: cut {index} runs a scroll input after the fold"
+                );
+                let last = index + 1 == cuts.len();
+                assert!(
+                    cut.then.is_some() || (last && !cut.scroll.is_empty()),
+                    "{batch:?}: cut {index} ends the batch with nothing folded"
+                );
+            }
+        });
     }
 }

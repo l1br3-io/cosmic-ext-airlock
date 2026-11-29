@@ -4656,6 +4656,16 @@ pub enum PointerInput {
     DragEnd,
 }
 
+impl PointerInput {
+    /// Whether this input folds into a roll (list-scroll revision,
+    /// 2026-11-30): the drag's window and the wheel's rows. The daemon's
+    /// cut of a pointer batch is the one place that asks; every other
+    /// input runs once the fold ahead of it is applied.
+    pub fn is_scroll(&self) -> bool {
+        matches!(self, Self::Scroll { .. } | Self::Roll { .. })
+    }
+}
+
 /// Pure hover-selection policy: which [`PointerInput::Hover`]
 /// observations may move the overlay's selection.
 ///
