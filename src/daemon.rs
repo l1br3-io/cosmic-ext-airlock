@@ -2592,6 +2592,28 @@ fn step_and_show(
                 && settings.settings.pair.is_none())
             .then(crate::theme::system_prefers_dark)
             .flatten();
+            // The desktop's two colors for the card's polarity, read
+            // only when no pair pins the card (a present pair touches
+            // no store file): at or above the contrast floor they paint
+            // through the custom constructor, below it or on a miss the
+            // card is the polarity's own, with one diagnostic naming
+            // the measured ratio when a pair was rejected (a miss
+            // carries the reader's own line).
+            let followed = followed_pair(
+                settings.settings.theme,
+                system_prefers_dark,
+                settings.settings.pair,
+                crate::theme::container_base,
+            );
+            let (mut palette, rejected) = crate::ui::followed_palette(
+                settings.settings.theme,
+                system_prefers_dark,
+                settings.settings.pair,
+                followed,
+            );
+            if let Some(line) = rejected {
+                eprintln!("airlock daemon: {line}");
+            }
             // The card first, then its band: the accent side follows the
             // effective card's polarity (the resolved card's own
             // `is_dark`) through the store ladder, read only when the
@@ -2599,11 +2621,6 @@ fn step_and_show(
             // A ladder miss is the neutral lift (with the one aggregated
             // diagnostic the reader prints), and the whole answer
             // freezes onto the session with everything else.
-            let mut palette = crate::ui::Palette::resolve(
-                settings.settings.theme,
-                system_prefers_dark,
-                settings.settings.pair,
-            );
             let accent_base = (settings.settings.selection == crate::ui::SelectionSetting::Accent)
                 .then(|| crate::theme::accent_base(palette.is_dark))
                 .flatten();
@@ -2759,6 +2776,25 @@ fn configured_width(key: &str, setting: crate::ui::WidthSetting, output_width: u
             px
         }
     })
+}
+
+/// The desktop's two colors for the card the keys do not pin, read
+/// once at open through `read` for the polarity `setting` resolves
+/// (today's rule: `auto` asks the desktop's mode and an unreadable
+/// answer is the dark card) and only when no pair is present: a
+/// `card`/`text` pair pins the card, polarity and all, and never
+/// touches the store. The caller passes the container read as a
+/// closure so it runs only on that path; tests inject their own
+/// answer.
+fn followed_pair(
+    setting: crate::ui::ThemeSetting,
+    system_prefers_dark: Option<bool>,
+    pair: Option<(u32, u32)>,
+    read: impl FnOnce(bool) -> Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    pair.is_none()
+        .then(|| read(crate::ui::Palette::resolve(setting, system_prefers_dark, None).is_dark))
+        .flatten()
 }
 
 /// The session's card width floor: the `width`/`min-width` pair
@@ -6703,6 +6739,160 @@ mod tests {
             open.as_ref().expect("fresh session opened").palette,
             crate::ui::Palette::light()
         );
+    }
+
+    /// The followed pair's read, hermetic: `read` stands in for the
+    /// container read and records the polarity it was asked for.
+    #[test]
+    fn the_followed_pair_is_read_for_the_polarity_the_theme_resolves() {
+        let seen = std::cell::Cell::new(None);
+        let read = |dark: bool| {
+            seen.set(Some(dark));
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        };
+        let followed = Some((0x2B_2E_34, 0xC8_D5_E8));
+        // `auto` asks the desktop's mode; an unreadable answer is the
+        // dark card, today's rule.
+        assert_eq!(
+            followed_pair(crate::ui::ThemeSetting::Auto, Some(false), None, read),
+            followed
+        );
+        assert_eq!(seen.get(), Some(false), "auto reads the light container");
+        assert_eq!(
+            followed_pair(crate::ui::ThemeSetting::Auto, None, None, read),
+            followed
+        );
+        assert_eq!(seen.get(), Some(true), "an unreadable mode reads dark");
+        // `dark` and `light` name their polarity whatever the mode says.
+        assert_eq!(
+            followed_pair(crate::ui::ThemeSetting::Dark, Some(false), None, read),
+            followed
+        );
+        assert_eq!(seen.get(), Some(true), "a pinned dark theme reads dark");
+        assert_eq!(
+            followed_pair(crate::ui::ThemeSetting::Light, Some(true), None, read),
+            followed
+        );
+        assert_eq!(seen.get(), Some(false), "a pinned light theme reads light");
+        // A miss passes straight through: the caller's fallback.
+        assert_eq!(
+            followed_pair(crate::ui::ThemeSetting::Dark, None, None, |_| None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_present_pair_performs_no_read() {
+        // The user's pair pins the card, polarity and all: the store is
+        // never asked, under every theme value.
+        let seen = std::cell::Cell::new(None);
+        let read = |dark: bool| {
+            seen.set(Some(dark));
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        };
+        for setting in [
+            crate::ui::ThemeSetting::Auto,
+            crate::ui::ThemeSetting::Dark,
+            crate::ui::ThemeSetting::Light,
+        ] {
+            assert_eq!(
+                followed_pair(setting, Some(true), Some((0x2A_1E_30, 0xE8_E6_E0)), read),
+                None
+            );
+        }
+        assert_eq!(seen.get(), None, "the reader never ran");
+    }
+
+    /// The followed pair's freeze: the desktop's colors are read once
+    /// at open and baked into the palette the session freezes, so a
+    /// theme edit landing mid-gesture (here: the pair the next press
+    /// would read) repaints nothing until the session closes.
+    #[test]
+    fn an_open_session_keeps_its_frozen_followed_palette_across_a_theme_edit() {
+        let snap = snapshot(
+            vec![
+                toplevel(1, &[1], State::ACTIVATED, 30),
+                toplevel(2, &[1], State::default(), 20),
+            ],
+            Some(1),
+        );
+        let (first, _) = crate::ui::followed_palette(
+            crate::ui::ThemeSetting::Dark,
+            None,
+            None,
+            Some((0x2B_2E_34, 0xC8_D5_E8)),
+        );
+        let (later, _) = crate::ui::followed_palette(
+            crate::ui::ThemeSetting::Light,
+            None,
+            None,
+            Some((0xD7_D7_D7, 0x06_06_06)),
+        );
+        let mut open = None;
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            first,
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        assert_eq!(open.as_ref().expect("session opened").palette, first);
+
+        // The desktop flips to light between presses; the open session
+        // still paints the card it was opened with.
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            later,
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        assert_eq!(
+            open.as_ref().expect("session still open").palette,
+            first,
+            "a mid-gesture theme edit must not repaint the open session"
+        );
+
+        // The next press after the session ends starts fresh.
+        open = None;
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            later,
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        assert_eq!(open.as_ref().expect("fresh session opened").palette, later);
     }
 
     /// The rows twin of the frozen-palette seam: the budget is resolved

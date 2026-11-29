@@ -318,11 +318,6 @@ const CONTAINER_KEY: &str = "background";
 /// alpha byte). `None` on any miss (never a broken switch) with one
 /// aggregated diagnostic naming every rung that missed; the caller
 /// falls back to Airlock's own card.
-// The daemon's open path consumes it (the palette takes the followed
-// pair); the read lands and pins before its caller, the unconsumed-API
-// precedent (`workspace_mode::mode`, `dragged_window`): an `allow`,
-// not an `expect`, until the first caller arrives.
-#[allow(dead_code)]
 pub fn container_base(dark: bool) -> Option<(u32, u32)> {
     let (value, missed) = container_base_at(
         user_cosmic_root().as_deref(),

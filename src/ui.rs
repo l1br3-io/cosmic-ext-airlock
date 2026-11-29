@@ -1010,6 +1010,38 @@ impl Palette {
     }
 }
 
+/// The card the keys and the desktop paint together, resolved once at
+/// open. A present `card`/`text` pair pins the card and `followed` is
+/// never consulted: the user's own colors, as [`Palette::resolve`]
+/// paints them. Without a pair, `followed` is the desktop theme's two
+/// colors for the polarity `setting` resolves, and a pair measuring
+/// [`CONTRAST_FLOOR`]:1 or better paints through [`Palette::custom`]
+/// exactly as a configured one: two chosen colors, three blends, the
+/// polarity by the card's own luminance. Below the floor the card is
+/// [`Palette::resolve`]'s for that polarity (Airlock's own) and the
+/// second item names the measured ratio. No pair read is the same card
+/// with nothing to say: the reader prints its own diagnostic.
+pub fn followed_palette(
+    setting: ThemeSetting,
+    system_prefers_dark: Option<bool>,
+    pair: Option<(u32, u32)>,
+    followed: Option<(u32, u32)>,
+) -> (Palette, Option<String>) {
+    let Some(followed) = followed.filter(|_| pair.is_none()) else {
+        return (Palette::resolve(setting, system_prefers_dark, pair), None);
+    };
+    let ratio = contrast_ratio(followed.0, followed.1);
+    if ratio < CONTRAST_FLOOR {
+        return (
+            Palette::resolve(setting, system_prefers_dark, None),
+            Some(format!(
+                "the desktop theme's colors contrast at {ratio:.2}:1, below the {CONTRAST_FLOOR}:1 floor; the card keeps Airlock's own colors"
+            )),
+        );
+    }
+    (Palette::custom(followed.0, followed.1), None)
+}
+
 /// Which card the overlay paints. `Auto` defers to the COSMIC system
 /// dark/light preference, read per invocation; a missing or unreadable
 /// system answer resolves to dark (the shipped look). The vocabulary lives
@@ -10438,6 +10470,131 @@ mod tests {
         for setting in [ThemeSetting::Auto, ThemeSetting::Dark, ThemeSetting::Light] {
             for system in [Some(true), Some(false), None] {
                 assert_eq!(Palette::resolve(setting, system, pair), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_followed_pair_derives_exactly_as_a_custom_one() {
+        // The desktop's pair goes through the same constructor: two
+        // chosen colors, band 20 %, muted 55 %, the hairline 18 % on a
+        // dark card and 22 % on a light one, the polarity by the card's
+        // own luminance, and the alpha bytes owned there (0xFA, 0xFF).
+        for (setting, followed, is_dark) in [
+            (ThemeSetting::Dark, (0x2B_2E_34, 0xC8_D5_E8), true),
+            (ThemeSetting::Light, (0xD7_D7_D7, 0x06_06_06), false),
+        ] {
+            let (palette, diagnostic) = followed_palette(setting, None, None, Some(followed));
+            assert_eq!(diagnostic, None, "{setting:?}");
+            assert_eq!(palette, Palette::custom(followed.0, followed.1));
+            assert_eq!(palette.is_dark, is_dark);
+            assert_eq!(palette.background, 0xFA00_0000 | followed.0);
+            assert_eq!(palette.text, 0xFF00_0000 | followed.1);
+            assert_eq!(
+                palette.selected_bg,
+                blend_over(palette.background, palette.text, 20)
+            );
+            assert_eq!(
+                palette.muted,
+                blend_over(palette.background, palette.text, 55)
+            );
+            assert_eq!(
+                palette.border,
+                blend_over(
+                    palette.background,
+                    palette.text,
+                    if is_dark { 18 } else { 22 }
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_followed_pair_below_the_floor_is_rejected_with_its_ratio() {
+        // #777777 on #FFFFFF measures 4.48:1, under the floor: the card
+        // is the setting's own fallback, and the line names the
+        // measured ratio at two decimals (one would round it onto the
+        // floor's own 4.5).
+        let (palette, diagnostic) = followed_palette(
+            ThemeSetting::Dark,
+            None,
+            None,
+            Some((0xFF_FF_FF, 0x77_77_77)),
+        );
+        assert_eq!(palette, Palette::dark());
+        assert_eq!(
+            diagnostic.as_deref(),
+            Some(
+                "the desktop theme's colors contrast at 4.48:1, below the 4.5:1 floor; the card keeps Airlock's own colors"
+            )
+        );
+
+        // A pinned light theme falls back to its own card, the same line.
+        let (palette, diagnostic) = followed_palette(
+            ThemeSetting::Light,
+            Some(true),
+            None,
+            Some((0xFF_FF_FF, 0x77_77_77)),
+        );
+        assert_eq!(palette, Palette::light());
+        assert!(diagnostic.is_some());
+    }
+
+    #[test]
+    fn a_followed_pair_at_the_floor_is_used() {
+        // #767676 on #FFFFFF measures 4.54:1, a hair over the floor.
+        let (palette, diagnostic) = followed_palette(
+            ThemeSetting::Dark,
+            None,
+            None,
+            Some((0xFF_FF_FF, 0x76_76_76)),
+        );
+        assert_eq!(diagnostic, None);
+        assert_eq!(palette, Palette::custom(0xFF_FF_FF, 0x76_76_76));
+    }
+
+    #[test]
+    fn the_followed_floor_is_contrast_floor_exactly() {
+        // Over every gray on white, a followed pair is painted if and
+        // only if its measured ratio is at or above CONTRAST_FLOOR: the
+        // floor rejects below it, never at it.
+        for gray in 0u32..=0xFF {
+            let on = gray << 16 | gray << 8 | gray;
+            let ratio = contrast_ratio(0xFF_FF_FF, on);
+            let (palette, diagnostic) =
+                followed_palette(ThemeSetting::Dark, None, None, Some((0xFF_FF_FF, on)));
+            assert_eq!(
+                diagnostic.is_none(),
+                ratio >= CONTRAST_FLOOR,
+                "#{gray:02x} measures {ratio:.2}:1"
+            );
+            assert_eq!(palette == Palette::dark(), ratio < CONTRAST_FLOOR);
+        }
+    }
+
+    #[test]
+    fn a_present_pair_wins_and_never_consults_the_followed_one() {
+        // The user's own pair pins the card; whatever the desktop would
+        // have said (here another pair) changes nothing.
+        let (palette, diagnostic) = followed_palette(
+            ThemeSetting::Auto,
+            Some(false),
+            Some((0x2A_1E_30, 0xE8_E6_E0)),
+            Some((0x2B_2E_34, 0xC8_D5_E8)),
+        );
+        assert_eq!(palette, Palette::custom(0x2A_1E_30, 0xE8_E6_E0));
+        assert_eq!(diagnostic, None);
+    }
+
+    #[test]
+    fn no_followed_pair_paints_the_setting_own_card() {
+        // A store miss is today's answer for each theme value, with
+        // nothing to say: the reader prints its own diagnostic.
+        for setting in [ThemeSetting::Auto, ThemeSetting::Dark, ThemeSetting::Light] {
+            for system in [Some(true), Some(false), None] {
+                let (palette, diagnostic) = followed_palette(setting, system, None, None);
+                assert_eq!(palette, Palette::resolve(setting, system, None));
+                assert_eq!(diagnostic, None);
             }
         }
     }
