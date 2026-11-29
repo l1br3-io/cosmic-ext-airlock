@@ -23,6 +23,85 @@
   <url type="homepage">https://github.com/l1br3-io/cosmic-ext-airlock</url>
   <url type="bugtracker">https://github.com/l1br3-io/cosmic-ext-airlock/issues</url>
   <releases>
+    <release version="0.4.7" date="2026-11-30">
+      <description>
+        <ul>
+          <li>Added: the Ctrl+N numbers can be hidden. `show_hint_numbers
+              = false` removes the digits from the tall card's right edge
+              and from the horizontal band's tiles; the Ctrl+1..9 chords
+              keep switching to the same windows, and the default leaves
+              every card as it is.</li>
+          <li>Added: a long list can be scrolled. When the list outgrows
+              the tall card, a small bar on its right edge shows which
+              part of the list is on the card; dragging it slides the
+              list in whole rows, a press on the bar never switches or
+              closes, and `scrollbar = false` hides it. The horizontal
+              band has no bar.</li>
+          <li>Added: the card can be given a width ceiling. `max-width`
+              caps how wide the tall card grows; a too-long title elides
+              with `…` instead of widening the card. It takes `"auto"`,
+              a percentage of the output, or a pixel count. The
+              horizontal band ignores it.</li>
+          <li>Added: an app row closes the whole app. With
+              `grouping = true`, the × on an app's entry or tile closes
+              every window of that app in one click, each by the same
+              polite close request a window row sends; apps with
+              unsaved work still ask on their own. Alt+minus on an app
+              row still closes one window.</li>
+          <li>Added: `airlock config` opens your settings file. It hands
+              `~/.config/airlock/config.toml` to the desktop's default
+              application, writing the all-commented starter first when
+              there is no file yet; an existing file is never rewritten,
+              and if nothing opens it the command prints the path and
+              exits with an error.</li>
+          <li>Added: the card goes frosted with the desktop. When
+              COSMIC's "Frosted system interface" is on, the Alt+Tab
+              card is see-through with the compositor blurring behind
+              it, rounded to the card's corners. `glass = "off"` keeps
+              the card solid, `"on"` forces it, `"auto"` (the default)
+              follows the desktop; a custom `card`/`text` pair is never
+              frosted.</li>
+          <li>Changed: on a long list, the mouse wheel scrolls instead
+              of stepping. The wheel moves the list one row per click
+              and leaves the highlight where it is; on a list that fits
+              the card the wheel does nothing, and the horizontal
+              band's wheel still steps.</li>
+          <li>Changed: the width keys accept `"800px"`. `width`,
+              `min-width` and `max-width` read a pixel count written as
+              a string with its unit, so `min-width = "800px"` sets the
+              floor instead of failing the whole settings file.</li>
+          <li>Changed: `airlock list` names your monitors. It prints an
+              `outputs:` line with each monitor's name, logical size and
+              scale, and workspace and window lines carry the monitor
+              they are on.</li>
+          <li>Changed: the card takes the desktop theme's colors. Without
+              a `card`/`text` pair, the card paints in the COSMIC
+              theme's own window colors, and a theme whose colors
+              contrast below 4.5:1 is not followed — the classic cards
+              are one pair away: `card = "#1E2126"` with
+              `text = "#F2F4F8"`.</li>
+          <li>Fixed: under "Displays have separate workspaces", Alt+Tab
+              lists only the display's windows. A gesture on one monitor
+              no longer offers the other monitor's apps; the all-windows
+              key (Alt+Esc) and `isolated = false` rules still list
+              everything.</li>
+          <li>Fixed: multi-monitor — the right workspaces list on each
+              display. Under "Workspaces span displays" the card lists
+              every visible workspace's windows; under "Displays have
+              separate workspaces" it lists the workspaces shown on the
+              display it opened on. `airlock list` names all of them.</li>
+          <li>Fixed: multi-monitor — the card opens on the display you
+              are using. It no longer always opens on the first output:
+              the card opens on the display the pointer is on, at that
+              display's scale and width.</li>
+          <li>Fixed: multi-monitor — workspace rules, the label and the
+              numbers follow the display under the pointer. `[[workspace]]`
+              entries, `show_workspace` and the "# Workspace N" numbering
+              now read the workspace shown on the display where the
+              gesture started.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.6" date="2026-11-15">
       <description>
         <ul>
