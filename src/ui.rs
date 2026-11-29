@@ -2025,11 +2025,7 @@ pub fn visible_window(len: usize, sel: usize, rows: usize, prev: Option<Viewport
     debug_assert!(sel < len, "the caller's selection indexes the list");
     // The slots this list gets: all of it within the budget plus slack,
     // the budget plus one slot per truncatable edge beyond that.
-    let visible = if len > rows {
-        (rows + ROWS_SLACK).min(len)
-    } else {
-        len
-    };
+    let visible = window_slots(len, rows);
     let max_start = len - visible;
     // The smallest and largest starts keeping `sel` on a content row.
     let lo = sel.saturating_add(2).saturating_sub(visible).min(max_start);
@@ -2046,6 +2042,62 @@ pub fn visible_window(len: usize, sel: usize, rows: usize, prev: Option<Viewport
         top,
         bottom,
     }
+}
+
+/// The slots a `len`-long list gets under a `rows` budget: all of it
+/// while it fits the budget plus [`ROWS_SLACK`], the budget plus one
+/// slot per truncatable edge beyond that. The one source both windowing
+/// rules read ([`visible_window`] and [`dragged_window`]), so the
+/// keyboard walk and a drag agree on the window's size.
+fn window_slots(len: usize, rows: usize) -> usize {
+    if len > rows {
+        (rows + ROWS_SLACK).min(len)
+    } else {
+        len
+    }
+}
+
+/// The window a drag names, and the selection it carries with it
+/// (list-scroll, 2026-11-29): the viewport at `start` (clamped to the
+/// list), and the selection clamped into that window's content rows
+/// when `start` would hide it or park it on an `…` slot: above the
+/// window, its first content row; below it, its last. `None` when `sel`
+/// is already content-visible there.
+///
+/// The pair's invariant is what lets the session trust one rebuild:
+/// `visible_window(len, new_sel, rows, Some(new_viewport)) ==
+/// new_viewport` for every returned pair, because the clamped
+/// selection's interval of legal starts contains `start`.
+// The daemon's drag path (`drag_to`) consumes it; the rule lands and
+// pins before its caller, the unconsumed-API precedent: an `allow`, not
+// an `expect`, until the first caller arrives.
+#[allow(dead_code)]
+pub fn dragged_window(
+    len: usize,
+    sel: usize,
+    rows: usize,
+    start: usize,
+) -> (Viewport, Option<usize>) {
+    debug_assert!(sel < len, "the caller's selection indexes the list");
+    let visible = window_slots(len, rows);
+    let max_start = len.saturating_sub(visible);
+    let start = start.min(max_start);
+    let (top, bottom) = (start > 0, start + visible < len);
+    let viewport = Viewport {
+        start,
+        content: visible - top as usize - bottom as usize,
+        top,
+        bottom,
+    };
+    let first = start + top as usize;
+    let next = if sel < first {
+        Some(first)
+    } else if sel >= first + viewport.content {
+        Some(first + viewport.content - 1)
+    } else {
+        None
+    };
+    (viewport, next)
 }
 
 /// The horizontal band's window over a `len`-long eligible list with
@@ -13537,6 +13589,57 @@ mod tests {
         let (a, _) = rendered(&fits_on, 2);
         let (b, _) = rendered(&fits_off, 2);
         assert_eq!(a, b, "a card without a bar is unchanged");
+    }
+
+    #[test]
+    fn a_drag_names_the_window_and_clamps_the_selection_into_it() {
+        // Criterion 5's fixed cases: above the window the selection
+        // becomes its first content row, below it its last, and a start
+        // that keeps the selection content-visible moves nothing.
+        let (viewport, next) = dragged_window(20, 0, 8, 10);
+        assert_eq!(viewport.start, 10);
+        assert!(viewport.top, "the dragged start hides rows above");
+        assert_eq!(next, Some(11), "the first content row of the window");
+        assert_eq!(
+            dragged_window(20, 19, 8, 0),
+            (
+                viewport_at(20, 10, 0),
+                Some(8),
+                // the window at 0 shows rows 0..=8; 19 is below it
+            )
+        );
+        // Mid-window: nothing to move.
+        assert_eq!(dragged_window(20, 12, 8, 10).1, None);
+        // A stale start past the end clamps like the windowing rule.
+        let (viewport, next) = dragged_window(20, 19, 8, 99);
+        assert_eq!((viewport.start, next), (10, None));
+    }
+
+    #[test]
+    fn every_dragged_pair_reproduces_through_visible_window() {
+        // The invariant the session trusts: the rebuild fed the clamped
+        // selection and the dragged viewport as `prev` reproduces the
+        // dragged viewport exactly, so one one-shot carry is enough.
+        for rows in 3..=10 {
+            for len in 1..=30 {
+                for sel in 0..len {
+                    for start in 0..=len {
+                        let (viewport, next) = dragged_window(len, sel, rows, start);
+                        assert!(
+                            viewport.start <= len.saturating_sub(window_slots(len, rows)),
+                            "rows {rows} len {len} sel {sel} start {start}: past the list"
+                        );
+                        let kept = next.unwrap_or(sel);
+                        assert_eq!(
+                            visible_window(len, kept, rows, Some(viewport)),
+                            viewport,
+                            "rows {rows} len {len} sel {sel} start {start}: the rebuild must \
+                             reproduce the dragged window"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
