@@ -11,6 +11,7 @@ mod text;
 mod theme;
 mod ui;
 mod wayland;
+mod workspace_mode;
 
 use std::process::Stdio;
 use std::time::{Duration, Instant};
