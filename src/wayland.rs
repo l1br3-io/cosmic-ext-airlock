@@ -1640,7 +1640,9 @@ impl PointerHandler for App {
                 // zone begins a drag and is never a click or a close.
                 // Then the `close-window` split: a press inside a
                 // row's × zone closes that row's windows (an app row's
-                // whole app); any other press on a content row
+                // whole app). Then the disclosure split: a press on a
+                // parent row's caret toggles its group and never
+                // activates. Any other press on a content row
                 // activates. Non-left buttons, presses not on any row,
                 // and presses on continuation rows (no handle) mean
                 // nothing to the switcher.
@@ -1655,6 +1657,11 @@ impl PointerHandler for App {
                     {
                         self.pointer_inputs
                             .push(PointerInput::Close { handle, app });
+                    } else if let Some(row) = self.overlay_caret_target_at(event.position) {
+                        // The disclosure caret (disclosure, 2026-11-30):
+                        // a parent row's own glyph toggles its group;
+                        // every other press on the row still activates.
+                        self.pointer_inputs.push(PointerInput::Disclose { row });
                     } else if let (_, Some(handle)) = self.overlay_row_handle_at(event.position) {
                         self.pointer_inputs.push(PointerInput::Click { handle });
                     }
@@ -1988,6 +1995,21 @@ impl App {
             .and_then(|card| card.model.rows.get(row)?.handle)
     }
 
+    /// The card row whose disclosure caret contains `position`
+    /// (disclosure, 2026-11-30): the caret column the last paint
+    /// recorded, tested against the same model and scale the press
+    /// addressed, so the target is exactly the mark the user saw and a
+    /// caret the paint clipped is no target at all. `None` off the
+    /// column, on every row without a caret, and with no card shown:
+    /// the press falls through to ordinary activation.
+    fn overlay_caret_target_at(&self, position: (f64, f64)) -> Option<usize> {
+        let card = self.overlay.as_ref()?.card()?;
+        let (x, y) = position;
+        let scale = card.scale as f64;
+        card.model
+            .caret_zone_at(&card.caret_left, x * scale, y * scale, card.scale)
+    }
+
     /// The close request a press at `position` carries (`close-window`,
     /// `group-close`): the ×-zone hit-test evaluated against the live
     /// model at event receipt, the same (x, y, scale) the row hit-test
@@ -2263,6 +2285,12 @@ struct Card {
     mode: ui::KeyMode,
     /// Device pixels per logical pixel this card renders at.
     scale: u32,
+    /// The disclosure caret each row painted, logical x where its
+    /// target begins (disclosure, 2026-11-30): filled by the last
+    /// [`Overlay::draw`], empty until then, one entry per row, `None`
+    /// where no caret painted. The pointer hit-tests this record, so
+    /// the target is always the mark the user saw.
+    caret_left: Vec<Option<u32>>,
 }
 
 /// Everything a new overlay borrows from the live session.
@@ -2404,6 +2432,7 @@ impl Overlay {
             text,
             mode,
             scale,
+            caret_left: Vec::new(),
         });
         self.request_glass(frosted, width, height, radius);
         if !first && unchanged {
@@ -2488,7 +2517,7 @@ impl Overlay {
         let Some((width, height)) = self.size else {
             return;
         };
-        let (Some(card), Some(pool)) = (self.card.as_ref(), self.pool.as_mut()) else {
+        let (Some(card), Some(pool)) = (self.card.as_mut(), self.pool.as_mut()) else {
             return;
         };
         // Buffers carry device pixels: logical size × render scale.
@@ -2503,7 +2532,7 @@ impl Overlay {
             eprintln!("airlock daemon: overlay buffer allocation failed");
             return;
         };
-        ui::render(
+        let caret_left = ui::render(
             &card.model,
             canvas,
             bw,
@@ -2513,6 +2542,9 @@ impl Overlay {
             &card.palette,
             ui::text_backend(&card.text, system),
         );
+        // The pointer's caret targets follow the paint: a press addresses
+        // the marks this frame drew, never a title layout re-derived.
+        card.caret_left = caret_left;
         let surface = self.layer.wl_surface();
         surface.damage_buffer(0, 0, bw as i32, bh as i32);
         if let Err(err) = buffer.attach_to(surface) {

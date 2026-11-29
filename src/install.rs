@@ -157,7 +157,12 @@ fn dev_desktop_entry(release: &[u8]) -> String {
 const DEFAULT_CONFIG: &[u8] = include_bytes!("../res/config.toml");
 
 /// The desktop's launcher for a file's default application (config command,
-/// 2026-11-29): `airlock config` opens the settings file with it.
+/// 2026-11-29): `airlock config` opens the settings file with it. GLib
+/// resolves COSMIC's MIME subclasses, so `application/toml` reaches the text
+/// editor the desktop already uses for `text/plain` (2026-11-30).
+const GIO: &str = "gio";
+
+/// The fallback launcher, used only when `gio` itself cannot be spawned.
 const XDG_OPEN: &str = "xdg-open";
 
 /// The files install works with.
@@ -565,7 +570,7 @@ fn manage_config(uninstall: bool, locations: &Locations) -> Result<String, Strin
 pub fn open_config() -> Result<(), String> {
     let locations = default_locations()?;
     ensure_config(&locations)?;
-    open_with(&locations.config, xdg_open)
+    open_with(&locations.config, open_file)
 }
 
 /// Opens `path` through `run`, reporting a launcher that failed.
@@ -587,14 +592,42 @@ fn open_with(
     }
 }
 
-/// The real launcher: spawns [`open_command`] and waits for its status.
+/// The real launcher: `gio open`, falling back to `xdg-open` only when
+/// `gio` is missing. A `gio` that runs and fails means the desktop has no
+/// handler, which stays an error: xdg-open's own fallback chain would open
+/// a first-guess handler and then `$BROWSER` for an unregistered type.
+fn open_file(path: &OsStr) -> std::io::Result<ExitStatus> {
+    match gio_open(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => xdg_open(path),
+        result => result,
+    }
+}
+
+/// Runs `gio open` and waits for its status.
+fn gio_open(path: &OsStr) -> std::io::Result<ExitStatus> {
+    gio_command(Path::new(path)).status()
+}
+
+/// Runs `xdg-open` and waits for its status.
 fn xdg_open(path: &OsStr) -> std::io::Result<ExitStatus> {
     open_command(Path::new(path)).status()
 }
 
-/// The command line [`xdg_open`] runs: `xdg-open` with the path as one
+/// The command line [`gio_open`] runs: `gio open` with the path as one
 /// argument, never through a shell. stdin and stdout are null; stderr is
 /// inherited so a desktop that refuses shows its own reason.
+fn gio_command(path: &Path) -> Command {
+    let mut command = Command::new(GIO);
+    command
+        .arg("open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
+
+/// The command line [`xdg_open`] runs: `xdg-open` with the path as one
+/// argument, never through a shell.
 fn open_command(path: &Path) -> Command {
     let mut command = Command::new(XDG_OPEN);
     command.arg(path).stdin(Stdio::null()).stdout(Stdio::null());

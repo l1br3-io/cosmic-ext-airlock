@@ -501,6 +501,16 @@ The keys re-bind to the tree:
 - Flat mode (`grouping = false`, the default) is unchanged: Tab steps
   rows and ←/→ ride with ↑/↓ as step aliases.
 
+**Clicking an entry's caret** (the vertical tree only) toggles that
+group: a collapsed entry opens its windows and the card rolls just
+enough to show the first one, and an expanded entry collapses them.
+The entry keeps the selection and the click never activates a window.
+Only the caret's own column does this (its full row height, the
+clearing on either side of the mark); a click anywhere else on the
+row still activates the app's most recently used window. The strip
+has no caret: its run follows the selection, and a click on a tile
+commits it.
+
 **Grouping on the band** (`layout = "horizontal"`) trades the tree for
 **the strip**: one row of tiles where the selected app's tile is
 replaced, in place, by its window run — nothing sits below, nothing is

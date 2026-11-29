@@ -283,6 +283,16 @@ pub const CHEVRON_GAP: u32 = 8;
 /// muted `>`/`v` text glyphs failed.
 pub const CHEVRON_SCALE: u32 = 1;
 
+/// The caret's pointer target width, logical px (disclosure,
+/// 2026-11-30): the clearing on each side of the glyph, so the target
+/// spans the title's ink end through one clearing past the mark. The
+/// target is the row's full height by construction (the row
+/// [`OverlayModel::row_at`] resolves) and clamps at the title edge on
+/// the right, so it never reaches the hint band. 24 px keeps the mark
+/// at WCAG 2.5.8's minimum target; the title's own ink ends where the
+/// target begins, so no title glyph is inside it.
+pub const CHEVRON_ZONE_W: u32 = CHEVRON_GAP + GLYPH_W * CHEVRON_SCALE + CHEVRON_GAP;
+
 /// Windows the card keeps in view on a long list when the config sets
 /// no `rows`: the setting's default. The budget counts *windows*, not
 /// slots: a longer list reserves [`ROWS_SLACK`] slots beyond it, so the
@@ -1642,6 +1652,36 @@ impl OverlayModel {
         }
         let row = (y_px / pitch) as usize;
         (y_px - row as f64 * pitch < rhythm.row_h as f64).then_some(row) // gap seam
+    }
+
+    /// The row whose disclosure caret target contains the device-pixel
+    /// point (`x`, `y`): the caret's own column, read from the
+    /// `caret_left` record the last render returned, so the target
+    /// exists only on a row that actually painted the mark. The column
+    /// runs from the title's ink end through [`CHEVRON_ZONE_W`], the
+    /// row's full height (`row_at`'s band), clamped at the title edge so
+    /// it never reaches the hint band. `None` on a horizontal card, on
+    /// every row without a painted caret (leaves, children,
+    /// continuations), and off the row band.
+    pub fn caret_zone_at(
+        &self,
+        caret_left: &[Option<u32>],
+        x: f64,
+        y: f64,
+        scale: u32,
+    ) -> Option<usize> {
+        if self.horizontal {
+            return None;
+        }
+        let row = self.row_at(x, y, scale)?;
+        let left = (*caret_left.get(row)?)?;
+        let cell = self.profile.text.cell();
+        let title_edge = self
+            .content_width()
+            .saturating_sub(PAD_X + hint_band_width(self.hint_numbers, cell));
+        let right = left.saturating_add(CHEVRON_ZONE_W).min(title_edge);
+        let logical_x = x / scale as f64;
+        (logical_x >= left as f64 && logical_x < right as f64).then_some(row)
     }
 
     /// The tile whose cell contains the device-pixel point (`x`, `y`),
@@ -3179,6 +3219,13 @@ fn edge_spans(ly: u32, lh: u32, lw: u32, reach: u32) -> [(u32, u32); 2] {
 /// icons, and the border hairline last so the stroke reads above the
 /// selection. Every device pixel inside `width`/`height` is written;
 /// coordinates outside are skipped, so an oversized canvas is harmless.
+///
+/// Returns, per row, the logical x where that row's disclosure caret
+/// target begins (the title's ink end), `None` on every row that
+/// painted no caret (disclosure, 2026-11-30); empty on a horizontal
+/// card, which paints none. The pointer hit-tests this record instead
+/// of re-deriving the title layout, so a target never exists where the
+/// mark did not paint.
 // Nine render inputs: the text backend joined the seam beside the
 /// windowing and the shape profile (the geometry follow's note).
 #[expect(clippy::too_many_arguments)]
@@ -3191,7 +3238,7 @@ pub fn render(
     scale: u32,
     palette: &Palette,
     mut text: TextBackend<'_>,
-) {
+) -> Vec<Option<u32>> {
     // Unreachable in production (render_scale clamps with max(2, ·)),
     // but render is pub: fail loudly in debug, clamp in release, never
     // divide by zero.
@@ -3377,8 +3424,15 @@ pub fn render(
             &outer,
             &inner,
         );
-        return;
+        // Horizontal cards paint no caret: their disclosure is the
+        // selection-derived run, so there is no target to return.
+        return Vec::new();
     }
+    // The caret target each row paints (disclosure, 2026-11-30): filled
+    // below, where the title's ink end is known, and read by the
+    // pointer's hit test. One entry per row, `None` unless a caret
+    // actually paints.
+    let mut caret_left = vec![None; model.rows.len()];
     // The workspace label's line (workspace-label W3, 2026-11-09; the
     // thumbnail's edge since W8): the reserved twin above the query
     // strip: the name left-aligned at `PAD_X`, the icon column's own
@@ -3780,6 +3834,11 @@ pub fn render(
                     CHEVRON_SCALE * scale,
                     palette.text,
                 );
+                // The target records the mark that painted: the zone
+                // begins where the title's ink stopped, one clearing
+                // ahead of the glyph (`CHEVRON_ZONE_W` spends the other
+                // side of it past the mark).
+                caret_left[index] = Some(title_end);
             }
         }
         // Hint: the row's own number digit, right-aligned in the band
@@ -3852,6 +3911,7 @@ pub fn render(
         &outer,
         &inner,
     );
+    caret_left
 }
 
 /// The hairline border ring, last on both axes: inside the card but
@@ -4627,6 +4687,15 @@ pub enum PointerInput {
     /// click split produces this only inside a content row's badge;
     /// every other press activates.
     Close { handle: Handle, app: bool },
+    /// Left-button press inside a parent row's disclosure caret
+    /// (disclosure, 2026-11-30): toggle the app's group. `row` is the
+    /// card row the press addressed, the event-time index a grouped
+    /// session maps through its stored visible sequence. Expanding
+    /// keeps the selection on the entry and reveals its first child;
+    /// collapsing holds the entry selected too. Only the caret's own
+    /// column produces this; every other press on the row still
+    /// activates the app's front window ([`PointerInput::Click`]).
+    Disclose { row: usize },
     /// One discrete wheel notch, riding the existing [`Direction`]
     /// vocabulary.
     Wheel(Direction),
@@ -9299,6 +9368,85 @@ mod tests {
             pixel(&canvas, stride, x, y),
             COLOR_BACKGROUND,
             "expanded: the right point is card where the collapsed caret was solid"
+        );
+    }
+
+    #[test]
+    fn the_caret_target_covers_the_ink_the_card_paints() {
+        // Disclosure (2026-11-30): the pointer's target is the column
+        // the paint recorded, never a re-derived title layout. The
+        // returned column matches the mark, the zone is the row's full
+        // height, and the title's own ink and the row gap stay
+        // activating presses.
+        let model = build_grouped(&grouped_snap(), 0, &[]).expect("eligible windows exist");
+        let scale = 2u32;
+        let (width, height) = (model.width * scale, model.height * scale);
+        let stride = width * 4;
+        let mut canvas = vec![0u8; (stride * height) as usize];
+        let palette = Palette::dark();
+        let carets = render(
+            &model,
+            &mut canvas,
+            width,
+            height,
+            stride,
+            scale,
+            &palette,
+            TextBackend::Bitmap,
+        );
+        assert_eq!(carets.len(), model.rows.len(), "one record per row");
+        let left = carets[0].expect("the parent paints its caret");
+        assert_eq!(carets[1], None, "a leaf paints no caret");
+        assert_eq!(carets[2], None, "a leaf paints no caret");
+        // The recorded column starts where "app.a" ends, one clearing
+        // before the glyph.
+        let title_end = PAD_X + ICON + ICON_GAP + 5 * TEXT_W;
+        assert_eq!(left, title_end);
+        // The zone: the caret's column, the row's full height, ending
+        // `CHEVRON_ZONE_W` after the ink or at the title edge.
+        let cell = model.profile.text.cell();
+        let right = (left + CHEVRON_ZONE_W).min(
+            model
+                .content_width()
+                .saturating_sub(PAD_X + hint_band_width(model.hint_numbers, cell)),
+        );
+        // The mark itself is inside the target's ink reach.
+        let ink = palette.text.to_le_bytes();
+        let mut painted = false;
+        for y in PAD_Y * scale..(PAD_Y + ROW_H) * scale {
+            for x in left * scale..right * scale {
+                let index = y as usize * stride as usize + x as usize * 4;
+                if canvas[index..index + 4] == ink[..] {
+                    painted = true;
+                }
+            }
+        }
+        assert!(painted, "the target covers caret ink the paint drew");
+        let y = (PAD_Y as f64 + ROW_H as f64 / 2.0) * scale as f64;
+        assert_eq!(
+            model.caret_zone_at(&carets, (left as f64 + 4.0) * scale as f64, y, scale),
+            Some(0),
+            "the caret's own column toggles"
+        );
+        assert_eq!(
+            model.caret_zone_at(&carets, (left as f64 - 1.0) * scale as f64, y, scale),
+            None,
+            "the title's last ink column still activates"
+        );
+        assert_eq!(
+            model.caret_zone_at(&carets, (right as f64 - 0.5) * scale as f64, y, scale),
+            Some(0)
+        );
+        assert_eq!(
+            model.caret_zone_at(&carets, right as f64 * scale as f64, y, scale),
+            None,
+            "the target stops at its own edge"
+        );
+        // The gap seam below the row is not the row.
+        let gap_y = (PAD_Y + ROW_H + 1) as f64 * scale as f64;
+        assert_eq!(
+            model.caret_zone_at(&carets, (left as f64 + 4.0) * scale as f64, gap_y, scale),
+            None
         );
     }
 

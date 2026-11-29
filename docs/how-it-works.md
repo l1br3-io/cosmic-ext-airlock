@@ -68,8 +68,12 @@ The keys re-bind to the tree, one walk:
 - **Ctrl+N** activates the Nth app entry's window.
 
 The pointer picks rows like the keyboard does, expanded entries
-included. The frozen-list rule holds for the tree: the window set
-never changes mid-gesture, only what stands expanded. The full table,
+included. Clicking an entry's caret toggles its group: the first
+window appears and the card rolls just enough to show it. The entry
+keeps the selection, and only the caret's own column does this; the
+rest of the row still activates the app's most recently used window.
+The frozen-list rule holds for the tree: the window set never changes
+mid-gesture, only what stands expanded. The full table,
 including how a fast tap lands, lives in
 [settings.md](settings.md#grouping).
 

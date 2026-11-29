@@ -855,6 +855,117 @@ fn exit_group(session: &mut Switch, expanded: &mut std::collections::HashSet<Str
     }
 }
 
+/// What a caret press changes in a grouped card (disclosure, 2026-11-30):
+/// the tree row it toggles, the app whose expansion set it writes, and,
+/// when it expands, the window start that reveals the first live child
+/// under the session's budget and carried window.
+#[derive(Debug)]
+struct Disclosure {
+    index: usize,
+    app: String,
+    expand: bool,
+    /// The window start a disclosure expand names, `None` when the
+    /// carried window already shows the first child (the sticky rule
+    /// then keeps it).
+    roll: Option<usize>,
+}
+
+/// The plan a caret press at card row `row` carries, or `None` when the
+/// row is not a caret: a leaf, a child, a continuation, a horizontal
+/// strip (`inplace-strip` derives its run from the selection; it never
+/// writes the tree's expansion state), or a querying card (the query
+/// flattens the tree, so no caret paints). The card row is exact where
+/// a handle is ambiguous: an entry and its front child share one.
+fn disclosure_for(
+    session: &Switch,
+    snapshot: &Snapshot,
+    expanded: &std::collections::HashSet<String>,
+    row: usize,
+) -> Option<Disclosure> {
+    if session.is_combined() || session.filtered.is_some() {
+        return None;
+    }
+    let tree = session.tree.as_ref()?;
+    let index = session.tree_row_at(row)?;
+    let entry = tree.rows().get(index)?;
+    if entry.kind != switcher::RowKind::Parent {
+        return None;
+    }
+    let app = entry.app_id.clone();
+    if expanded.contains(&app) {
+        // Collapsing always works, and the entry keeps the selection: a
+        // child that leaves the card can never hold it.
+        return Some(Disclosure {
+            index,
+            app,
+            expand: false,
+            roll: None,
+        });
+    }
+    // Opening needs one live child to show. A visible parent's own
+    // front window keeps this reachable only when it died between the
+    // card and the press.
+    let first = tree.children_of(index).into_iter().find(|&child| {
+        switcher::switchable(
+            snapshot,
+            tree.rows()[child].handle,
+            &session.domain,
+            session.listing,
+        )
+    })?;
+    // The window the child lands in: the smallest move from the carried
+    // window that keeps the entry and the child both on a content row.
+    // The child, not the entry, is the reveal's anchor; the selection
+    // stays on the entry.
+    let mut next = expanded.clone();
+    next.insert(app.clone());
+    let visible = grouped_visible(session, snapshot, &next);
+    let position = visible.iter().position(|&tree_row| tree_row == first)?;
+    let reveal =
+        crate::ui::visible_window(visible.len(), position, session.rows, session.viewport).start;
+    let roll = session
+        .viewport
+        .is_none_or(|viewport| viewport.start != reveal)
+        .then_some(reveal);
+    Some(Disclosure {
+        index,
+        app,
+        expand: true,
+        roll,
+    })
+}
+
+/// Applies a caret press: the pointer's twin of → and ← in a grouped
+/// card, without the keyboard's walk. The entry keeps the selection (the
+/// pointer stands on the caret, not on a row it walked into), and
+/// expanding rolls the card just enough to show the first child, so the
+/// click always has a visible result.
+fn disclose_row(
+    session: &mut wayland::Session,
+    gesture: &mut Gesture,
+    open: &mut Option<Switch>,
+    snapshot: &Snapshot,
+    expanded: &mut std::collections::HashSet<String>,
+    icons: &mut crate::icons::Cache,
+    row: usize,
+) {
+    let Some(plan) = open
+        .as_ref()
+        .and_then(|open| disclosure_for(open, snapshot, expanded, row))
+    else {
+        return;
+    };
+    if plan.expand {
+        expanded.insert(plan.app);
+    } else {
+        expanded.remove(&plan.app);
+    }
+    if let Some(open) = open.as_mut() {
+        open.tree_sel = plan.index;
+    }
+    show_selection_at(session, gesture, open, snapshot, expanded, icons, plan.roll);
+}
+
 /// Tab, ↓/↑, and the wheel: one row of the linear walk, everything
 /// the card shows, headers and expanded children alike, crossing group
 /// boundaries. It wraps, and a collapsed group's children are skipped
@@ -2352,6 +2463,17 @@ pub fn run() -> Result<(), RunError> {
                         &mut icons,
                         &doomed,
                     )?;
+                }
+                PointerInput::Disclose { row } => {
+                    disclose_row(
+                        &mut session,
+                        &mut gesture,
+                        &mut open,
+                        &snapshot,
+                        &mut expanded,
+                        &mut icons,
+                        row,
+                    );
                 }
                 PointerInput::Hover { row, handle } => {
                     // Presence tracking (`close-window`): the pointer's
@@ -8025,6 +8147,142 @@ mod tests {
             open.as_ref().expect("open").tree_sel,
             0,
             "the header row holds the selection"
+        );
+    }
+
+    /// Primes a grouped session's pointer map (`visible` + the window
+    /// the card shows) so `tree_row_at` resolves card rows the way the
+    /// live overlay does. `start` is the window's first slot; the
+    /// content fills to the list's end.
+    fn prime_caret(
+        open: &mut Option<Switch>,
+        snap: &Snapshot,
+        expanded: &HashSet<String>,
+        start: usize,
+    ) {
+        let session = open.as_mut().expect("open");
+        session.visible = grouped_visible(session, snap, expanded);
+        let len = session.visible.len();
+        let top = start > 0;
+        session.viewport = Some(crate::ui::Viewport {
+            start,
+            content: len.saturating_sub(start + top as usize),
+            top,
+            bottom: false,
+        });
+    }
+
+    #[test]
+    fn a_caret_press_toggles_the_group_with_the_entry_selected() {
+        // Disclosure (2026-11-30): the pointer's caret is the toggle
+        // →/← share, but the entry keeps the selection (the pointer
+        // stands on the caret, not on a row it walked into), and a
+        // second press collapses it.
+        let snap = grouped_two_apps();
+        let (mut open, mut expanded) = grouped_session(&snap);
+        prime_caret(&mut open, &snap, &expanded, 0);
+        // Card row 0 is a's entry; b's entry is row 1.
+        let plan = disclosure_for(open.as_ref().expect("open"), &snap, &expanded, 0)
+            .expect("a parent carries a caret");
+        assert_eq!(plan.index, 0);
+        assert_eq!(plan.app, "app.a");
+        assert!(plan.expand);
+        assert_eq!(plan.roll, None, "the card fits; nothing rolls");
+        expanded.insert(plan.app);
+        open.as_mut().expect("open").tree_sel = plan.index;
+        assert!(expanded.contains("app.a"), "the caret expands the group");
+        assert_eq!(
+            open.as_ref().expect("open").tree_sel,
+            0,
+            "the entry holds the selection"
+        );
+        // The next press on the same entry collapses it, selection
+        // holding.
+        prime_caret(&mut open, &snap, &expanded, 0);
+        let plan = disclosure_for(open.as_ref().expect("open"), &snap, &expanded, 0)
+            .expect("the expanded entry still carries a caret");
+        assert!(!plan.expand);
+        assert_eq!(plan.app, "app.a");
+        assert_eq!(plan.index, 0);
+    }
+
+    #[test]
+    fn a_caret_press_on_a_leaf_or_child_is_inert() {
+        // The W3C end-node rule, pointer-side: only a parent row has a
+        // caret, and the card row is exact where handles collide (an
+        // entry and its front child share one).
+        let snap = grouped_lone_parent();
+        let (mut open, mut expanded) = grouped_session(&snap);
+        prime_caret(&mut open, &snap, &expanded, 0);
+        // Collapsed rows: [P-a, L-c]; row 1 is the leaf.
+        assert!(
+            disclosure_for(open.as_ref().expect("open"), &snap, &expanded, 1).is_none(),
+            "a leaf carries no caret"
+        );
+        // Expanded rows: [P-a, C-a1, C-a2, L-c]; row 1 is a child.
+        expanded.insert("app.a".to_string());
+        prime_caret(&mut open, &snap, &expanded, 0);
+        assert!(
+            disclosure_for(open.as_ref().expect("open"), &snap, &expanded, 1).is_none(),
+            "a child carries no caret"
+        );
+        // A flat session has no tree, so no caret at all.
+        let (mut flat, flat_expanded) = flat_session(&snap);
+        prime_caret(&mut flat, &snap, &flat_expanded, 0);
+        assert!(
+            disclosure_for(flat.as_ref().expect("open"), &snap, &flat_expanded, 0).is_none(),
+            "a flat card carries no caret"
+        );
+    }
+
+    /// Nine single-window apps, then a three-window app at the MRU
+    /// tail: the long tail whose entry sits at the bottom of a small
+    /// window, the shape a disclosure expand must roll to reveal.
+    fn grouped_tail() -> Snapshot {
+        let mut windows = Vec::new();
+        for handle in 1..=9 {
+            windows.push(app_toplevel(
+                handle,
+                &format!("app.n{handle}"),
+                &[1],
+                State::default(),
+                100 - handle,
+            ));
+        }
+        for (handle, last) in [(10u64, 8u64), (11, 7), (12, 6)] {
+            windows.push(app_toplevel(handle, "app.z", &[1], State::default(), last));
+        }
+        snapshot(windows, Some(1))
+    }
+
+    #[test]
+    fn a_caret_press_rolls_the_card_to_reveal_the_first_child() {
+        // Disclosure (2026-11-30): expanding keeps the entry selected,
+        // so a tail group would open below the fold. The press names
+        // the smallest window that shows the first child and keeps the
+        // entry on a content row.
+        let snap = grouped_tail();
+        let (mut open, expanded) = grouped_session(&snap);
+        let session = open.as_mut().expect("open");
+        session.rows = 4;
+        prime_caret(&mut open, &snap, &expanded, 4);
+        let session = open.as_ref().expect("open");
+        assert_eq!(session.visible.len(), 10, "nine leaves plus z's entry");
+        assert_eq!(session.visible[9], 9, "z's entry is the tail");
+        // The window is [4..10): one top `…`, five content rows: the
+        // entry is card row 5.
+        let plan = disclosure_for(session, &snap, &expanded, 5).expect("z's entry carries a caret");
+        assert!(plan.expand);
+        let roll = plan.roll.expect("the child was below the fold");
+        let viewport = crate::ui::scrolled_window(13, 4, roll);
+        let first = viewport.start + viewport.top as usize;
+        assert!(
+            (first..first + viewport.content).contains(&9),
+            "the entry stays on a content row"
+        );
+        assert!(
+            (first..first + viewport.content).contains(&10),
+            "the first child shows"
         );
     }
 

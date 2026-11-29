@@ -482,6 +482,13 @@ fallback, not a failure.
       sequence; Ctrl+N and the pointer are inert on the dots
 - [ ] Pointer on the tree: hover and click select rows — an expanded
       entry commits its front window like any row
+- [ ] Click a collapsed entry's caret: the group expands, the caret
+      turns down, the entry keeps the selection, and the first child
+      shows (a tail group rolls up just enough for it); clicking the
+      caret again collapses it; clicking anywhere else on the row
+      still commits the app's front window; a long title that clips
+      the caret leaves no target; with a query standing there is no
+      caret to click
 - [ ] `grouping = false` regression: the flat card and every key behave
       exactly as before
 - [ ] Edit `grouping` while the daemon runs: the next Alt+Tab uses it;

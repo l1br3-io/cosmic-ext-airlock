@@ -1425,7 +1425,22 @@ fn open_with_names_the_path_when_the_launcher_cannot_spawn() {
 }
 
 #[test]
-fn the_launcher_command_is_xdg_open_with_the_path_as_one_argument() {
+fn the_launcher_command_is_gio_open_with_the_path_as_one_argument() {
+    let path = Path::new("/tmp/airlock config.toml");
+
+    let command = gio_command(path);
+
+    assert_eq!(command.get_program(), OsStr::new("gio"));
+    let args: Vec<&OsStr> = command.get_args().collect();
+    assert_eq!(
+        args,
+        [OsStr::new("open"), path.as_os_str()],
+        "a path holding a space stays one argument, and no shell sees it"
+    );
+}
+
+#[test]
+fn the_fallback_launcher_command_is_xdg_open_with_the_path_as_one_argument() {
     let path = Path::new("/tmp/airlock config.toml");
 
     let command = open_command(path);
