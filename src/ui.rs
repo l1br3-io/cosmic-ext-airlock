@@ -3505,8 +3505,11 @@ fn render_band(
         // The corner badge: the chord's digit alone, the chord's own
         // muted color, top-left of the tile's badge row (CL4-frozen
         // placement, 2026-11-08; digit-only since glance-tiles G2,
-        // 2026-11-09).
-        if let Some(hint) = tile.hint {
+        // 2026-11-09). A hidden-numbers model skips it: the tile keeps
+        // its chord and its cell and paints no digit (hint-toggle).
+        if model.hint_numbers
+            && let Some(hint) = tile.hint
+        {
             let label = hint.digit();
             match text {
                 TextBackend::Bitmap => {
@@ -6831,11 +6834,13 @@ mod tests {
         snapshot(toplevels, Some(1))
     }
 
-    fn build_band(
+    /// [`build_band`] at one hint-number decision (hint-toggle N3).
+    fn build_band_at_hints(
         snap: &Snapshot,
         selected: Handle,
         tiles: usize,
         prev: Option<Viewport>,
+        hint_numbers: bool,
     ) -> Option<OverlayModel> {
         overlay_model_horizontal(
             snap,
@@ -6850,10 +6855,19 @@ mod tests {
                 tiles,
                 width_floor: None,
                 prev,
-                hint_numbers: true,
+                hint_numbers,
             },
             TextBackend::Bitmap,
         )
+    }
+
+    fn build_band(
+        snap: &Snapshot,
+        selected: Handle,
+        tiles: usize,
+        prev: Option<Viewport>,
+    ) -> Option<OverlayModel> {
+        build_band_at_hints(snap, selected, tiles, prev, true)
     }
 
     #[test]
@@ -7804,6 +7818,137 @@ mod tests {
             let pip_x = side - PIP_SIDE / 2;
             assert_eq!(px(pip_x + PIP_SIDE / 2, pip_top + PIP_SIDE / 2), muted);
         }
+    }
+
+    // --- Hidden hint numbers on the strips (hint-toggle N3) ---------------
+
+    #[test]
+    fn a_hidden_banding_reaches_both_strip_models() {
+        // Both horizontal builders write the banding's decision onto the
+        // model and nothing else moves: the same tiles, the same chords
+        // on them, the same width and height. The badge sits inside the
+        // tile's own cell, so no tile reflows.
+        let snap = band_snapshot(4);
+        let shown = build_band(&snap, Handle(2), 4, None).expect("builds");
+        let hidden = build_band_at_hints(&snap, Handle(2), 4, None, false).expect("builds");
+        assert!(shown.hint_numbers);
+        assert!(!hidden.hint_numbers);
+        let hints: Vec<Option<RowHint>> = hidden.rows.iter().map(|row| row.hint).collect();
+        assert_eq!(
+            hints,
+            vec![
+                Some(RowHint::Ctrl(1)),
+                Some(RowHint::Ctrl(2)),
+                Some(RowHint::Ctrl(3)),
+                Some(RowHint::Ctrl(4))
+            ],
+            "the flat band's tiles keep their chords"
+        );
+        let mut expected = shown;
+        expected.hint_numbers = false;
+        assert_eq!(
+            hidden, expected,
+            "the flag is the whole difference on the flat band"
+        );
+
+        let (snap, closed, _open) = combined_fixture();
+        let shown = build_strip(&snap, &closed, 0, 4, 8).expect("builds");
+        let hidden = build_strip_at_hints(&snap, &closed, 0, 4, 8, false).expect("builds");
+        assert!(!hidden.hint_numbers);
+        let hints: Vec<Option<RowHint>> = hidden.rows.iter().map(|row| row.hint).collect();
+        assert_eq!(
+            hints,
+            vec![
+                Some(RowHint::Ctrl(1)),
+                Some(RowHint::Ctrl(2)),
+                Some(RowHint::Ctrl(3))
+            ],
+            "the grouped strip's tiles keep their chords"
+        );
+        let mut expected = shown;
+        expected.hint_numbers = false;
+        assert_eq!(
+            hidden, expected,
+            "the flag is the whole difference on the grouped strip"
+        );
+    }
+
+    #[test]
+    fn render_band_paints_no_badge_on_a_hidden_strip() {
+        // The tiles keep their chords on the model; only the badge paint
+        // is skipped. A hidden strip paints exactly what its tiles paint
+        // with their chords cleared, and the shown twin paints a digit in
+        // each hinted tile's badge cell.
+        let snap = band_snapshot(4);
+        let band_hidden = build_band_at_hints(&snap, Handle(2), 4, None, false).expect("builds");
+        let band_shown = build_band(&snap, Handle(2), 4, None).expect("builds");
+        let (snap, closed, _open) = combined_fixture();
+        let strip_hidden = build_strip_at_hints(&snap, &closed, 0, 4, 8, false).expect("builds");
+        let strip_shown = build_strip(&snap, &closed, 0, 4, 8).expect("builds");
+        let muted = Palette::dark().muted;
+        let badge_top = band_strip_top();
+        for (hidden, shown) in [(band_hidden, band_shown), (strip_hidden, strip_shown)] {
+            let mut bare = hidden.clone();
+            for tile in &mut bare.rows {
+                tile.hint = None;
+            }
+            assert!(
+                render_bitmap(&hidden) == render_bitmap(&bare),
+                "a hidden strip paints exactly what its tiles paint without chords"
+            );
+            assert_eq!((hidden.width, hidden.height), (shown.width, shown.height));
+            let canvas = render_bitmap(&shown);
+            for (index, tile) in shown.rows.iter().enumerate() {
+                if tile.hint.is_none() {
+                    continue;
+                }
+                let first_col = TILE_PAD_X + index as u32 * (TILE_W + TILE_GAP) + TILE_TEXT_PAD;
+                let ink = (badge_top..badge_top + TEXT_H)
+                    .flat_map(|ly| (first_col..first_col + TEXT_W).map(move |lx| (lx, ly)))
+                    .filter(|&(lx, ly)| probe(&canvas, shown.width, lx, ly) == muted)
+                    .count();
+                assert!(ink > 0, "tile {index}: the shown twin paints its badge");
+            }
+        }
+    }
+
+    #[test]
+    fn cell_at_and_close_zone_at_ignore_the_hint_numbers() {
+        // Pointer geometry is the tile's, never the badge's: every pixel
+        // of the card addresses the same cell and the same close zone with
+        // the numbers shown and hidden, at both render scales.
+        let snap = band_snapshot(4);
+        let shown = build_band(&snap, Handle(2), 4, None).expect("builds");
+        let hidden = build_band_at_hints(&snap, Handle(2), 4, None, false).expect("builds");
+        assert_eq!(
+            (shown.width, shown.height),
+            (hidden.width, hidden.height),
+            "tile width, pitch and card are one"
+        );
+        let (mut cells, mut zones) = (0usize, 0usize);
+        for scale in [1u32, 2] {
+            for ly in 0..shown.height * scale {
+                for lx in 0..shown.width * scale {
+                    let (x, y) = (lx as f64 + 0.5, ly as f64 + 0.5);
+                    let cell = shown.cell_at(x, y, scale);
+                    let zone = shown.close_zone_at(x, y, scale);
+                    assert_eq!(
+                        cell,
+                        hidden.cell_at(x, y, scale),
+                        "cell at scale {scale}, ({x}, {y})"
+                    );
+                    assert_eq!(
+                        zone,
+                        hidden.close_zone_at(x, y, scale),
+                        "zone at scale {scale}, ({x}, {y})"
+                    );
+                    cells += usize::from(cell.is_some());
+                    zones += usize::from(zone.is_some());
+                }
+            }
+        }
+        assert!(cells > 0, "the probes reach the tile cells");
+        assert!(zones > 0, "the probes reach the close zones");
     }
 
     // --- list-viewport: the windowed card (LV2) --------------------------
@@ -11265,6 +11410,107 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_n_selects_the_same_entries_on_a_hidden_model() {
+        // Hiding the numbers hides the labels only. On the flat card, the
+        // grouped tree and both strips the rows keep their chords, so
+        // every Ctrl+N still addresses the entry it addresses with the
+        // numbers shown: the chord's own index is the row carrying its
+        // hint, layout by layout.
+        fn entries(
+            label: &str,
+            model: &OverlayModel,
+            level1: bool,
+            mode: KeyMode,
+        ) -> Vec<Option<Handle>> {
+            let digits = [
+                Keysym::_1,
+                Keysym::_2,
+                Keysym::_3,
+                Keysym::_4,
+                Keysym::_5,
+                Keysym::_6,
+                Keysym::_7,
+                Keysym::_8,
+                Keysym::_9,
+            ];
+            model
+                .rows
+                .iter()
+                .filter(|row| !level1 || row.kind != RowKind::Child)
+                .enumerate()
+                .filter_map(|(index, row)| {
+                    let RowHint::Ctrl(n) = row.hint?;
+                    assert_eq!(n, index + 1, "{label}: row {index} carries its own chord");
+                    let key = if level1 {
+                        GestureKey::SelectApp(index)
+                    } else {
+                        GestureKey::Select(index)
+                    };
+                    assert_eq!(
+                        key_input(digits[index], false, true, false, mode),
+                        GestureInput::Press { key, shift: false },
+                        "{label}: Ctrl+{} wires the row that hints it",
+                        index + 1
+                    );
+                    Some(row.handle)
+                })
+                .collect()
+        }
+
+        // The flat card: five windows in MRU order, every row hinted.
+        let snap = long_snapshot(5);
+        let shown =
+            build(&snap, Handle(1), Scope::CurrentWorkspace).expect("eligible windows exist");
+        let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+            .expect("eligible windows exist");
+        let card: Vec<Option<Handle>> = (1..=5).map(|n| Some(Handle(n))).collect();
+        assert_eq!(entries("flat card", &shown, false, KeyMode::Flat), card);
+        assert_eq!(entries("flat card", &hidden, false, KeyMode::Flat), card);
+
+        // The grouped tree: the parent and the two leaves are the three
+        // number-addressed entries; the children carry no chord.
+        let snap = grouped_snap();
+        let shown = build_grouped(&snap, 1, &["app.a"]).expect("eligible windows exist");
+        let hidden =
+            build_grouped_at_hints(&snap, 1, &["app.a"], false).expect("eligible windows exist");
+        let tree = vec![Some(Handle(1)), Some(Handle(2)), Some(Handle(4))];
+        assert_eq!(
+            entries("grouped tree", &shown, true, KeyMode::Grouped),
+            tree
+        );
+        assert_eq!(
+            entries("grouped tree", &hidden, true, KeyMode::Grouped),
+            tree
+        );
+
+        // The flat band: a tile per window, reading order.
+        let snap = band_snapshot(4);
+        let shown = build_band(&snap, Handle(1), 4, None).expect("builds");
+        let hidden = build_band_at_hints(&snap, Handle(1), 4, None, false).expect("builds");
+        assert_eq!(
+            entries("flat band", &shown, false, KeyMode::Flat),
+            card[..4]
+        );
+        assert_eq!(
+            entries("flat band", &hidden, false, KeyMode::Flat),
+            card[..4]
+        );
+
+        // The grouped strip: the closed app tiles.
+        let (snap, closed, _open) = combined_fixture();
+        let shown = build_strip(&snap, &closed, 0, 4, 8).expect("builds");
+        let hidden = build_strip_at_hints(&snap, &closed, 0, 4, 8, false).expect("builds");
+        assert_eq!(
+            entries("grouped strip", &shown, false, KeyMode::GroupedHorizontal),
+            tree
+        );
+        assert_eq!(
+            entries("grouped strip", &hidden, false, KeyMode::GroupedHorizontal),
+            tree
+        );
+    }
+
+    #[test]
     fn wheel_notches_counts_value120_steps_with_sign() {
         // Each multiple of ±120 is one notch; positive is one Next step.
         // Exact multiples leave nothing in the residual.
@@ -11524,6 +11770,41 @@ mod tests {
     /// derived strip (tree indices, as the daemon derived it),
     /// `selected` the tree row the session holds, `width_slots` the
     /// frozen width: the daemon's max of the closed and open shapes.
+    /// [`build_strip`] at one hint-number decision (hint-toggle N3).
+    fn build_strip_at_hints(
+        snap: &Snapshot,
+        sequence: &[usize],
+        selected: usize,
+        width_slots: usize,
+        tiles: usize,
+        hint_numbers: bool,
+    ) -> Option<OverlayModel> {
+        let tree = crate::switcher::Grouping::new(
+            &snap.toplevels,
+            &snap.workspaces,
+            &snap.visible,
+            Scope::CurrentWorkspace,
+        );
+        overlay_model_grouped_horizontal(
+            &tree,
+            sequence,
+            selected,
+            width_slots,
+            snap,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Banding {
+                tiles,
+                width_floor: None,
+                prev: None,
+                hint_numbers,
+            },
+            TextBackend::Bitmap,
+        )
+    }
+
     fn build_strip(
         snap: &Snapshot,
         sequence: &[usize],

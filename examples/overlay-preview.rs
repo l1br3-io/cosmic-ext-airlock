@@ -817,6 +817,11 @@ fn horizontal_scenarios(
     // the floor, so the one caption carries the card's whole `…`.
     let long = "Quarterly review — compiled notes and appendix three";
     let long_titles: Vec<String> = std::iter::repeat_n(long.to_string(), 5).collect();
+    // The working band with its numbers hidden (`show_hint_numbers =
+    // false`): the same tiles at the same pitch and no digit in any
+    // badge row. The chords stay on the tiles; only the paint is gone.
+    let mut unbadged = band(&titles, 1, 8, None, text);
+    unbadged.hint_numbers = false;
     let mut scenarios: Vec<Scenario> = [
         // A lone window: one tile, selected, its badge the only hint.
         band(&titles[..1], 0, 8, None, text),
@@ -826,6 +831,7 @@ fn horizontal_scenarios(
         // The working band (the 1920 auto budget): hints to nine,
         // dots past it.
         band(&titles, 1, 8, None, text),
+        unbadged,
         // A mid-band selection after a sweep: the follow window.
         band(&titles, 9, 8, None, text),
         // The pinned extremes: three tiles and twelve.
@@ -1513,6 +1519,33 @@ fn scenarios(
         model: floored,
         palette: base,
     });
+    // The hint numbers hidden (`show_hint_numbers = false`), judged as
+    // a pair: the same rows with their chords stamped, shown and then
+    // hidden. The hidden card paints no digit and is narrower by the
+    // band; the title keeps its ceiling. A max-columns title clears the
+    // card floor, which is what lets the narrowing show. Last in the
+    // sheet on purpose: `just readme-image` crops the hero by offset.
+    let hinted = |hidden: bool| -> OverlayModel {
+        let mut model = sized(OverlayModel {
+            workspace: String::new(),
+            rows: vec![
+                entry_row(&elided, icons[8].clone(), false, 1),
+                entry_row("Short title", icons[9].clone(), true, 2),
+            ],
+            ..single()
+        });
+        if hidden {
+            model.hint_numbers = false;
+            model.width -= ui::HINT_GAP + ui::HINT_COLS * ui::TEXT_W;
+        }
+        model
+    };
+    for model in [hinted(false), hinted(true)] {
+        sheet.push(Scenario {
+            model,
+            palette: base,
+        });
+    }
     sheet
 }
 
