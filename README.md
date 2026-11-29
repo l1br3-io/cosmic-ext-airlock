@@ -174,7 +174,10 @@ through the distro's package manager and rustup. Assets ride the binary:
 `airlock install` writes the icon and desktop entry into `~/.local/share`,
 never `/usr/share`, and drops a commented starter at
 `~/.config/airlock/config.toml` — only when no config is there yet; one
-that exists is yours ([settings](docs/settings.md)).
+that exists is yours ([settings](docs/settings.md)). Run `airlock config`
+to open that file in your desktop's default application; it creates the
+starter first when the file is missing, and never rewrites one that is
+there.
 
 The takeover touches only user-level files in
 `~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1`:

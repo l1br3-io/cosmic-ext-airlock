@@ -27,9 +27,11 @@ positions come from COSMIC itself.
 
 More precisely: `airlock/config.toml` under an absolute `$XDG_CONFIG_HOME`
 when one is set, else under `$HOME/.config` — the same rule the installer
-uses. No file, an empty one, or the all-commented starter all mean the
-same thing: every workspace isolated, the default behavior, nothing to
-configure.
+uses. Run `airlock config` to open it in your desktop's default
+application (it creates the starter when missing, and never rewrites a
+file that is there). No file, an empty one, or the all-commented starter
+all mean the same thing: every workspace isolated, the default behavior,
+nothing to configure.
 
 ## Example
 

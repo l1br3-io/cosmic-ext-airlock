@@ -29,6 +29,12 @@ observe, not internal mechanics.
   request a window row sends. There is no confirmation step: an app
   with unsaved work still asks on its own. Alt+minus on an app row
   closes one window, its most recent, exactly as before.
+- **`airlock config` opens your settings file.** It hands
+  `~/.config/airlock/config.toml` to your desktop's default application,
+  so you no longer have to find the file first. When there is no file
+  yet, it writes the all-commented starter and opens that; a file that
+  is there is never rewritten. If nothing on the desktop opens it, the
+  command prints the path and exits with an error.
 
 ### Changed
 
