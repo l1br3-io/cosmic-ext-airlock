@@ -117,6 +117,7 @@ fn step(
             prev,
             hint_numbers: true,
             scrollbar,
+            scroll: None,
         },
         TextBackend::System {
             system,

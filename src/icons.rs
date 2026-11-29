@@ -1015,6 +1015,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             ui::TextBackend::Bitmap,
         )
@@ -1042,6 +1043,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             ui::TextBackend::Bitmap,
         )

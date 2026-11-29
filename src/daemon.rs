@@ -3059,6 +3059,7 @@ fn show_selection(
             prev,
             hint_numbers: current.show_hint_numbers,
             scrollbar: current.scrollbar,
+            scroll: None,
         };
         // The frozen decision builds what the frozen decision paints:
         // compose and render share one backend for the session's life.

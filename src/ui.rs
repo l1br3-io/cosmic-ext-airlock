@@ -2066,6 +2066,12 @@ pub struct Windowing {
     /// bar and leaves a press at the right edge inert. The strip's
     /// [`Banding`] has no twin: the horizontal card never carries one.
     pub scrollbar: bool,
+    /// The window start a scroll named (list-scroll revision,
+    /// 2026-11-30): `Some(start)` builds the window there through
+    /// [`scrolled_window`] and keeps nothing in view; `None` runs the
+    /// sticky rule over `prev`. A session carries a start only while the
+    /// selection it was made under still stands.
+    pub scroll: Option<usize>,
 }
 
 /// The horizontal band's windowing inputs, carried into
@@ -2210,6 +2216,27 @@ pub fn visible_window(len: usize, sel: usize, rows: usize, prev: Option<Viewport
         (sel - 1).min(max_start)
     };
     let start = prev.map_or(0, |vp| vp.start).min(max_start).clamp(lo, hi);
+    let (top, bottom) = (start > 0, start + visible < len);
+    Viewport {
+        start,
+        content: visible - top as usize - bottom as usize,
+        top,
+        bottom,
+    }
+}
+
+/// The window a scroll names (list-scroll revision, 2026-11-30): the
+/// slice of a `len`-row list that starts at `start` under the `rows`
+/// budget, wherever the selection sits. [`visible_window`] keeps the
+/// selection on a content row; this one does not, which is what lets a
+/// drag or a wheel roll the highlight off the card. `start` clamps to
+/// the last window, so a start from a longer list re-clamps after a
+/// mid-gesture shrink. The slots come from [`window_slots`], the one
+/// source, so the `…` rows land exactly where the sticky rule draws them
+/// at the same start.
+pub fn scrolled_window(len: usize, rows: usize, start: usize) -> Viewport {
+    let visible = window_slots(len, rows);
+    let start = start.min(len.saturating_sub(visible));
     let (top, bottom) = (start > 0, start + visible < len);
     Viewport {
         start,
@@ -2870,7 +2897,16 @@ fn finish_model(
 ) -> Option<OverlayModel> {
     let band = bands.iter().copied().max().unwrap_or(0);
     let total = rows.len();
-    let viewport = visible_window(total, sel, windowing.rows, windowing.prev);
+    // One choice, two rules (list-scroll revision, 2026-11-30): a
+    // scroll's window is built where the user rolled it, the selection
+    // notwithstanding; every other rebuild keeps the selection on a
+    // content row. A scrolled window must not pass through
+    // `visible_window`: its clamp would pull the window back to the
+    // selection.
+    let viewport = match windowing.scroll {
+        Some(start) => scrolled_window(total, windowing.rows, start),
+        None => visible_window(total, sel, windowing.rows, windowing.prev),
+    };
     let mut windowed =
         Vec::with_capacity(viewport.top as usize + viewport.content + viewport.bottom as usize);
     if viewport.top {
@@ -2972,6 +3008,7 @@ pub fn no_matches_model(
         prev: None,
         hint_numbers: true,
         scrollbar: false,
+        scroll: None,
     };
     let budget = title_budget(windowing, profile, false);
     let mut text = TextBackend::Bitmap;
@@ -5261,6 +5298,7 @@ mod tests {
                 prev: None,
                 hint_numbers,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -5294,6 +5332,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -5326,6 +5365,7 @@ mod tests {
                 prev: None,
                 hint_numbers,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -5614,6 +5654,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             profile,
             vec![band],
@@ -5661,6 +5702,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             profile,
             vec![band],
@@ -5841,6 +5883,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -5883,6 +5926,7 @@ mod tests {
                     prev: None,
                     hint_numbers: true,
                     scrollbar: false,
+                    scroll: None,
                 },
                 TextBackend::Bitmap,
             )
@@ -5920,6 +5964,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -6010,6 +6055,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -8793,6 +8839,7 @@ mod tests {
                 prev,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -8830,6 +8877,7 @@ mod tests {
                 prev: None,
                 hint_numbers,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -8869,6 +8917,7 @@ mod tests {
                 prev: None,
                 hint_numbers,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -9097,6 +9146,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -13631,6 +13681,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::System {
                 system: &mut text,
@@ -13678,6 +13729,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::System {
                 system: &mut text,
@@ -13708,6 +13760,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::System {
                 system: &mut composer,
@@ -13785,6 +13838,7 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar: false,
+                scroll: None,
             },
             TextBackend::System {
                 system: &mut composer,
@@ -13925,10 +13979,184 @@ mod tests {
                 prev: None,
                 hint_numbers: true,
                 scrollbar,
+                scroll: None,
             },
             StyleProfile::default(),
             bands,
         )
+    }
+
+    /// A `len`-row card under `budget` with row `sel` selected (the way
+    /// the builders mark it, on the row itself), built on the window a
+    /// scroll named (`scroll`), or with `None` by the sticky rule
+    /// continuing from `prev`.
+    fn model_in_window(
+        len: usize,
+        budget: usize,
+        sel: usize,
+        scrollbar: bool,
+        scroll: Option<usize>,
+        prev: Option<Viewport>,
+    ) -> Option<OverlayModel> {
+        let (mut rows, bands) = bar_rows(len);
+        rows[sel].selected = true;
+        finish_model(
+            rows,
+            sel,
+            Windowing {
+                rows: budget,
+                width_floor: None,
+                width_ceil: None,
+                prev,
+                hint_numbers: true,
+                scrollbar,
+                scroll,
+            },
+            StyleProfile::default(),
+            bands,
+        )
+    }
+
+    /// The slots of `model`'s selected rows.
+    fn selected_slots(model: &OverlayModel) -> Vec<usize> {
+        model
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.selected)
+            .map(|(slot, _)| slot)
+            .collect()
+    }
+
+    #[test]
+    fn a_scrolled_window_starts_where_the_scroll_names() {
+        // Criterion 4: the slice at `start` under the shared slot rule,
+        // its `…` rows at the truncated edges, a start past the last
+        // window clamped to it.
+        let viewport = |start: usize, content: usize, top: bool, bottom: bool| Viewport {
+            start,
+            content,
+            top,
+            bottom,
+        };
+        assert_eq!(
+            scrolled_window(20, 8, 0),
+            viewport(0, 9, false, true),
+            "the first window hides rows below only"
+        );
+        assert_eq!(
+            scrolled_window(20, 8, 5),
+            viewport(5, 8, true, true),
+            "a middle window hides rows at both edges"
+        );
+        assert_eq!(
+            scrolled_window(20, 8, 10),
+            viewport(10, 9, true, false),
+            "the last window's bottom edge hides nothing"
+        );
+        assert_eq!(
+            scrolled_window(20, 8, 15),
+            scrolled_window(20, 8, 10),
+            "a start past the last window clamps to it"
+        );
+        assert_eq!(
+            scrolled_window(10, 8, 3),
+            viewport(0, 10, false, false),
+            "a list that fits has nowhere to scroll"
+        );
+    }
+
+    #[test]
+    fn a_scrolled_window_is_one_the_sticky_rule_keeps() {
+        // The two rules share their slot arithmetic: a selection on a
+        // scrolled window's first content row is kept there by the sticky
+        // rule, slot for slot, over every list, budget and start.
+        for len in 1..=30 {
+            for rows in 3..=10 {
+                for start in 0..len {
+                    let scrolled = scrolled_window(len, rows, start);
+                    let first = scrolled.start + scrolled.top as usize;
+                    assert_eq!(
+                        visible_window(len, first, rows, Some(scrolled)),
+                        scrolled,
+                        "len {len}, rows {rows}, start {start}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_scrolled_card_shows_its_window_whatever_the_selection() {
+        // Criterion 4: the selection above the scrolled window. The card
+        // shows that window, lists its rows, and selects nothing.
+        let off_card = model_in_window(20, 8, 2, true, Some(10), None).expect("model");
+        assert_eq!(off_card.viewport, scrolled_window(20, 8, 10));
+        let handles: Vec<Option<Handle>> = off_card.rows.iter().map(|row| row.handle).collect();
+        assert_eq!(
+            handles,
+            std::iter::once(None)
+                .chain((11..20).map(|index| Some(Handle(index as u64))))
+                .collect::<Vec<_>>(),
+            "the `…` row, then the window's content rows"
+        );
+        assert!(
+            selected_slots(&off_card).is_empty(),
+            "the highlight is off the card"
+        );
+
+        // The selection inside the window is selected in place.
+        let on_card = model_in_window(20, 8, 12, true, Some(10), None).expect("model");
+        assert_eq!(on_card.viewport, off_card.viewport);
+        assert_eq!(selected_slots(&on_card), [2], "row 12 is the third slot");
+    }
+
+    #[test]
+    fn a_scrolled_card_paints_no_selection_band() {
+        // Criterion 4: with the highlight off the card, every row's band
+        // territory stays the card fill; with it on, its own row differs
+        // and the next row stays bare beside it.
+        let off_card = model_in_window(20, 8, 2, true, Some(10), None).expect("model");
+        let on_card = model_in_window(20, 8, 12, true, Some(10), None).expect("model");
+        let (bare, stride) = rendered(&off_card, 1);
+        let (lit, _) = rendered(&on_card, 1);
+        let band_pixel = |canvas: &[u8], slot: usize| {
+            let y = PAD_Y + slot as u32 * (ROW_H + ROW_GAP) + ROW_H / 2;
+            pixel(canvas, stride, SELECT_INSET + 4, y)
+        };
+        let background = Palette::dark().background;
+        for slot in 0..off_card.rows.len() {
+            assert_eq!(band_pixel(&bare, slot), background, "slot {slot}: no band");
+        }
+        assert_ne!(band_pixel(&lit, 2), background, "the selected row's band");
+        assert_eq!(
+            band_pixel(&lit, 3),
+            background,
+            "the next row stays bare beside it"
+        );
+    }
+
+    #[test]
+    fn without_a_scroll_the_sticky_rule_keeps_the_selection_in_view() {
+        // A carried scrolled window and no scroll: the sticky rule clamps
+        // the carried start until the selection is on a content row, which
+        // is how the first step after a roll brings the highlight back.
+        let carried = scrolled_window(20, 8, 10);
+        let back = model_in_window(20, 8, 2, true, None, Some(carried)).expect("model");
+        assert_eq!(
+            back.viewport.start, 1,
+            "the window returns only as far as it must"
+        );
+        assert_eq!(
+            selected_slots(&back),
+            [1],
+            "the selection is the first content row"
+        );
+        assert_eq!(
+            back.viewport,
+            visible_window(20, 2, 8, Some(carried)),
+            "by the sticky rule's own arithmetic"
+        );
     }
 
     #[test]
@@ -14157,6 +14385,7 @@ mod tests {
             prev: None,
             hint_numbers: true,
             scrollbar,
+            scroll: None,
         };
         let barred = finish_model(
             rows.clone(),
