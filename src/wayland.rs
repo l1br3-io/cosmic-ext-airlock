@@ -1672,7 +1672,7 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Axis { time, vertical, .. } => {
-                    // One Wheel input per whole notch, the vertical axis
+                    // One input per whole notch, the vertical axis
                     // only. v120 first, its sub-notch remainder carried
                     // into the next event so a notch split across deltas
                     // (60+60, a touchpad's stream) steps exactly once;
@@ -1697,8 +1697,20 @@ impl PointerHandler for App {
                         };
                         if !ui::notch_is_echo(direction, time, self.last_notch) {
                             self.last_notch = Some((direction, time));
-                            for _ in 0..notches.unsigned_abs() {
-                                self.pointer_inputs.push(PointerInput::Wheel(direction));
+                            // The echo rule read, a click's meaning is the
+                            // live card's (list-scroll revision,
+                            // 2026-11-30): a tall card that truncates
+                            // rolls by the event's whole notches, a tall
+                            // card that fits has nothing to roll, and the
+                            // strip steps once per click as before.
+                            if self.overlay_rolls() {
+                                self.pointer_inputs.push(PointerInput::Roll {
+                                    rows: notches as isize * ui::WHEEL_ROWS_PER_NOTCH,
+                                });
+                            } else {
+                                for _ in 0..notches.unsigned_abs() {
+                                    self.pointer_inputs.push(PointerInput::Wheel(direction));
+                                }
                             }
                         }
                     }
@@ -2006,6 +2018,16 @@ impl App {
         }
         let thumb_top = card.model.scrollbar?.thumb.1 as f64;
         Some((y - thumb_top).max(0.0))
+    }
+
+    /// Whether a wheel click rolls the live card (list-scroll revision,
+    /// 2026-11-30). With no card up it is `false`: the step the boundary
+    /// queues then finds nothing open to step.
+    fn overlay_rolls(&self) -> bool {
+        self.overlay
+            .as_ref()
+            .and_then(|overlay| overlay.card())
+            .is_some_and(|card| card.model.rolls())
     }
 
     /// The window a held drag names at `position` (list-scroll revision,

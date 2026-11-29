@@ -2218,6 +2218,27 @@ pub fn run() -> Result<(), RunError> {
                         );
                     }
                 }
+                // A wheel click on a tall card that rolls (list-scroll
+                // revision, 2026-11-30): the window moves `rows` from the
+                // one the card shows, the window rule stops a roll past
+                // either end, and the selection stays where it is.
+                PointerInput::Roll { rows } => {
+                    if let Some(start) = open
+                        .as_ref()
+                        .and_then(|current| current.viewport)
+                        .map(|viewport| viewport.start.saturating_add_signed(rows))
+                    {
+                        show_scrolled(
+                            &mut session,
+                            &mut gesture,
+                            &mut open,
+                            &snapshot,
+                            &expanded,
+                            &mut icons,
+                            start,
+                        );
+                    }
+                }
                 PointerInput::Click { handle } => {
                     activate_row(&mut session, &mut gesture, &mut open, &snapshot, handle)?;
                 }
@@ -10811,6 +10832,13 @@ mod tests {
             Some(7)
         );
         assert_eq!(kept_roll(carried, None, Some(7)), None);
+        // A grouped session's roll hangs on its tree row the same way.
+        let grouped = Some(Scrolled {
+            start: 3,
+            anchor: Anchor::TreeRow(4),
+        });
+        assert_eq!(kept_roll(grouped, Some(Anchor::TreeRow(4)), None), Some(3));
+        assert_eq!(kept_roll(grouped, Some(Anchor::TreeRow(5)), None), None);
     }
 
     /// The model the daemon's funnel would draw for `session` over

@@ -225,6 +225,12 @@ pub const SCROLLBAR_FORGIVENESS: u32 = 8;
 /// quadrants across the whole shape.
 pub const SCROLLBAR_RADIUS: u32 = 2;
 
+/// The rows one wheel click rolls a tall card that truncates by
+/// (list-scroll revision, 2026-11-30): one, the renderer's whole-row
+/// vocabulary. The strip's wheel is a step, not a roll, and reads
+/// nothing here.
+pub const WHEEL_ROWS_PER_NOTCH: isize = 1;
+
 /// The query strip's breathing above its text, logical px
 /// (`type-filter`). One 4-grid step, the HINT_GAP family; the strip's
 /// own top zone, separate from the card's row padding, so the query
@@ -1592,6 +1598,15 @@ impl OverlayModel {
         } else {
             self.width
         }
+    }
+
+    /// Whether a wheel click rolls this card (list-scroll revision,
+    /// 2026-11-30): a vertical card whose viewport truncates, whatever
+    /// the `scrollbar` flag says, because the flag hides the thumb and
+    /// not the roll. A card that fits has nothing to roll; the strip's
+    /// wheel keeps stepping its selection.
+    pub fn rolls(&self) -> bool {
+        !self.horizontal && (self.viewport.top || self.viewport.bottom)
     }
 
     /// The row whose band contains the device-pixel point (`x`, `y`):
@@ -4615,6 +4630,13 @@ pub enum PointerInput {
     /// One discrete wheel notch, riding the existing [`Direction`]
     /// vocabulary.
     Wheel(Direction),
+    /// A wheel click on a tall card that rolls (list-scroll revision,
+    /// 2026-11-30): signed whole rows, one input per axis event
+    /// (`notches × WHEEL_ROWS_PER_NOTCH`), relative to the window the
+    /// card shows when the daemon reads it. The card rolls and the
+    /// selection stays where it is. A card that fits queues nothing;
+    /// the strip keeps queuing [`PointerInput::Wheel`] per click.
+    Roll { rows: isize },
     /// Left-button press on the tall card's scroll bar (list-scroll,
     /// 2026-11-29): the drag begins. The boundary records the pointer's
     /// carry into the thumb (its distance from the grabbed thumb's top)
@@ -14162,6 +14184,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_tall_card_that_truncates_rolls() {
+        // Criterion 7: a vertical card whose viewport truncates rolls on
+        // a wheel notch whatever the `scrollbar` flag says (the flag hides
+        // the thumb, not the roll); a card that fits has nothing to roll,
+        // and the strip's wheel keeps stepping.
+        let truncating = barred_model(20, 8, true).expect("model");
+        assert!(truncating.rolls());
+        let thumbless = barred_model(20, 8, false).expect("model");
+        assert!(
+            thumbless.rolls(),
+            "scrollbar = false hides the thumb and keeps the roll"
+        );
+        let fits = barred_model(10, 8, true).expect("model");
+        assert!(!fits.rolls(), "a list that fits has nothing to roll");
+        let strip = truncating_strip();
+        assert!(!strip.rolls(), "the strip's wheel keeps stepping");
+        assert_eq!(WHEEL_ROWS_PER_NOTCH, 1, "one wheel click is one row");
+    }
+
+    #[test]
     fn the_bar_spans_the_rows_and_follows_the_window() {
         // Criterion 2: the track over the card's rows, the thumb's
         // length the content's share of the list, its top the window's
@@ -14289,8 +14331,9 @@ mod tests {
         assert!(fits.scrollbar.is_none(), "a list that fits paints no bar");
     }
 
-    #[test]
-    fn the_strip_never_carries_a_bar() {
+    /// A horizontal band over twenty windows with three tiles: a strip
+    /// whose band truncates its tail.
+    fn truncating_strip() -> OverlayModel {
         let snap = snapshot(
             (1..=20)
                 .map(|handle| {
@@ -14306,7 +14349,7 @@ mod tests {
                 .collect(),
             Some(1),
         );
-        let model = overlay_model_horizontal(
+        overlay_model_horizontal(
             &snap,
             &snap.visible,
             Handle(1),
@@ -14324,7 +14367,12 @@ mod tests {
             },
             TextBackend::Bitmap,
         )
-        .expect("band");
+        .expect("band")
+    }
+
+    #[test]
+    fn the_strip_never_carries_a_bar() {
+        let model = truncating_strip();
         assert!(model.horizontal);
         assert!(
             model.viewport.bottom,
