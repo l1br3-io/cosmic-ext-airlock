@@ -257,6 +257,13 @@ pub struct Switch {
     /// it, never persisted across gestures: sessions are built fresh
     /// with `None`, and every open starts top-aligned on the MRU head.
     viewport: Option<crate::ui::Viewport>,
+    /// A drag's one-shot window (list-scroll, 2026-11-29): the start
+    /// `drag_to` clamped the pointer to, spent by the next rebuild as
+    /// `windowing.prev` in place of the shown model's viewport so the
+    /// card shows the dragged window rather than the sticky rule's
+    /// answer. `None` whenever no drag is pending; never persisted
+    /// across gestures (a session is built fresh).
+    dragged: Option<crate::ui::Viewport>,
 }
 
 impl Switch {
@@ -272,6 +279,14 @@ impl Switch {
             Some(tree) => tree.rows().get(self.tree_sel).map(|row| row.handle),
             None => self.ring.selected(),
         }
+    }
+
+    /// The viewport this rebuild starts from (list-scroll, 2026-11-29):
+    /// a pending drag's one-shot window, spent here so exactly one
+    /// rebuild shows the window the drag named, else the viewport the
+    /// last shown model carried (the sticky rule's own source).
+    fn carried_viewport(&mut self) -> Option<crate::ui::Viewport> {
+        self.dragged.take().or(self.viewport)
     }
 
     /// Selects `handle`'s row: the flow pointer clicks and number
@@ -548,6 +563,7 @@ pub fn ring_step(
             hovered: None,
             visible: Vec::new(),
             viewport: None,
+            dragged: None,
         });
         if open.as_ref().is_some_and(|session| session.tree.is_some()) {
             let session = open.as_mut()?;
@@ -1376,6 +1392,94 @@ fn select_fresh(
     session.ring.select(handle).is_some()
 }
 
+/// Moves the open card's window to a drag's `start` (list-scroll,
+/// 2026-11-29), pure over the session and the snapshot: the dragged
+/// window over the card's *current* sequence (the query ring, the
+/// tree's visible rows, or the flat ring, the same three shapes the
+/// keyboard walk uses), the selection clamped into its content rows
+/// through the fresh-sequence rule, and the viewport stashed as the
+/// one-shot [`Switch::dragged`] the next rebuild shows. Returns whether
+/// the card changed; a start that names the window already on screen
+/// moves nothing and paints nothing. A horizontal card has no bar and
+/// ignores the drag.
+fn drag_to(
+    session: &mut Switch,
+    snapshot: &Snapshot,
+    expanded: &std::collections::HashSet<String>,
+    start: usize,
+) -> bool {
+    if session.layout != crate::ui::LayoutSetting::Vertical {
+        return false;
+    }
+    // The sequence the card is showing, and where the selection sits in
+    // it. Every branch lists only what the card lists now: the flat ring
+    // filtered to live windows (a window that left mid-gesture drops off
+    // the model, and `eligible` filters the same way), the query ring
+    // (live by construction), or the tree's live visible rows. The
+    // grouped branch keeps the tree indices: a group's front window is
+    // both its parent row and its first child, so the position is exact
+    // where a handle alone would be ambiguous.
+    enum Sequence {
+        Ring(Vec<Handle>),
+        Tree(Vec<usize>),
+    }
+    let (len, sel, sequence) = if let Some(filtered) = &session.filtered {
+        let handles = filtered.handles().to_vec();
+        let sel = handles
+            .iter()
+            .position(|&handle| Some(handle) == filtered.selected());
+        let len = handles.len();
+        (len, sel, Sequence::Ring(handles))
+    } else if session.tree.is_some() {
+        let visible = grouped_visible(session, snapshot, expanded);
+        let sel = visible.iter().position(|&index| index == session.tree_sel);
+        let len = visible.len();
+        (len, sel, Sequence::Tree(visible))
+    } else {
+        let handles: Vec<Handle> = session
+            .ring
+            .handles()
+            .iter()
+            .copied()
+            .filter(|&handle| {
+                switcher::switchable(snapshot, handle, &session.domain, session.listing)
+            })
+            .collect();
+        let sel = handles
+            .iter()
+            .position(|&handle| Some(handle) == session.ring.selected());
+        let len = handles.len();
+        (len, sel, Sequence::Ring(handles))
+    };
+    let Some(sel) = sel else {
+        return false;
+    };
+    let (viewport, next) = crate::ui::dragged_window(len, sel, session.rows, start);
+    if let Some(next) = next {
+        match &sequence {
+            Sequence::Tree(visible) => session.tree_sel = visible[next],
+            Sequence::Ring(handles) => {
+                if let Some(filtered) = session.filtered.as_mut() {
+                    filtered.select(handles[next]);
+                } else {
+                    session.ring.select(handles[next]);
+                }
+            }
+        }
+    }
+    // The drag continues from where the last one left the window
+    // (`dragged` while a rebuild is pending, `viewport` after it).
+    let current = session
+        .dragged
+        .or(session.viewport)
+        .map_or(0, |viewport| viewport.start);
+    if viewport.start == current {
+        return false;
+    }
+    session.dragged = Some(viewport);
+    true
+}
+
 /// The session-side half of a close (`close-window`), pure over the
 /// open session: forget the pointer's hovered row (the card
 /// recomposes; the × returns on the next motion), move the selection
@@ -2023,10 +2127,25 @@ pub fn run() -> Result<(), RunError> {
                 // The bar's drag (list-scroll, 2026-11-29): the
                 // boundary carries the grab offset, a `Scroll` names the
                 // window, and the press and release themselves change
-                // nothing. The session's follow moves in beside these
-                // arms next; until then a scroll repaints nothing.
+                // nothing. The session moves the window and clamps the
+                // selection into it; the one-shot viewport makes the
+                // rebuild show the dragged window. A start that names
+                // the window already on screen repaints nothing.
                 PointerInput::DragStart | PointerInput::DragEnd => {}
-                PointerInput::Scroll { .. } => {}
+                PointerInput::Scroll { start } => {
+                    if let Some(current) = open.as_mut()
+                        && drag_to(current, &snapshot, &expanded, start)
+                    {
+                        show_selection(
+                            &mut session,
+                            &mut gesture,
+                            &mut open,
+                            &snapshot,
+                            &expanded,
+                            &mut icons,
+                        );
+                    }
+                }
                 PointerInput::Click { handle } => {
                     activate_row(&mut session, &mut gesture, &mut open, &snapshot, handle)?;
                 }
@@ -2701,11 +2820,15 @@ fn show_selection(
         current.visible = grouped_visible(current, snapshot, expanded);
     }
     let model = open.as_mut().and_then(|current| {
+        // A drag's one-shot window outranks the shown model's for this
+        // rebuild, and is spent here (list-scroll, 2026-11-29): the next
+        // rebuild reads the model's own carried viewport again.
+        let prev = current.carried_viewport();
         let windowing = crate::ui::Windowing {
             rows: current.rows,
             width_floor: current.width_floor,
             width_ceil: current.width_ceil,
-            prev: current.viewport,
+            prev,
             hint_numbers: current.show_hint_numbers,
             scrollbar: current.scrollbar,
         };
@@ -2763,7 +2886,7 @@ fn show_selection(
                                 tiles: current.tiles,
                                 width_floor: current.width_floor,
                                 width_ceil: current.width_ceil,
-                                prev: current.viewport,
+                                prev,
                                 hint_numbers: current.show_hint_numbers,
                             },
                             crate::ui::text_backend(&text, session.text_system()),
@@ -2813,7 +2936,7 @@ fn show_selection(
                     tiles: current.tiles,
                     width_floor: current.width_floor,
                     width_ceil: current.width_ceil,
-                    prev: current.viewport,
+                    prev,
                     hint_numbers: current.show_hint_numbers,
                 },
                 crate::ui::text_backend(&text, session.text_system()),
@@ -2862,7 +2985,7 @@ fn show_selection(
                                 tiles: current.tiles,
                                 width_floor: current.width_floor,
                                 width_ceil: current.width_ceil,
-                                prev: current.viewport,
+                                prev,
                                 hint_numbers: current.show_hint_numbers,
                             },
                             crate::ui::text_backend(&text, session.text_system()),
@@ -5580,6 +5703,7 @@ mod tests {
             profile: StyleProfile::default(),
             text: crate::text::TextDecision::Bitmap,
             viewport: None,
+            dragged: None,
         };
         assert_eq!(commit_target(&confined, &snap), None);
     }
@@ -9446,5 +9570,175 @@ mod tests {
             !open.as_ref().expect("open").scrollbar,
             "the flag survives a step"
         );
+    }
+
+    /// A flat 20-window list, MRU order handle 1..=20.
+    fn twenty_windows() -> Snapshot {
+        snapshot(
+            (1..=20)
+                .map(|handle| toplevel(handle, &[1], State::default(), 21 - handle))
+                .collect(),
+            Some(1),
+        )
+    }
+
+    #[test]
+    fn a_drag_moves_the_flat_window_and_clamps_the_selection_into_it() {
+        let snap = twenty_windows();
+        let (mut open, expanded) = flat_session(&snap);
+        let session = open.as_mut().expect("open");
+        // The opening press leaves the selection on position 1; the drag
+        // names the window starting at 10, whose content rows are
+        // 11..=19, so the selection clamps to position 11.
+        assert_eq!(session.ring.selected(), Some(Handle(2)));
+        assert!(drag_to(session, &snap, &expanded, 10), "the card moved");
+        assert_eq!(
+            session.selected_handle(),
+            Some(Handle(12)),
+            "the selection lands on the window's first content row"
+        );
+        let dragged = session.dragged.expect("the one-shot is set");
+        assert_eq!(dragged.start, 10);
+        assert!(dragged.top && !dragged.bottom);
+        // A start that keeps the selection content-visible moves no
+        // selection: the window goes where the drag names (3), the
+        // highlight stays on its row.
+        assert!(drag_to(session, &snap, &expanded, 3), "the window moved");
+        assert_eq!(
+            session.selected_handle(),
+            Some(Handle(12)),
+            "a visible selection does not move"
+        );
+        assert_eq!(session.dragged.expect("carried").start, 3);
+        // The same start again changes nothing.
+        assert!(!drag_to(session, &snap, &expanded, 3), "the same window");
+    }
+
+    #[test]
+    fn a_drag_walks_the_grouped_trees_visible_rows() {
+        // Twelve single-window apps: twelve tree leaves, beyond the
+        // card's slots, so the tree's own visible sequence windows.
+        let snap = snapshot(
+            (1..=12)
+                .map(|handle| {
+                    app_toplevel(
+                        handle,
+                        &format!("app.{handle}"),
+                        &[1],
+                        State::default(),
+                        13 - handle,
+                    )
+                })
+                .collect(),
+            Some(1),
+        );
+        let (mut open, expanded) = grouped_session(&snap);
+        let session = open.as_mut().expect("open");
+        assert_eq!(session.tree_sel, 1, "the opening press steps to app 2");
+        assert!(drag_to(session, &snap, &expanded, 10), "the card moved");
+        // The start clamps to 2, the window's content rows are 3..=11,
+        // and the selection moves to the first of them: tree row 3.
+        assert_eq!(session.tree_sel, 3, "the first content row's tree index");
+        assert_eq!(session.selected_handle(), Some(Handle(4)));
+        let dragged = session.dragged.expect("the one-shot is set");
+        assert_eq!(dragged.start, 2, "the stale start clamps to the list");
+    }
+
+    #[test]
+    fn a_drag_walks_the_query_rings_matches() {
+        let snap = snapshot(
+            (1..=20)
+                .map(|handle| titled(handle, &format!("match {handle}"), "app", 21 - handle))
+                .collect(),
+            Some(1),
+        );
+        let (mut open, expanded) = flat_session(&snap);
+        assert!(type_into(&mut open, &snap, 'm'));
+        let session = open.as_mut().expect("open");
+        assert_eq!(
+            session.filtered.as_ref().expect("filtered").handles().len(),
+            20
+        );
+        assert!(drag_to(session, &snap, &expanded, 10), "the card moved");
+        assert_eq!(
+            session.filtered.as_ref().expect("filtered").selected(),
+            Some(Handle(12)),
+            "the query ring's own position 11"
+        );
+        assert_eq!(session.dragged.expect("the one-shot").start, 10);
+    }
+
+    #[test]
+    fn a_mid_drag_removal_recomposes_and_the_drag_continues() {
+        let snap = twenty_windows();
+        let (mut open, expanded) = flat_session(&snap);
+        let session = open.as_mut().expect("open");
+        assert!(drag_to(session, &snap, &expanded, 10));
+        assert_eq!(session.selected_handle(), Some(Handle(12)));
+
+        // The MRU head leaves mid-drag: the list is one shorter, the
+        // dragged start is now past the end, and the same drag clamps
+        // it while the selection stays content-visible.
+        let lean = snapshot(
+            (2..=20)
+                .map(|handle| toplevel(handle, &[1], State::default(), 21 - handle))
+                .collect(),
+            Some(1),
+        );
+        let moved = drag_to(session, &lean, &expanded, 10);
+        let dragged = session.dragged.expect("the drag is still carried");
+        assert_eq!(dragged.start, 9, "the stale start clamps to the new list");
+        // The live list is one shorter; the drag's selection (handle 12)
+        // kept its content row, so the rebuild reproduces the window.
+        let live: Vec<Handle> = session
+            .ring
+            .handles()
+            .iter()
+            .copied()
+            .filter(|&handle| switcher::switchable(&lean, handle, &session.domain, session.listing))
+            .collect();
+        assert_eq!(live.len(), 19, "the dead window left the card's list");
+        let sel = live
+            .iter()
+            .position(|&handle| Some(handle) == session.ring.selected())
+            .expect("the selection is live");
+        assert_eq!(
+            crate::ui::visible_window(live.len(), sel, DEFAULT_ROWS, Some(dragged)),
+            dragged,
+            "the rebuild reproduces the dragged window"
+        );
+        assert!(moved, "the stale start moved the window to the clamp");
+        assert_eq!(session.selected_handle(), Some(Handle(12)));
+    }
+
+    #[test]
+    fn the_dragged_viewport_is_carried_into_exactly_one_rebuild() {
+        // The one-shot's contract at the session seam: the next rebuild
+        // starts from the dragged window, and the one after reads the
+        // model's own carried viewport again.
+        let snap = twenty_windows();
+        let (mut open, expanded) = flat_session(&snap);
+        let session = open.as_mut().expect("open");
+        assert!(drag_to(session, &snap, &expanded, 10));
+        let dragged = session.dragged.expect("carried");
+        session.viewport = Some(crate::ui::Viewport {
+            start: 4,
+            ..crate::ui::Viewport::default()
+        });
+        assert_eq!(
+            session.carried_viewport(),
+            Some(dragged),
+            "the drag outranks the shown model for one rebuild"
+        );
+        assert_eq!(
+            session.carried_viewport(),
+            Some(crate::ui::Viewport {
+                start: 4,
+                ..crate::ui::Viewport::default()
+            }),
+            "the one-source is spent after one rebuild"
+        );
+        assert!(session.dragged.is_none());
+        let _ = expanded;
     }
 }
