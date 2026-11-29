@@ -2396,6 +2396,7 @@ impl Overlay {
         let unchanged = self.size == Some((model.width, model.height));
         self.close_at = Instant::now() + ui::CLOSE_AFTER;
         let (width, height) = (model.width, model.height);
+        let rows = model.rows.len();
         let radius = model.profile.radius;
         self.card = Some(Card {
             model,
@@ -2408,6 +2409,10 @@ impl Overlay {
         if !first && unchanged {
             self.draw(system);
         } else {
+            // One line when the card opens or changes size. A same-size
+            // redraw is every step of a gesture, so a line per redraw is
+            // an unbuffered write on the input path.
+            eprintln!("airlock daemon: overlay updated ({rows} rows)");
             self.layer.set_size(width, height);
             self.layer.commit();
         }
@@ -3106,10 +3111,6 @@ impl Session {
             } = &mut self.app;
             if let Some(overlay) = overlay.as_mut() {
                 mapped = overlay.update(model, palette, text, mode, scale, frosted, system, shm);
-                if mapped {
-                    let rows = overlay.card().map_or(0, |card| card.model.rows.len());
-                    eprintln!("airlock daemon: overlay updated ({rows} rows)");
-                }
             }
         }
         if !mapped {
