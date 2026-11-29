@@ -1014,6 +1014,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             ui::TextBackend::Bitmap,
         )
@@ -1040,6 +1041,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             ui::TextBackend::Bitmap,
         )

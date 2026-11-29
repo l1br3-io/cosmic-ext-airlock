@@ -630,6 +630,7 @@ fn combined_scenarios(
             query: None,
             hovered: None,
             caption,
+            scrollbar: None,
         }
     };
     let editor_windows = [
@@ -811,6 +812,7 @@ fn horizontal_scenarios(
             query: None,
             hovered: None,
             caption,
+            scrollbar: None,
         }
     };
     // The caption-budget input: a title past the caption's budget at
@@ -976,6 +978,7 @@ fn windowed(
         caption: String::new(),
         query: None,
         hovered: None,
+        scrollbar: None,
     }
 }
 
@@ -1012,6 +1015,7 @@ fn capped(
         caption: String::new(),
         query: None,
         hovered: None,
+        scrollbar: None,
     }
 }
 

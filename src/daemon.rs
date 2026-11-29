@@ -2700,6 +2700,7 @@ fn show_selection(
             width_ceil: current.width_ceil,
             prev: current.viewport,
             hint_numbers: current.show_hint_numbers,
+            scrollbar: current.scrollbar,
         };
         // The frozen decision builds what the frozen decision paints:
         // compose and render share one backend for the session's life.

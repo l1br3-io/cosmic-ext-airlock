@@ -186,6 +186,34 @@ pub const HINT_GAP: u32 = 16;
 /// 6 → 1 column and the card narrowed with it.
 pub const HINT_COLS: u32 = 1; // len("9")
 
+/// The scroll bar thumb's thickness, logical px (list-scroll,
+/// 2026-11-29): one 4-grid step, thin enough to read as an instrument
+/// beside the rows rather than a second border. Centered in the card's
+/// right padding ([`PAD_X`]), so it never meets the hint digits (which
+/// end at `lw − PAD_X`) or a title's edge.
+pub const SCROLLBAR_THICK: u32 = 4;
+
+/// The thumb's minimum length, logical px: two 4-grid steps. A long
+/// list's share of the track can fall to a sliver; the floor keeps the
+/// thumb a target, at the cost of the mapping's precision near the
+/// head and tail (the position follows the floored thumb's travel).
+pub const SCROLLBAR_MIN_LEN: u32 = 16;
+
+/// The hit zone's forgiveness around the thumb, logical px, on every
+/// side: two 4-grid steps, the [`CLOSE_BADGE_HIT`] pattern one shape
+/// over, so a 4-px thumb is grabbable without widening the paint.
+/// Track clicks outside it do nothing: the bar is a drag handle, not a
+/// page.
+pub const SCROLLBAR_FORGIVENESS: u32 = 8;
+
+/// The thumb's corner radius, logical px: half its thickness, so the
+/// 4-px bar ends in pill arcs like every shape in the vocabulary
+/// (drawn by [`shape_cov`], never blurred). The 2-px value is the one
+/// deliberate off-grid exception beside [`STRIP_CARET_W`]: a radius
+/// past half the width would fold the coverage sampler's corner
+/// quadrants across the whole shape.
+pub const SCROLLBAR_RADIUS: u32 = 2;
+
 /// The query strip's breathing above its text, logical px
 /// (`type-filter`). One 4-grid step, the HINT_GAP family; the strip's
 /// own top zone, separate from the card's row padding, so the query
@@ -1166,6 +1194,15 @@ const _: () = {
     assert!(STRIP_PAD_Y.is_multiple_of(4));
     assert!(STRIP_CARET_GAP.is_multiple_of(4));
     assert!(STRIP_CARET_W == 2);
+    // The bar's tokens (list-scroll, 2026-11-29): the thickness, the
+    // minimum length and the forgiveness ride the 4-grid; the radius
+    // caps at half the thickness so the pill never folds.
+    assert!(SCROLLBAR_THICK.is_multiple_of(4));
+    assert!(SCROLLBAR_MIN_LEN.is_multiple_of(4));
+    assert!(SCROLLBAR_FORGIVENESS.is_multiple_of(4));
+    assert!(SCROLLBAR_RADIUS <= SCROLLBAR_THICK / 2);
+    assert!(SCROLLBAR_MIN_LEN >= 2 * SCROLLBAR_RADIUS);
+    assert!(PAD_X >= SCROLLBAR_THICK);
     assert!(PAD_X.is_multiple_of(4));
     assert!(BORDER == 1);
     assert!(SELECT_INSET.is_multiple_of(4));
@@ -1425,6 +1462,13 @@ pub struct OverlayModel {
     /// tiles on the horizontal ones. Written once at open, through
     /// [`with_workspace`], and frozen with the session.
     pub workspace: String,
+    /// The tall card's scroll bar (list-scroll, 2026-11-29): present
+    /// exactly when the session's `scrollbar` flag is on and the
+    /// viewport truncates, never on the horizontal band. The renderer
+    /// paints its thumb; the pointer hit-tests it and a drag reads its
+    /// mapping. `None` on every pointerless card and every card that
+    /// fits, so the default card's paint is unchanged.
+    pub scrollbar: Option<Scrollbar>,
 }
 
 impl Default for OverlayModel {
@@ -1444,6 +1488,7 @@ impl Default for OverlayModel {
             hovered: None,
             caption: String::new(),
             workspace: String::new(),
+            scrollbar: None,
         }
     }
 }
@@ -1730,6 +1775,78 @@ pub struct Viewport {
     pub bottom: bool,
 }
 
+/// The tall card's scroll bar (list-scroll, 2026-11-29): where the track
+/// and thumb sit, in logical px, and the mapping a drag reads. Built by
+/// [`scrollbar_for`] exactly when the viewport truncates; `None` on
+/// every card without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Scrollbar {
+    /// The track's rectangle `(left, top, right, bottom)` in logical px:
+    /// the first row's top to the last row's bottom, the bar's column
+    /// inside the card's right padding.
+    pub track: (u32, u32, u32, u32),
+    /// The thumb's rectangle, same space: its length is the viewport's
+    /// content share of the list, floored at [`SCROLLBAR_MIN_LEN`]; its
+    /// top is the window's start over the track's travel.
+    pub thumb: (u32, u32, u32, u32),
+    /// The list's length in rows.
+    pub len: usize,
+    /// The window's content rows: the thumb's share of the track.
+    pub visible: usize,
+    /// The last legal window start, `len − slots`: the drag mapping's
+    /// upper end.
+    pub max_start: usize,
+}
+
+/// The tall card's bar over a `len`-row list whose window holds `slots`
+/// slots, `viewport` on the model and `profile` its rhythm: the track
+/// over the rows, the thumb's length and top, and the drag mapping.
+/// `None` when nothing is hidden (no `…` edge), so a list that fits
+/// paints no bar; the caller decides the session's flag. The track
+/// starts at the first row's top and ends at the last row's bottom, the
+/// offsets [`OverlayModel::row_at`] applies before a line is paid for
+/// (the query strip and label shift the bar with the rows).
+pub fn scrollbar_for(
+    width: u32,
+    viewport: Viewport,
+    len: usize,
+    profile: StyleProfile,
+) -> Option<Scrollbar> {
+    if !viewport.top && !viewport.bottom {
+        return None;
+    }
+    let slots = viewport.top as u32 + viewport.content as u32 + viewport.bottom as u32;
+    if slots == 0 || len == 0 || width < PAD_X + SCROLLBAR_THICK {
+        return None;
+    }
+    let rhythm = profile.rhythm;
+    let track_top = rhythm.pad_y;
+    let track_bottom = track_top + slots * (rhythm.row_h + rhythm.row_gap) - rhythm.row_gap;
+    // Centered in the card's right padding: inside `PAD_X`, clear of
+    // the hint band, which ends at `width − PAD_X`.
+    let left = width - PAD_X + PAD_X / 2 - SCROLLBAR_THICK / 2;
+    let right = left + SCROLLBAR_THICK;
+    let track_len = track_bottom - track_top;
+    // The thumb's length: the content's share of the list, floored so
+    // it stays a target.
+    let share = (track_len as u64 * viewport.content as u64) / len as u64;
+    let thumb_len = (share as u32).max(SCROLLBAR_MIN_LEN).min(track_len);
+    let max_start = len.saturating_sub(slots as usize);
+    let travel = track_len - thumb_len;
+    let thumb_top = if max_start == 0 {
+        track_top
+    } else {
+        track_top + (travel as u64 * viewport.start as u64 / max_start as u64) as u32
+    };
+    Some(Scrollbar {
+        track: (left, track_top, right, track_bottom),
+        thumb: (left, thumb_top, right, thumb_top + thumb_len),
+        len,
+        visible: viewport.content,
+        max_start,
+    })
+}
+
 /// The two inputs to the windowing rule, carried together into
 /// [`overlay_model`]: the session's `rows` budget (frozen at open from
 /// the setting), the card's resolved width floor (frozen at open, at
@@ -1750,6 +1867,11 @@ pub struct Windowing {
     /// Whether the card paints its Ctrl+N digits, the session's frozen
     /// `show_hint_numbers`: `false` drops the band the card reserves.
     pub hint_numbers: bool,
+    /// Whether a truncating card carries the scroll bar (list-scroll,
+    /// 2026-11-29), the session's frozen `scrollbar`: `false` paints no
+    /// bar and leaves a press at the right edge inert. The strip's
+    /// [`Banding`] has no twin: the horizontal card never carries one.
+    pub scrollbar: bool,
 }
 
 /// The horizontal band's windowing inputs, carried into
@@ -2104,6 +2226,7 @@ pub fn overlay_model_horizontal(
         query: None,
         hovered: None,
         caption,
+        scrollbar: None,
     })
 }
 
@@ -2370,6 +2493,7 @@ pub fn overlay_model_grouped_horizontal(
         query: None,
         hovered: None,
         caption,
+        scrollbar: None,
     })
 }
 
@@ -2551,6 +2675,14 @@ fn finish_model(
     let width = (chrome + band)
         .min(windowing.width_ceil.unwrap_or(u32::MAX))
         .max(windowing.width_floor.unwrap_or(0));
+    // The bar exists exactly when the session asks for it and the
+    // windowed card hides rows at either edge (list-scroll,
+    // 2026-11-29). Its geometry reads the settled width and the slots
+    // this rebuild drew.
+    let scrollbar = windowing
+        .scrollbar
+        .then(|| scrollbar_for(width, viewport, total, profile))
+        .flatten();
     Some(OverlayModel {
         workspace: String::new(),
         rows: windowed,
@@ -2568,6 +2700,7 @@ fn finish_model(
         // Vertical cards paint no caption; the field stays empty and
         // the horizontal-only paint never sees them.
         caption: String::new(),
+        scrollbar,
     })
 }
 
@@ -2607,6 +2740,7 @@ pub fn no_matches_model(
         width_ceil,
         prev: None,
         hint_numbers: true,
+        scrollbar: false,
     };
     let budget = title_budget(windowing, profile);
     let mut text = TextBackend::Bitmap;
@@ -2674,9 +2808,26 @@ fn strip_text(query: &str, cols: u32) -> String {
 /// math and the zero-query identity pin headlessly.
 pub fn with_query(mut model: OverlayModel, query: &str) -> OverlayModel {
     let cell = model.profile.text.cell();
-    model.height += strip_height_at(&Some(query.to_string()), model.profile.rhythm, cell);
+    let strip = strip_height_at(&Some(query.to_string()), model.profile.rhythm, cell);
+    model.height += strip;
+    // The strip is paid above the rows, so the bar rides down with
+    // them: the thumb always describes the rows it is drawn beside.
+    shift_scrollbar(&mut model, strip);
     model.query = Some(strip_text(query, model.profile.text.title_cols()));
     model
+}
+
+/// Moves the model's scroll bar down by `dy` logical px: the seam that
+/// pays for a line above the rows (the query strip, the workspace
+/// label) shifts the bar with them (list-scroll, 2026-11-29).
+fn shift_scrollbar(model: &mut OverlayModel, dy: u32) {
+    let Some(bar) = model.scrollbar.as_mut() else {
+        return;
+    };
+    bar.track.1 += dy;
+    bar.track.3 += dy;
+    bar.thumb.1 += dy;
+    bar.thumb.3 += dy;
 }
 
 /// The workspace label's line at one rhythm and text size: the label's
@@ -2712,7 +2863,11 @@ pub fn with_workspace(
         // caption's line untouched above.
         model.height += WS_LABEL_GAP + ws_label_cell_at(cell);
     } else {
-        model.height += ws_label_height_at(model.profile.rhythm, cell);
+        let label = ws_label_height_at(model.profile.rhythm, cell);
+        model.height += label;
+        // The label's line is paid above the rows too: the bar follows
+        // them (list-scroll, 2026-11-29).
+        shift_scrollbar(&mut model, label);
     }
     model
 }
@@ -4837,6 +4992,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers,
+                scrollbar: false,
             },
             TextBackend::Bitmap,
         )
@@ -4869,6 +5025,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             TextBackend::Bitmap,
         )
@@ -4900,6 +5057,7 @@ mod tests {
                 width_ceil,
                 prev: None,
                 hint_numbers,
+                scrollbar: false,
             },
             TextBackend::Bitmap,
         )
@@ -5181,6 +5339,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             profile,
             vec![band],
@@ -5227,6 +5386,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             profile,
             vec![band],
@@ -5406,6 +5566,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             TextBackend::Bitmap,
         )
@@ -5447,6 +5608,7 @@ mod tests {
                     width_ceil: None,
                     prev: None,
                     hint_numbers: true,
+                    scrollbar: false,
                 },
                 TextBackend::Bitmap,
             )
@@ -5483,6 +5645,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             TextBackend::Bitmap,
         )
@@ -5572,6 +5735,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             TextBackend::Bitmap,
         )
@@ -7759,6 +7923,7 @@ mod tests {
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         }
     }
 
@@ -8353,6 +8518,7 @@ mod tests {
                 width_ceil: None,
                 prev,
                 hint_numbers: true,
+                scrollbar: false,
             },
             TextBackend::Bitmap,
         )
@@ -8389,6 +8555,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers,
+                scrollbar: false,
             },
             TextBackend::Bitmap,
         )
@@ -8427,6 +8594,7 @@ mod tests {
                 width_ceil,
                 prev: None,
                 hint_numbers,
+                scrollbar: false,
             },
             TextBackend::Bitmap,
         )
@@ -8654,6 +8822,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             TextBackend::Bitmap,
         )
@@ -9373,6 +9542,7 @@ mod tests {
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         }
     }
 
@@ -10240,6 +10410,7 @@ mod tests {
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
 
@@ -10282,6 +10453,7 @@ mod tests {
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
         let glyph_x = (PAD_X + (ICON - GLYPH_W * GLYPH_SCALE) / 2) * 2;
@@ -10559,6 +10731,7 @@ mod tests {
                 query: None,
                 hovered: None,
                 caption: String::new(),
+                scrollbar: None,
             };
             let (canvas, stride) = rendered(&model, 2);
             // A probe column inside the band's horizontal extent, in the
@@ -10625,6 +10798,7 @@ mod tests {
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
         let muted = Palette::dark().muted;
@@ -10662,6 +10836,7 @@ mod tests {
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
         let muted = Palette::dark().muted;
@@ -10713,6 +10888,7 @@ mod tests {
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
         let muted = Palette::dark().muted;
@@ -10756,6 +10932,7 @@ mod tests {
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
 
@@ -10815,6 +10992,7 @@ mod tests {
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (w, h) = (model.width * 2, model.height * 2);
         let stride = w * 4;
@@ -12846,6 +13024,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             TextBackend::System {
                 system: &mut text,
@@ -12892,6 +13071,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             TextBackend::System {
                 system: &mut text,
@@ -12921,6 +13101,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             TextBackend::System {
                 system: &mut composer,
@@ -12997,6 +13178,7 @@ mod tests {
                 width_ceil: None,
                 prev: None,
                 hint_numbers: true,
+                scrollbar: false,
             },
             TextBackend::System {
                 system: &mut composer,
@@ -13082,5 +13264,206 @@ mod tests {
             }
         }
         assert!(inked > 10, "ink landed inside the edge ({inked} px)");
+    }
+
+    // --- the scroll bar (list-scroll) -------------------------------------
+
+    /// The window a drag names at `start` over a `len`-long list whose
+    /// card holds `slots` slots: the shape `visible_window` returns for
+    /// a selection it keeps content-visible there.
+    fn viewport_at(len: usize, slots: u32, start: usize) -> Viewport {
+        let slots = slots as usize;
+        let top = start > 0;
+        let bottom = start + slots < len;
+        Viewport {
+            start,
+            content: slots - top as usize - bottom as usize,
+            top,
+            bottom,
+        }
+    }
+
+    fn thumb_length(bar: Scrollbar) -> u32 {
+        bar.thumb.3 - bar.thumb.1
+    }
+
+    /// `len` addressable rows for `finish_model`, each one column wide.
+    fn bar_rows(len: usize) -> (Vec<RowModel>, Vec<u32>) {
+        let rows = (0..len)
+            .map(|index| RowModel {
+                handle: Some(Handle(index as u64)),
+                ..RowModel::default()
+            })
+            .collect();
+        (rows, vec![TEXT_W; len])
+    }
+
+    fn barred_model(len: usize, budget: usize, scrollbar: bool) -> Option<OverlayModel> {
+        let (rows, bands) = bar_rows(len);
+        finish_model(
+            rows,
+            0,
+            Windowing {
+                rows: budget,
+                width_floor: None,
+                width_ceil: None,
+                prev: None,
+                hint_numbers: true,
+                scrollbar,
+            },
+            StyleProfile::default(),
+            bands,
+        )
+    }
+
+    #[test]
+    fn the_bar_spans_the_rows_and_tracks_the_window() {
+        // Criterion 2: the track over the card's rows, the thumb's
+        // length the content's share of the list, its top the window's
+        // start over the travel.
+        let profile = StyleProfile::default();
+        let (width, len, slots) = (688u32, 20usize, 10u32);
+        let head = scrollbar_for(width, viewport_at(len, slots, 0), len, profile).expect("bar");
+        let (left, top, right, bottom) = head.track;
+        let track_len = bottom - top;
+        let rhythm = profile.rhythm;
+        assert_eq!(top, rhythm.pad_y, "the track starts at the first row");
+        assert_eq!(
+            bottom,
+            rhythm.pad_y + slots * (rhythm.row_h + rhythm.row_gap) - rhythm.row_gap,
+            "the track ends at the last row's bottom"
+        );
+        assert_eq!(
+            left,
+            width - PAD_X + PAD_X / 2 - SCROLLBAR_THICK / 2,
+            "the bar centers in the right padding"
+        );
+        assert_eq!(right - left, SCROLLBAR_THICK);
+        assert_eq!(head.len, len);
+        assert_eq!(head.visible, 9, "the head's content rows");
+        assert_eq!(head.max_start, 10);
+        assert_eq!(thumb_length(head), track_len * 9 / 20, "the content share");
+        assert_eq!(head.thumb.1, top, "the head's thumb sits flush on top");
+
+        let middle = scrollbar_for(width, viewport_at(len, slots, 5), len, profile).expect("bar");
+        let travel = track_len - thumb_length(middle);
+        assert_eq!(
+            middle.thumb.1,
+            top + travel * 5 / 10,
+            "the middle's thumb sits at its start over the travel"
+        );
+
+        let tail = scrollbar_for(width, viewport_at(len, slots, 10), len, profile).expect("bar");
+        assert_eq!(
+            tail.thumb.3, bottom,
+            "the last window's thumb bottom is the track's bottom"
+        );
+    }
+
+    #[test]
+    fn the_thumb_floors_at_its_minimum_length() {
+        let profile = StyleProfile::default();
+        let (width, len, slots) = (688u32, 400usize, 10u32);
+        let bar = scrollbar_for(width, viewport_at(len, slots, 0), len, profile).expect("bar");
+        assert_eq!(
+            thumb_length(bar),
+            SCROLLBAR_MIN_LEN,
+            "a sliver of a long list stays grabbable"
+        );
+        assert!(
+            (bar.track.3 - bar.track.1) * 9 / 400 < SCROLLBAR_MIN_LEN,
+            "the raw share genuinely falls below the floor"
+        );
+    }
+
+    #[test]
+    fn the_bar_exists_exactly_when_the_viewport_truncates() {
+        // Criterion 3: a truncated tall card with the flag on; not on a
+        // list that fits, not with the flag off, never on the strip.
+        let truncated = barred_model(20, 8, true).expect("model");
+        assert!(truncated.scrollbar.is_some(), "a long list carries the bar");
+        assert!(
+            barred_model(20, 8, false)
+                .expect("model")
+                .scrollbar
+                .is_none()
+        );
+        // 8 + 2 slack shows whole: nothing hidden, no bar.
+        let fits = barred_model(10, 8, true).expect("model");
+        assert!(
+            !fits.viewport.top && !fits.viewport.bottom,
+            "the fixture fits"
+        );
+        assert!(fits.scrollbar.is_none(), "a list that fits paints no bar");
+    }
+
+    #[test]
+    fn the_strip_never_carries_a_bar() {
+        let snap = snapshot(
+            (1..=20)
+                .map(|handle| {
+                    toplevel(
+                        handle,
+                        &format!("window {handle}"),
+                        &format!("app.{handle}"),
+                        &[1],
+                        switcher::State::default(),
+                        21 - handle,
+                    )
+                })
+                .collect(),
+            Some(1),
+        );
+        let model = overlay_model_horizontal(
+            &snap,
+            &snap.visible,
+            Handle(1),
+            Scope::All,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Banding {
+                tiles: 3,
+                width_floor: None,
+                width_ceil: None,
+                prev: None,
+                hint_numbers: true,
+            },
+            TextBackend::Bitmap,
+        )
+        .expect("band");
+        assert!(model.horizontal);
+        assert!(
+            model.viewport.bottom,
+            "the fixture's band truncates its tail"
+        );
+        assert!(model.scrollbar.is_none(), "the strip paints no bar");
+    }
+
+    #[test]
+    fn the_query_strip_and_the_label_shift_the_bar_with_the_rows() {
+        // The bar lives on the rows: every seam that pays for a line
+        // above them moves it by the same height, so the thumb never
+        // drifts off the window it describes.
+        let rhythm = StyleProfile::default().rhythm;
+        let base = barred_model(20, 8, true).expect("model");
+        let bar = base.scrollbar.expect("bar");
+
+        let queried = with_query(base.clone(), "fi");
+        let strip = strip_height_at(&Some("fi".to_owned()), rhythm, TEXT_W);
+        let shifted = queried.scrollbar.expect("bar");
+        assert_eq!(queried.height, base.height + strip);
+        assert_eq!(shifted.track.1, bar.track.1 + strip);
+        assert_eq!(shifted.track.3, bar.track.3 + strip);
+        assert_eq!(shifted.thumb.1, bar.thumb.1 + strip);
+        assert_eq!(shifted.thumb.3, bar.thumb.3 + strip);
+
+        let labelled = with_workspace(queried.clone(), "Workspace 2", &mut TextBackend::Bitmap, 2);
+        let label = ws_label_height_at(rhythm, TEXT_W);
+        let shifted = labelled.scrollbar.expect("bar");
+        assert_eq!(labelled.height, queried.height + label);
+        assert_eq!(shifted.track.1, bar.track.1 + strip + label);
+        assert_eq!(shifted.track.3, bar.track.3 + strip + label);
     }
 }
