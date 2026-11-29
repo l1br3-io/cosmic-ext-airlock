@@ -196,13 +196,13 @@ rather than widening the title band.
 ## Layout
 
 The card is a single column of at most `rows` windows (default 8,
-3–10; the `…` ellipsis rows ride on top of that budget). Content-sized
-by default; `width`/`min-width` set optional floors (`"100%"` spans
-the invoking output, a % or px count floors it), and the card grows to
-the larger of floor and content so a title never clips. The height
-budget fits 720 px (`CARD_FIT_PX`) — at Spacious density or large
-`font_size` the rows budget auto-clamps with one diagnostic; the fit
-is guaranteed by construction.
+3–10; the `…` ellipsis rows ride on top of that budget). It is at
+least 512 px wide on both presentations; `width`/`min-width` raise
+that floor (`"100%"` spans the invoking output, a % or px count sets
+the number), and the card grows to the larger of floor and content so
+a title never clips. The height budget fits 720 px (`CARD_FIT_PX`) —
+at Spacious density or large `font_size` the rows budget auto-clamps
+with one diagnostic; the fit is guaranteed by construction.
 
 Three presentations share one geometry:
 

@@ -156,9 +156,10 @@ outgrows the strip.
   address rows.
 
 The `columns` setting sizes it: two-thirds of the invoking output
-(`"auto"`, the default) or a pinned 3 to 12 tiles. Either way `width`
-and `min-width` can hold it at a floor — `"auto"` (the default,
-content-sized), `"100%"` for the whole output, or a pixel count. See
+(`"auto"`, the default) or a pinned 3 to 12 tiles. Either way the card
+is at least 512 px wide, and `width` and `min-width` raise that floor:
+`"auto"` (the default) adds no floor above it, `"100%"` spans the whole
+output, and a pixel count sets the number. See
 [settings.md](settings.md#layout) and [settings.md](settings.md#width).
 
 ## Workspace scoping

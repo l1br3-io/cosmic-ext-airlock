@@ -89,6 +89,11 @@ single-thread daemon against cosmic-launcher's ≈170 MB alt-tab process,
   set optional floors (`"auto"` keeps content sizing as the default,
   `"100%"` spans the invoking output, a % or px count sets a floor),
   superseding the same day's pin that the width never moves.
+  Re-decided 2026-11-29 (`width`): **the card carries a 512-px
+  structural floor**: the 2026-11-09 content sizing shrank a
+  short-titled card to about 200 px on a normal desktop, so the floor
+  now always applies on both presentations, `width`/`min-width` only
+  raise it, and `"auto"` means content sizing above it.
 - Card presentations (2026-11-09): the flat vertical MRU card is the
   default; `layout = "horizontal"` renders the same MRU list as an
   icon+title tile band (`columns` sizes it — `"auto"` fits

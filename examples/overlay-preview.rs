@@ -912,8 +912,8 @@ fn dots_row(hidden: usize) -> RowModel {
 
 /// A windowed long-list card composed the way the daemon composes it:
 /// `visible_window` over the selection, dots rows at truncated edges,
-/// width from the full list's widest title so the card never breathes
-/// while the window moves.
+/// width from the full list's widest title over the shared card floor,
+/// so the card never breathes while the window moves.
 fn windowed(
     count: usize,
     sel: usize,
@@ -952,12 +952,13 @@ fn windowed(
     OverlayModel {
         workspace: String::new(),
         rows,
-        width: 2 * ui::PAD_X
+        width: (2 * ui::PAD_X
             + ui::ICON
             + ui::ICON_GAP
             + cols * cell
             + ui::HINT_GAP
-            + ui::HINT_COLS * cell,
+            + ui::HINT_COLS * cell)
+            .max(ui::CARD_FLOOR_W),
         height: ui::card_height_rhythm(profile.rhythm, shown),
         viewport,
         profile,
@@ -980,8 +981,13 @@ fn sized_profile(mut model: OverlayModel, profile: ui::StyleProfile) -> OverlayM
         .unwrap_or(1);
     let count = model.rows.len() as u32;
     let cell = profile.text.cell();
-    model.width =
-        2 * ui::PAD_X + ui::ICON + ui::ICON_GAP + cols * cell + ui::HINT_GAP + ui::HINT_COLS * cell;
+    model.width = (2 * ui::PAD_X
+        + ui::ICON
+        + ui::ICON_GAP
+        + cols * cell
+        + ui::HINT_GAP
+        + ui::HINT_COLS * cell)
+        .max(ui::CARD_FLOOR_W);
     model.height = ui::card_height_rhythm(profile.rhythm, count);
     model.profile = profile;
     model
@@ -1487,10 +1493,10 @@ fn scenarios(
         ui::Palette::custom(0x00_2A_1E_30, 0x00_E8_E6_E0),
         DARK_SIDE_ACCENT,
     ));
-    // The width floor (`width`/`min-width`): a short content card
-    // widened by the floor — rows stay left-aligned, the hint band
-    // re-anchors to the wider right edge — judged beside its
-    // content-sized twin above.
+    // A raised width floor (`width`/`min-width`): a short card widened
+    // past the structural minimum — rows stay left-aligned, the hint
+    // band re-anchors to the wider right edge — judged beside the
+    // default minimum card above.
     let mut floored = sized(OverlayModel {
         workspace: String::new(),
         rows: vec![
@@ -1507,7 +1513,8 @@ fn scenarios(
     sheet
 }
 
-/// Width/height from the widest title, mirroring `overlay_model` — hint
+/// Width/height from the widest title over the shared card floor,
+/// mirroring `overlay_model` under the daemon's resolved floor; hint
 /// band included (number-select rev 2).
 fn sized(mut model: OverlayModel) -> OverlayModel {
     let cols = model
@@ -1517,12 +1524,13 @@ fn sized(mut model: OverlayModel) -> OverlayModel {
         .max()
         .unwrap_or(1);
     let count = model.rows.len() as u32;
-    model.width = 2 * ui::PAD_X
+    model.width = (2 * ui::PAD_X
         + ui::ICON
         + ui::ICON_GAP
         + cols * ui::TEXT_W
         + ui::HINT_GAP
-        + ui::HINT_COLS * ui::TEXT_W;
+        + ui::HINT_COLS * ui::TEXT_W)
+        .max(ui::CARD_FLOOR_W);
     model.height = 2 * ui::PAD_Y + count * ui::ROW_H + (count - 1) * ui::ROW_GAP;
     model
 }
@@ -1572,7 +1580,8 @@ fn entry_row(title: &str, icon: Option<Rc<IconBitmap>>, selected: bool, n: usize
 
 /// Composes one grouped card, sized the way `overlay_model_grouped`
 /// sizes it: the title budget carries the child's indent pixels and the
-/// parent's caret columns beside the titles themselves.
+/// parent's caret columns beside the titles themselves, over the shared
+/// card floor.
 fn tree_card(rows: Vec<RowModel>, selected: usize) -> OverlayModel {
     let shown = rows.len() as u32;
     let mut model = OverlayModel {
@@ -1591,8 +1600,13 @@ fn tree_card(rows: Vec<RowModel>, selected: usize) -> OverlayModel {
         })
         .max()
         .unwrap_or(ui::TEXT_W);
-    model.width =
-        2 * ui::PAD_X + ui::ICON + ui::ICON_GAP + band + ui::HINT_GAP + ui::HINT_COLS * ui::TEXT_W;
+    model.width = (2 * ui::PAD_X
+        + ui::ICON
+        + ui::ICON_GAP
+        + band
+        + ui::HINT_GAP
+        + ui::HINT_COLS * ui::TEXT_W)
+        .max(ui::CARD_FLOOR_W);
     model.height = ui::card_height(shown);
     model
 }

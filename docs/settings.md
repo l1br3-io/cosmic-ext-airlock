@@ -43,8 +43,8 @@ theme = "auto"         # match the desktop's dark/light mode (the default)
 rows = 8               # windows the card keeps in view (the default)
 layout = "vertical"    # the tall card; "horizontal" lays it out as a band of tiles
 # columns = "auto"     # the band's tile budget; or a whole number 3–12 (the default: "auto")
-# width = "auto"       # the card's width floor; "100%" fills the screen, or a pixel count (the default: "auto")
-# min-width = "auto"   # the card's never-below width; same values as width (the default: "auto")
+# width = "auto"       # no floor above the 512 px card minimum; "100%" or a pixel count raises it
+# min-width = "auto"   # the same floor; same values as width
 grouping = false       # the flat list (the default); true groups it by app
 # show_workspace = false # label the card with the workspace you pressed on (the default: false)
 # show_minimized = false # list parked (minimized) windows too, after the live ones (the default: false)
@@ -303,21 +303,24 @@ the session like it — a pinned value live-applies on the next press.
 
 ## Width
 
-`width` and `min-width` set a floor under the card's width — with the
-same values and the same meaning, on both the vertical card and the
-horizontal band:
+Every card is at least 512 logical px wide, on both the vertical card
+and the horizontal band (or as wide as the output, when the output is
+narrower), so a short title never shrinks it to a strip. `width` and
+`min-width` raise that floor; they take the same values and mean the
+same on both presentations:
 
-- **`"auto"`** (the default) — the card sizes from its content: the
-  widest title row on the vertical card, the tile shape on the band.
-  An unset key is `"auto"`.
+- **`"auto"`** (the default) — no floor above the minimum: the card
+  still sizes from its content, the widest title row on the vertical
+  card and the tile shape on the band. An unset key is `"auto"`.
 - **`"100%"`** — the whole invoking output's logical width. A
   percentage from `"1%"` to `"100%"` is a share of that width.
 - **A whole number** — that many logical pixels.
 
-The card grows to the larger of the two keys and its content: a value
-below what the card needs changes nothing, so a title never clips. A
-pixel count past the invoking output clamps back to the output — the
-card stays whole on the screen — and the daemon log names the clamp.
+The card grows to the largest of the minimum, the two keys, and its
+content: a value below what the card needs changes nothing, so a title
+never clips. A pixel count past the invoking output clamps back to the
+output — the card stays whole on the screen — and the daemon log names
+the clamp.
 
 On the horizontal band, `columns` still counts tiles: a widened card
 keeps its tiles left-aligned with air on the right, exactly as the
@@ -591,9 +594,10 @@ A bad config never breaks switching:
   `index = 2` picks the second workspace of that monitor's own list
 - Set `width = "100%"`; the next Alt+Tab's card spans the output's
   logical width, its rows or tiles left-aligned inside it. Set
-  `width = 400` on a card that needs more and the card stays as wide
-  as its content — the floor never clips. A pixel count past the
-  output clamps to it and the daemon log names the clamp
+  `width = 400` and the card keeps its 512 px minimum: a configured
+  floor never clips and never shrinks the card below the minimum. A
+  pixel count past the output clamps to it and the daemon log names
+  the clamp
 - Set `layout = "vertical"`; the next Alt+Tab is the tall card again,
   unchanged — and `grouping = true` renders the grouped card, vertical
   whatever `layout` says

@@ -172,8 +172,9 @@ pub struct Switch {
     /// at open (a pixel count past the output clamps back to it, one
     /// diagnostic) and written onto the freshly built session right
     /// after `session_step` opens it; frozen with everything else.
-    /// `None` sizes the card from content. Both layouts read it, and it
-    /// only ever widens, never past the output, never below content.
+    /// Never below [`crate::ui::CARD_FLOOR_W`] and never past the
+    /// output, so a short title cannot shrink the card to its ink.
+    /// `None` only on the session as constructed, before that write.
     width_floor: Option<u32>,
     /// The card's monitor's render scale, frozen at open with the
     /// width floor. The monitor is named once, at open, from the surface
@@ -2381,11 +2382,11 @@ fn step_and_show(
             scale = session.render_scale_for(chosen.as_ref());
             // The card's width floor resolves beside it, once (the pair
             // collapsing to one floor is `card_width_floor`'s, below).
-            width_floor = card_width_floor(
+            width_floor = Some(card_width_floor(
                 settings.settings.width,
                 settings.settings.min_width,
                 output_width,
-            );
+            ));
             if rows < configured_rows {
                 eprintln!(
                     "airlock daemon: {density:?} density at {} px text: rows {configured_rows} clamps to {rows} to keep the card inside {} px; the setting keeps its value",
@@ -2480,16 +2481,16 @@ fn step_and_show(
 
 /// The session's card width floor: the `width`/`min-width` pair
 /// resolved against the chosen monitor's logical width, a pixel count
-/// past the output clamped back to it, one diagnostic naming the key;
-/// a percentage is parser-guaranteed 100 at most, and the pair
-/// collapsing to the wider floor. `None` (both `auto`) sizes the card
-/// from content. The floor only ever widens: the builders keep their
-/// own content floors beneath it.
+/// past the output clamped back to it, one diagnostic naming the key,
+/// the pair collapsing to the wider floor, then the structural
+/// [`crate::ui::CARD_FLOOR_W`] folded in and clamped to the output.
+/// The floor only ever widens: the builders keep their own content
+/// widths above it.
 fn card_width_floor(
     width: crate::ui::WidthSetting,
     min_width: crate::ui::WidthSetting,
     output_width: u32,
-) -> Option<u32> {
+) -> u32 {
     let resolve = |key: &str, setting: crate::ui::WidthSetting| {
         crate::ui::resolved_width(setting, output_width).map(|px| {
             if px > output_width {
@@ -2502,7 +2503,13 @@ fn card_width_floor(
             }
         })
     };
-    resolve("width", width).max(resolve("min-width", min_width))
+    let configured = resolve("width", width).max(resolve("min-width", min_width));
+    // A configured floor below the structural minimum is a no-op; the
+    // final clamp keeps the card whole on an output narrower than it.
+    configured
+        .unwrap_or(0)
+        .max(crate::ui::CARD_FLOOR_W)
+        .min(output_width)
 }
 
 /// The session's text decision, resolved once at open: the zero-fonts
@@ -9142,40 +9149,54 @@ mod tests {
     }
 
     #[test]
-    fn card_width_floor_resolves_the_pair_and_caps_at_the_output() {
-        use crate::ui::WidthSetting;
-        // Both auto: the content-sized card, no floor at all.
+    fn card_width_floor_resolves_the_pair_caps_at_the_output_and_holds_the_card_floor() {
+        use crate::ui::{CARD_FLOOR_W, WidthSetting};
+        // Both auto: the structural floor, not content sizing.
         assert_eq!(
             card_width_floor(WidthSetting::Auto, WidthSetting::Auto, 1920),
-            None
+            CARD_FLOOR_W
+        );
+        // A configured floor below the structural one is a no-op.
+        assert_eq!(
+            card_width_floor(
+                WidthSetting::Px(CARD_FLOOR_W - 100),
+                WidthSetting::Auto,
+                1920
+            ),
+            CARD_FLOOR_W
         );
         // A percentage is the output's share; a pixel count is verbatim.
         assert_eq!(
             card_width_floor(WidthSetting::Percent(100), WidthSetting::Auto, 1920),
-            Some(1920)
+            1920
         );
         assert_eq!(
             card_width_floor(WidthSetting::Auto, WidthSetting::Px(640), 1920),
-            Some(640)
+            640
         );
         // The pair collapses to the wider floor, whichever key carries it.
         assert_eq!(
             card_width_floor(WidthSetting::Percent(50), WidthSetting::Px(800), 1920),
-            Some(960)
+            960
         );
         assert_eq!(
             card_width_floor(WidthSetting::Px(800), WidthSetting::Percent(50), 1920),
-            Some(960)
+            960
         );
         // A pixel count past the output rides back down to it.
         assert_eq!(
             card_width_floor(WidthSetting::Px(9999), WidthSetting::Auto, 1366),
-            Some(1366)
+            1366
         );
         // A percentage is parser-guaranteed 100 at most, so never capped.
         assert_eq!(
             card_width_floor(WidthSetting::Percent(100), WidthSetting::Percent(100), 1366),
-            Some(1366)
+            1366
+        );
+        // An output narrower than the structural floor keeps the card whole.
+        assert_eq!(
+            card_width_floor(WidthSetting::Auto, WidthSetting::Auto, 400),
+            400
         );
     }
 

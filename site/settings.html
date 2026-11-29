@@ -55,8 +55,8 @@ theme = "auto"         # match the desktop's dark/light mode (the default)
 rows = 8               # windows the card keeps in view (the default)
 layout = "vertical"    # the tall card; "horizontal" lays it out as tiles
 # columns = "auto"     # the band's tile budget; or a whole number 3–12
-# width = "auto"       # the card's width floor; "100%" fills the screen, or a pixel count
-# min-width = "auto"   # the card's never-below width; same values as width
+# width = "auto"       # no floor above the 512 px card minimum; "100%" or a pixel count raises it
+# min-width = "auto"   # the same floor; same values as width
 grouping = false       # the flat list (the default); true groups it by app
 # show_workspace = false # label the card with the workspace you pressed on (the default: false)
 
@@ -82,7 +82,7 @@ isolated = false       # Alt+Tab here cycles all windows, MRU</code></pre>
           <tr><td><code>rows</code></td><td>windows the card keeps in view, 3–10, default 8; <code>…</code> rows ride on top</td></tr>
           <tr><td><code>layout</code></td><td><code>"vertical"</code> (default) or <code>"horizontal"</code>, the band of icon-only tiles</td></tr>
           <tr><td><code>columns</code></td><td>the band's tiles: <code>"auto"</code> (two-thirds of the output) or 3–12</td></tr>
-          <tr><td><code>width</code> / <code>min-width</code></td><td>width floor on either card: <code>"auto"</code>, <code>"1%"</code>–<code>"100%"</code>, or a pixel count</td></tr>
+          <tr><td><code>width</code> / <code>min-width</code></td><td>a floor above the card's 512 px minimum: <code>"auto"</code>, <code>"1%"</code>–<code>"100%"</code>, or a pixel count</td></tr>
           <tr><td><code>grouping</code></td><td><code>true</code> groups the list by app (see <a href="#grouping">Grouping</a>)</td></tr>
           <tr><td><code>show_workspace</code></td><td><code>true</code> labels the card with the workspace you pressed on</td></tr>
           <tr><td><code>[[workspace]]</code></td><td>one <code>name</code> or <code>index</code> plus optional <code>isolated</code> (see <a href="#referencing-workspaces">below</a>)</td></tr>
