@@ -98,6 +98,13 @@ pub struct Settings {
     /// drops the band it reserved for them. Missing key = `true`, so
     /// the no-config card is unchanged.
     pub show_hint_numbers: bool,
+    /// Whether the tall card paints the draggable bar on a long list
+    /// (list-scroll, 2026-11-29): a thumb along the card's right edge
+    /// while the viewport truncates, dragged to move the window. The
+    /// `…` rows, `rows`, the keyboard walk, and the wheel are unchanged
+    /// either way; `false` paints no bar and leaves a press there inert.
+    /// Missing key = `true`, so the no-config card gains the bar.
+    pub scrollbar: bool,
     /// Which way the card lays its list out; missing key =
     /// [`LayoutSetting::Vertical`], the card, so the no-config
     /// card is unchanged.
@@ -162,6 +169,7 @@ impl Default for Settings {
             show_workspace: false,
             show_minimized: false,
             show_hint_numbers: true,
+            scrollbar: true,
             layout: LayoutSetting::Vertical,
             columns: ColumnsSetting::Auto,
             width: WidthSetting::Auto,
@@ -315,6 +323,12 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
             problem: "`show_hint_numbers` must be a boolean",
         })?,
     };
+    let scrollbar = match root.get("scrollbar") {
+        None => true,
+        Some(value) => value.as_bool().ok_or(SettingsError::InvalidFile {
+            problem: "`scrollbar` must be a boolean",
+        })?,
+    };
     let layout = match root.get("layout") {
         None => LayoutSetting::Vertical,
         Some(value) => match value.as_str() {
@@ -460,6 +474,7 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
             show_workspace,
             show_minimized,
             show_hint_numbers,
+            scrollbar,
             layout,
             columns,
             width,
@@ -490,6 +505,7 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
         show_workspace,
         show_minimized,
         show_hint_numbers,
+        scrollbar,
         layout,
         columns,
         width,
@@ -900,6 +916,7 @@ isolated = false
                 show_workspace: false,
                 show_minimized: false,
                 show_hint_numbers: true,
+                scrollbar: true,
                 layout: LayoutSetting::Vertical,
                 columns: ColumnsSetting::Auto,
                 width: WidthSetting::Auto,
@@ -1608,6 +1625,65 @@ isolated = false
         let config = b"theme = \"light\"\nrows = 6\nshow_hint_numbers = false\n\n[[workspace]]\nname = \"code\"\n";
         let settings = Settings::parse(config).expect("valid config");
         assert!(!settings.show_hint_numbers);
+        assert_eq!(settings.theme, ThemeSetting::Light);
+        assert_eq!(settings.rows, 6);
+        assert_eq!(settings.workspaces.len(), 1);
+    }
+
+    // --- The scrollbar key (list-scroll L1) -------------------------------
+
+    #[test]
+    fn parse_reads_the_scrollbar_key() {
+        for (config, shown) in [
+            (&b"scrollbar = true\n"[..], true),
+            (b"scrollbar = false\n", false),
+        ] {
+            let settings = Settings::parse(config).expect("valid scrollbar value");
+            assert_eq!(
+                settings.scrollbar,
+                shown,
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_without_a_scrollbar_key_defaults_to_true() {
+        // An empty file and a rules-only file alike: no key, the bar
+        // paints on a long list, so the no-config card is unchanged.
+        assert!(Settings::parse(b"").expect("empty").scrollbar);
+        let rules_only = Settings::parse(b"[[workspace]]\nname = \"a\"\n").expect("valid");
+        assert!(rules_only.scrollbar);
+        assert!(Settings::default().scrollbar);
+    }
+
+    #[test]
+    fn parse_rejects_a_non_boolean_scrollbar() {
+        // `scrollbar = 1` and `scrollbar = "yes"` both name the key in
+        // one diagnostic; the whole file fails, so last-good settings
+        // hold.
+        for config in [&b"scrollbar = 1\n"[..], b"scrollbar = \"yes\"\n"] {
+            let error = Settings::parse(config).expect_err("non-boolean scrollbar");
+            assert_eq!(
+                error,
+                SettingsError::InvalidFile {
+                    problem: "`scrollbar` must be a boolean"
+                },
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_coexists_scrollbar_with_the_other_keys() {
+        // The rules path builds its own `Settings` literal: the parsed
+        // value must ride it, not the default.
+        let config =
+            b"theme = \"light\"\nrows = 6\nscrollbar = false\n\n[[workspace]]\nname = \"code\"\n";
+        let settings = Settings::parse(config).expect("valid config");
+        assert!(!settings.scrollbar);
         assert_eq!(settings.theme, ThemeSetting::Light);
         assert_eq!(settings.rows, 6);
         assert_eq!(settings.workspaces.len(), 1);
@@ -2579,6 +2655,7 @@ isolated = false
                 show_workspace: false,
                 show_minimized: false,
                 show_hint_numbers: true,
+                scrollbar: true,
                 layout: LayoutSetting::Vertical,
                 columns: ColumnsSetting::Auto,
                 width: WidthSetting::Auto,
