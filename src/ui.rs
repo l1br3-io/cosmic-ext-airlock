@@ -2116,10 +2116,6 @@ fn window_slots(len: usize, rows: usize) -> usize {
 /// `visible_window(len, new_sel, rows, Some(new_viewport)) ==
 /// new_viewport` for every returned pair, because the clamped
 /// selection's interval of legal starts contains `start`.
-// The daemon's drag path (`drag_to`) consumes it; the rule lands and
-// pins before its caller, the unconsumed-API precedent: an `allow`, not
-// an `expect`, until the first caller arrives.
-#[allow(dead_code)]
 pub fn dragged_window(
     len: usize,
     sel: usize,
