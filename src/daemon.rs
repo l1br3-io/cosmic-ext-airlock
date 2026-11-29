@@ -16,6 +16,7 @@ use crate::switcher::{
 };
 use crate::ui::{Gesture, GestureInput, GestureOutput, PointerHover, PointerInput};
 use crate::wayland;
+use crate::workspace_mode::WorkspaceMode;
 
 /// How long after the last activity the serve loop keeps polling fast.
 const ACTIVITY_WINDOW: Duration = Duration::from_millis(250);
@@ -1577,11 +1578,11 @@ struct WindowDomain {
 /// monitor.
 fn window_domain(
     snapshot: &Snapshot,
-    mode: crate::workspace_mode::WorkspaceMode,
+    mode: WorkspaceMode,
     display: Option<OutputId>,
     listing: Listing,
 ) -> WindowDomain {
-    let narrows = mode == crate::workspace_mode::WorkspaceMode::OutputBound
+    let narrows = mode == WorkspaceMode::OutputBound
         && listing.scope == Scope::CurrentWorkspace
         && display.is_some();
     if !narrows {
