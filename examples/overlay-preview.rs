@@ -626,6 +626,7 @@ fn combined_scenarios(
             viewport,
             profile: ui::StyleProfile::default(),
             horizontal: true,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption,
@@ -806,6 +807,7 @@ fn horizontal_scenarios(
             viewport,
             profile: ui::StyleProfile::default(),
             horizontal: true,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption,
@@ -963,6 +965,7 @@ fn windowed(
         viewport,
         profile,
         horizontal: false,
+        hint_numbers: true,
         // The vertical card paints no caption.
         caption: String::new(),
         query: None,

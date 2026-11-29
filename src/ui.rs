@@ -1355,7 +1355,7 @@ pub struct RowModel {
 /// What the overlay should draw: the window's rows plus the logical
 /// pixel size the surface should have (the renderer multiplies by the
 /// render scale for device pixels).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayModel {
     pub rows: Vec<RowModel>,
     pub width: u32,
@@ -1375,6 +1375,13 @@ pub struct OverlayModel {
     /// it back; hit-testing always addresses the geometry the user
     /// saw (the `profile` contract, one axis over).
     pub horizontal: bool,
+    /// Whether this card paints its Ctrl+N numbers (hint-toggle,
+    /// 2026-11-29): the tall card's right-edge digits and the strip's
+    /// tile badges. `false` drops the tall card's reserved band and
+    /// skips the digit paints; the rows keep their [`RowHint`]s, so
+    /// every chord still addresses the entry it addresses. The builders
+    /// write the session's frozen value here.
+    pub hint_numbers: bool,
     /// The type-to-filter query this card is narrowed by (`type-filter`):
     /// `None` on every unfiltered card, so the strip and its height
     /// exist exactly while a query stands and zero-query cards stay
@@ -1407,6 +1414,27 @@ pub struct OverlayModel {
     /// tiles on the horizontal ones. Written once at open, through
     /// [`with_workspace`], and frozen with the session.
     pub workspace: String,
+}
+
+impl Default for OverlayModel {
+    /// The default card shows its numbers. Written by hand rather than
+    /// derived: a derived `Default` would give the flag `false` and turn
+    /// every `..Default::default()` literal into a hidden card.
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            width: 0,
+            height: 0,
+            viewport: Viewport::default(),
+            profile: StyleProfile::default(),
+            horizontal: false,
+            hint_numbers: true,
+            query: None,
+            hovered: None,
+            caption: String::new(),
+            workspace: String::new(),
+        }
+    }
 }
 
 impl OverlayModel {
@@ -1696,12 +1724,16 @@ pub struct Viewport {
 /// the setting), the card's resolved width floor (frozen at open, at
 /// least [`CARD_FLOOR_W`] in a live session; `None` sizes from content
 /// for synthetic callers), and the window the previous rebuild
-/// computed, `None` at open.
+/// computed, `None` at open. The session's hint-number decision rides
+/// beside them (hint-toggle, 2026-11-29).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Windowing {
     pub rows: usize,
     pub width_floor: Option<u32>,
     pub prev: Option<Viewport>,
+    /// Whether the card paints its Ctrl+N digits, the session's frozen
+    /// `show_hint_numbers`: `false` drops the band the card reserves.
+    pub hint_numbers: bool,
 }
 
 /// The horizontal band's windowing inputs, carried into
@@ -1710,12 +1742,31 @@ pub struct Windowing {
 /// output's logical width), the card's resolved width floor (frozen at
 /// open beside it; `None` sizes from the tile shape, a live session
 /// never passes it), and the window the previous rebuild computed,
-/// `None` at open.
+/// `None` at open. The session's hint-number decision rides beside
+/// them (hint-toggle, 2026-11-29).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Banding {
     pub tiles: usize,
     pub width_floor: Option<u32>,
     pub prev: Option<Viewport>,
+    /// Whether the tiles paint their Ctrl+N badges, the session's
+    /// frozen `show_hint_numbers`. The tiles keep their size, pitch and
+    /// zones whatever it says.
+    pub hint_numbers: bool,
+}
+
+/// The width the tall card reserves for its Ctrl+N digits
+/// (hint-toggle, 2026-11-29): [`HINT_GAP`] plus the digit's
+/// [`HINT_COLS`] columns at `cell`, or nothing while the numbers are
+/// hidden. The one source of the band's width: the builders' card width
+/// and the renderer's title edge both call it, so the edge the card
+/// reserves is the edge the title stops at.
+const fn hint_band_width(shown: bool, cell: u32) -> u32 {
+    if shown {
+        HINT_GAP + HINT_COLS * cell
+    } else {
+        0
+    }
 }
 
 /// Resolves one card-width key against the invoking output's logical
@@ -1998,6 +2049,7 @@ pub fn overlay_model_horizontal(
         viewport: band,
         profile,
         horizontal: true,
+        hint_numbers: banding.hint_numbers,
         query: None,
         hovered: None,
         caption,
@@ -2253,6 +2305,7 @@ pub fn overlay_model_grouped_horizontal(
         viewport: window,
         profile,
         horizontal: true,
+        hint_numbers: banding.hint_numbers,
         query: None,
         hovered: None,
         caption,
@@ -2410,10 +2463,13 @@ fn finish_model(
     // [`CARD_FLOOR_W`]); the floor only widens, so the ceiling caps the
     // title's ink, never the card; rows stay left-aligned and the hint
     // band right-anchors to the wider edge, the band's floored-width
-    // behavior on end.
+    // behavior on end. With the numbers hidden the band is not reserved
+    // at all (hint-toggle, 2026-11-29): the card narrows by it and the
+    // title keeps its ceiling.
     let cell = profile.text.cell();
-    let width = (2 * PAD_X + ICON + ICON_GAP + band + HINT_GAP + HINT_COLS * cell)
-        .max(windowing.width_floor.unwrap_or(0));
+    let width =
+        (2 * PAD_X + ICON + ICON_GAP + band + hint_band_width(windowing.hint_numbers, cell))
+            .max(windowing.width_floor.unwrap_or(0));
     Some(OverlayModel {
         workspace: String::new(),
         rows: windowed,
@@ -2425,6 +2481,7 @@ fn finish_model(
         viewport,
         profile,
         horizontal: false,
+        hint_numbers: windowing.hint_numbers,
         query: None,
         hovered: None,
         // Vertical cards paint no caption; the field stays empty and
@@ -2479,6 +2536,9 @@ pub fn no_matches_model(
             rows: DEFAULT_ROWS,
             width_floor,
             prev: None,
+            // Built without a session's decision: the verdict card
+            // keeps its band.
+            hint_numbers: true,
         },
         profile,
         vec![band],
@@ -2839,7 +2899,7 @@ pub fn render(
     let strip = strip_height_at(&model.query, rhythm, cell);
     if let Some(query) = &model.query {
         let strip_y = rhythm.pad_y + label_line + STRIP_PAD_Y;
-        let title_edge = lw.saturating_sub(PAD_X + HINT_GAP + HINT_COLS * cell);
+        let title_edge = lw.saturating_sub(PAD_X + hint_band_width(model.hint_numbers, cell));
         let title_x = PAD_X + ICON + ICON_GAP;
         let text_end = match &mut text {
             TextBackend::Bitmap => {
@@ -3090,15 +3150,16 @@ pub fn render(
             paint_close_badge(canvas, stride, scale, cell_x, cell_y, ICON, palette);
         }
         // Title: vertically centered against the row, stopping at the
-        // title band's right edge; the hint's territory is its own, so
-        // even a max-cols title can never touch a hint (the model sizes
-        // for the band; the edge guard is the defense in depth). The
-        // match also fixes the row's text line for the hint below: on
-        // Bitmap that is the TEXT_H cell's top y, on System the shaped
-        // run's baseline (each backend's own anchor) and `title_end`
-        // is where the title's ink stopped (the caret's clearing
-        // measures from it).
-        let title_edge = lw.saturating_sub(PAD_X + HINT_GAP + HINT_COLS * cell);
+        // title band's right edge: the hint band's while the numbers
+        // show, the card's own padding while they are hidden. The
+        // hint's territory is its own, so even a max-cols title can
+        // never touch a hint (the model sizes for the band; the edge
+        // guard is the defense in depth). The match also fixes the
+        // row's text line for the hint below: on Bitmap that is the
+        // TEXT_H cell's top y, on System the shaped run's baseline
+        // (each backend's own anchor) and `title_end` is where the
+        // title's ink stopped (the caret's clearing measures from it).
+        let title_edge = lw.saturating_sub(PAD_X + hint_band_width(model.hint_numbers, cell));
         let title_x = cell_x + ICON + ICON_GAP;
         let (text_line_y, title_end) = match &mut text {
             TextBackend::Bitmap => {
@@ -3182,14 +3243,18 @@ pub fn render(
             }
         }
         // Hint: the row's own number digit, right-aligned in the band
-        // the card always reserves and vertically centered on the
-        // titles' own line (`text_line_y`: the Bitmap cell top, the
-        // System baseline). Rows past nine paint nothing; every
-        // displayed hint is a wired key (the model's [`RowHint`] is
-        // that truth's single source, paired with `key_input`). The
-        // digit stays put under pointer presence: the × lives on the
-        // icon now, in its own corner, and never takes the band.
-        if let Some(label) = row.hint.map(RowHint::digit) {
+        // the card reserves while the numbers show (the model's flag;
+        // a hidden model keeps its rows' chords and paints none of
+        // them) and vertically centered on the titles' own line
+        // (`text_line_y`: the Bitmap cell top, the System baseline).
+        // Rows past nine paint nothing; every displayed hint is a wired
+        // key (the model's [`RowHint`] is that truth's single source,
+        // paired with `key_input`). The digit stays put under pointer
+        // presence: the × lives on the icon now, in its own corner, and
+        // never takes the band.
+        if model.hint_numbers
+            && let Some(label) = row.hint.map(RowHint::digit)
+        {
             let band_right = lw.saturating_sub(PAD_X);
             match &mut text {
                 TextBackend::Bitmap => {
@@ -4659,7 +4724,14 @@ mod tests {
         crate::icons::Cache::with_entries(Vec::new(), Box::new(|_name, _size| None))
     }
 
-    fn build(snap: &Snapshot, selected: Handle, scope: Scope) -> Option<OverlayModel> {
+    /// [`build`] at one hint-number decision (hint-toggle N2): the tall
+    /// card with its band reserved (`true`, the default card) or dropped.
+    fn build_at_hints(
+        snap: &Snapshot,
+        selected: Handle,
+        scope: Scope,
+        hint_numbers: bool,
+    ) -> Option<OverlayModel> {
         overlay_model(
             snap,
             &snap.visible,
@@ -4673,9 +4745,14 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers,
             },
             TextBackend::Bitmap,
         )
+    }
+
+    fn build(snap: &Snapshot, selected: Handle, scope: Scope) -> Option<OverlayModel> {
+        build_at_hints(snap, selected, scope, true)
     }
 
     /// [`build`] with the session's width floor carried (`width` /
@@ -4699,6 +4776,7 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -4968,6 +5046,7 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             profile,
             vec![band],
@@ -5004,6 +5083,7 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             profile,
             vec![band],
@@ -5181,6 +5261,7 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -5220,6 +5301,7 @@ mod tests {
                     rows: DEFAULT_ROWS,
                     width_floor: None,
                     prev: None,
+                    hint_numbers: true,
                 },
                 TextBackend::Bitmap,
             )
@@ -5254,6 +5336,7 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -5341,6 +5424,7 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -5845,6 +5929,287 @@ mod tests {
             tall.width, model.width,
             "the band never varies with row count"
         );
+    }
+
+    // --- Hidden hint numbers (hint-toggle N2) -----------------------------
+
+    #[test]
+    fn hint_band_width_is_the_gap_and_the_digit_or_nothing() {
+        // The band the tall card reserves: the gap plus the digit's own
+        // columns at the session's cell. Hidden, it reserves nothing.
+        for cell in [8, TEXT_W, 24] {
+            assert_eq!(hint_band_width(true, cell), HINT_GAP + HINT_COLS * cell);
+            assert_eq!(hint_band_width(false, cell), 0, "hidden at {cell} px");
+        }
+    }
+
+    #[test]
+    fn the_default_model_shows_its_hint_numbers() {
+        // `Default` is written by hand for this: a derived one would give
+        // the bool `false` and turn every `..Default::default()` literal
+        // into a hidden card.
+        assert!(OverlayModel::default().hint_numbers);
+    }
+
+    #[test]
+    fn a_hidden_hint_band_narrows_the_flat_card_by_the_band() {
+        // The same list with the numbers shown and hidden: the card loses
+        // exactly the band, a short title and a long one alike.
+        for (title, columns) in [("A", 1), ("WWWWWWW", 7)] {
+            let snap = snapshot(
+                vec![toplevel(
+                    1,
+                    title,
+                    "app.a",
+                    &[1],
+                    switcher::State::ACTIVATED,
+                    2,
+                )],
+                Some(1),
+            );
+            let shown = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, true)
+                .expect("eligible windows exist");
+            let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+                .expect("eligible windows exist");
+            assert!(shown.hint_numbers);
+            assert!(!hidden.hint_numbers);
+            assert_eq!(
+                shown.width,
+                2 * PAD_X + ICON + ICON_GAP + columns * TEXT_W + HINT_GAP + HINT_COLS * TEXT_W,
+                "{title:?}: the shown card"
+            );
+            assert_eq!(
+                hidden.width,
+                2 * PAD_X + ICON + ICON_GAP + columns * TEXT_W,
+                "{title:?}: the hidden card drops the band and nothing else"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hidden_hint_band_narrows_the_grouped_card_by_the_band() {
+        // The tree's own extras (the child's indent, the parent's caret
+        // terrace) stay in the budget; only the band goes.
+        let snap = grouped_snap();
+        let shown =
+            build_grouped_at_hints(&snap, 0, &["app.a"], true).expect("eligible windows exist");
+        let hidden =
+            build_grouped_at_hints(&snap, 0, &["app.a"], false).expect("eligible windows exist");
+        let chrome = 2 * PAD_X + ICON + ICON_GAP;
+        let tree_band = (5 * TEXT_W + CHEVRON_COLS * TEXT_W).max(7 * TEXT_W + TREE_INDENT);
+        assert_eq!(
+            shown.width,
+            chrome + HINT_GAP + HINT_COLS * TEXT_W + tree_band
+        );
+        assert_eq!(hidden.width, chrome + tree_band);
+    }
+
+    #[test]
+    fn a_ceiling_title_elides_at_the_same_column_without_the_band() {
+        // Titles keep their TITLE_BAND_PX ceiling: the card narrows by
+        // the band and the title never grows into it. The composed title
+        // is the same string both ways, so the ellipsis lands in the same
+        // column, and it paints there: the hidden card's title edge is
+        // its right padding, not a band.
+        let long = "W".repeat(MAX_COLS as usize + 5);
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                &long,
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                1,
+            )],
+            Some(1),
+        );
+        let shown = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, true)
+            .expect("eligible windows exist");
+        let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+            .expect("eligible windows exist");
+        assert_eq!(
+            shown.rows[0].title.chars().count() as u32,
+            MAX_COLS,
+            "the title stops at the column ceiling"
+        );
+        assert!(shown.rows[0].title.ends_with('…'));
+        assert_eq!(hidden.rows[0].title, shown.rows[0].title);
+        assert_eq!(shown.width - hidden.width, HINT_GAP + HINT_COLS * TEXT_W);
+
+        let ellipsis_x = (PAD_X + ICON + ICON_GAP + (MAX_COLS - 1) * TEXT_W) * 2;
+        let text_top = (PAD_Y + (ROW_H - TEXT_H) / 2) * 2;
+        let paints_text = |canvas: &[u8], stride: u32, x: u32| {
+            (text_top..text_top + TEXT_H * 2)
+                .any(|y| (x..x + TEXT_W * 2).any(|x| pixel(canvas, stride, x, y) == COLOR_TEXT))
+        };
+        for model in [&shown, &hidden] {
+            let (canvas, stride) = rendered(model, 2);
+            assert!(
+                paints_text(&canvas, stride, ellipsis_x),
+                "width {}: the ceiling column still paints",
+                model.width
+            );
+        }
+        // The shown twin still paints its digit beside the title.
+        let (canvas, stride) = rendered(&shown, 2);
+        assert!(
+            hint_band_points(0, shown.width)
+                .any(|(x, y)| pixel(&canvas, stride, x, y) == Palette::dark().muted),
+            "no hint beside the max-cols title"
+        );
+    }
+
+    #[test]
+    fn the_query_strip_runs_to_the_hidden_cards_own_edge() {
+        // The strip's clip guard is the titles' edge. On a hidden card
+        // that is the card's right padding: a long query paints every
+        // column that fits up to it and stops there. A card that still
+        // held a band back would stop the query two columns earlier.
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                "Front",
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                2,
+            )],
+            Some(1),
+        );
+        let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+            .expect("eligible windows exist");
+        let queried = with_query(hidden, &"W".repeat(MAX_COLS as usize + 5));
+        // The hidden card is its chrome plus the title's five columns;
+        // the strip holds the ellipsis and four more inside the padding.
+        assert_eq!(queried.width, 2 * PAD_X + ICON + ICON_GAP + 5 * TEXT_W);
+        let (canvas, stride) = rendered(&queried, 2);
+        let strip_top = (PAD_Y + STRIP_PAD_Y) * 2;
+        let title_x = PAD_X + ICON + ICON_GAP;
+        let block = TEXT_W * 2 / GLYPH_W;
+        let last_inside = (title_x + 4 * TEXT_W) * 2 + 6 * block;
+        let first_outside = (title_x + 5 * TEXT_W) * 2;
+        assert_eq!(
+            pixel(&canvas, stride, last_inside, strip_top),
+            COLOR_TEXT,
+            "the last column inside the card paints"
+        );
+        for y in strip_top..strip_top + TEXT_H * 2 {
+            assert_eq!(
+                pixel(&canvas, stride, first_outside, y),
+                COLOR_BACKGROUND,
+                "the right padding stays clear at y {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_paints_no_digit_on_a_hidden_model() {
+        // The rows still carry their chords (the input map reads them);
+        // only the paint is skipped: the hidden card paints exactly what
+        // the same rows paint with their chords cleared, while the shown
+        // twin paints a digit in the same cells.
+        let snap = snapshot(
+            vec![
+                toplevel(1, "Front", "app.a", &[1], switcher::State::ACTIVATED, 3),
+                toplevel(2, "Second", "app.b", &[1], switcher::State::default(), 2),
+                toplevel(3, "Third", "app.c", &[1], switcher::State::default(), 1),
+            ],
+            Some(1),
+        );
+        let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+            .expect("eligible windows exist");
+        let hints: Vec<Option<RowHint>> = hidden.rows.iter().map(|row| row.hint).collect();
+        assert_eq!(
+            hints,
+            vec![
+                Some(RowHint::Ctrl(1)),
+                Some(RowHint::Ctrl(2)),
+                Some(RowHint::Ctrl(3))
+            ],
+            "the model keeps every chord"
+        );
+        let mut bare = hidden.clone();
+        for row in &mut bare.rows {
+            row.hint = None;
+        }
+        assert_eq!(
+            rendered(&hidden, 2),
+            rendered(&bare, 2),
+            "a hidden card paints exactly what its rows paint without chords"
+        );
+        let shown = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, true)
+            .expect("eligible windows exist");
+        let (canvas, stride) = rendered(&shown, 2);
+        let muted = Palette::dark().muted;
+        for row in 0..shown.rows.len() {
+            assert!(
+                hint_band_points(row, shown.width)
+                    .any(|(x, y)| pixel(&canvas, stride, x, y) == muted),
+                "row {row}: the shown twin paints its digit"
+            );
+        }
+    }
+
+    #[test]
+    fn render_paints_no_digit_on_a_hidden_grouped_model() {
+        // A parent, its two children and two leaves: the parent and the
+        // leaves keep their chords on the model, the children never had
+        // one, and no row paints a digit.
+        let snap = grouped_snap();
+        let hidden =
+            build_grouped_at_hints(&snap, 1, &["app.a"], false).expect("eligible windows exist");
+        let hints: Vec<Option<RowHint>> = hidden.rows.iter().map(|row| row.hint).collect();
+        assert_eq!(
+            hints,
+            vec![
+                Some(RowHint::Ctrl(1)),
+                None,
+                None,
+                Some(RowHint::Ctrl(2)),
+                Some(RowHint::Ctrl(3))
+            ],
+            "the tree keeps the chords it carries today"
+        );
+        let mut bare = hidden.clone();
+        for row in &mut bare.rows {
+            row.hint = None;
+        }
+        assert_eq!(
+            rendered(&hidden, 2),
+            rendered(&bare, 2),
+            "a hidden card paints exactly what its rows paint without chords"
+        );
+        let shown =
+            build_grouped_at_hints(&snap, 1, &["app.a"], true).expect("eligible windows exist");
+        let (canvas, stride) = rendered(&shown, 2);
+        let muted = Palette::dark().muted;
+        for row in [0, 3, 4] {
+            assert!(
+                hint_band_points(row, shown.width)
+                    .any(|(x, y)| pixel(&canvas, stride, x, y) == muted),
+                "row {row}: the shown twin paints its digit"
+            );
+        }
+    }
+
+    #[test]
+    fn with_query_keeps_a_hidden_model_hidden() {
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                "Front",
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                2,
+            )],
+            Some(1),
+        );
+        let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+            .expect("eligible windows exist");
+        let queried = with_query(hidden, "fr");
+        assert!(!queried.hint_numbers);
+        assert_eq!(queried.width, 2 * PAD_X + ICON + ICON_GAP + 5 * TEXT_W);
     }
 
     #[test]
@@ -6485,6 +6850,7 @@ mod tests {
                 tiles,
                 width_floor: None,
                 prev,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -6589,6 +6955,7 @@ mod tests {
                 tiles: 4,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -6712,6 +7079,7 @@ mod tests {
                     tiles: 3,
                     width_floor: floor,
                     prev: None,
+                    hint_numbers: true,
                 },
                 TextBackend::Bitmap,
             )
@@ -7018,6 +7386,7 @@ mod tests {
             viewport: Viewport::default(),
             profile: StyleProfile::default(),
             horizontal: true,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
@@ -7118,6 +7487,7 @@ mod tests {
                 tiles: 2,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::System {
                 system: &mut composer,
@@ -7480,16 +7850,19 @@ mod tests {
                 rows,
                 width_floor: None,
                 prev,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
     }
 
-    /// Like [`build`], grouped: the app tree over the same snapshot,
-    /// collapsed by default: `expanded` names the apps standing open,
-    /// `selected` the selected *tree row* (the daemon selects rows, not
-    /// handles, in this mode).
-    fn build_grouped(snap: &Snapshot, selected: usize, expanded: &[&str]) -> Option<OverlayModel> {
+    /// [`build_grouped`] at one hint-number decision (hint-toggle N2).
+    fn build_grouped_at_hints(
+        snap: &Snapshot,
+        selected: usize,
+        expanded: &[&str],
+        hint_numbers: bool,
+    ) -> Option<OverlayModel> {
         let tree = crate::switcher::Grouping::new(
             &snap.toplevels,
             &snap.workspaces,
@@ -7512,9 +7885,18 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers,
             },
             TextBackend::Bitmap,
         )
+    }
+
+    /// Like [`build`], grouped: the app tree over the same snapshot,
+    /// collapsed by default: `expanded` names the apps standing open,
+    /// `selected` the selected *tree row* (the daemon selects rows, not
+    /// handles, in this mode).
+    fn build_grouped(snap: &Snapshot, selected: usize, expanded: &[&str]) -> Option<OverlayModel> {
+        build_grouped_at_hints(snap, selected, expanded, true)
     }
 
     // --- Grouped model ----------------------------------------------------
@@ -7729,6 +8111,7 @@ mod tests {
                 rows: 3,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -8444,6 +8827,7 @@ mod tests {
             viewport: visible_window(rows, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
@@ -9310,6 +9694,7 @@ mod tests {
             viewport: visible_window(1, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
@@ -9351,6 +9736,7 @@ mod tests {
             viewport: visible_window(1, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
@@ -9627,6 +10013,7 @@ mod tests {
                 viewport: visible_window(5, 0, DEFAULT_ROWS, None),
                 profile: StyleProfile::default(),
                 horizontal: false,
+                hint_numbers: true,
                 query: None,
                 hovered: None,
                 caption: String::new(),
@@ -9692,6 +10079,7 @@ mod tests {
             viewport: visible_window(12, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
@@ -9728,6 +10116,7 @@ mod tests {
             viewport: visible_window(1, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
@@ -9778,6 +10167,7 @@ mod tests {
             viewport: visible_window(2, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
@@ -9820,6 +10210,7 @@ mod tests {
             viewport: visible_window(1, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
@@ -9878,6 +10269,7 @@ mod tests {
             viewport: visible_window(10, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
@@ -11172,6 +11564,7 @@ mod tests {
                 tiles,
                 width_floor,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -11257,6 +11650,7 @@ mod tests {
                 tiles: 4,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -11714,6 +12108,7 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::System {
                 system: &mut text,
@@ -11758,6 +12153,7 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::System {
                 system: &mut text,
@@ -11785,6 +12181,7 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::System {
                 system: &mut composer,
@@ -11859,6 +12256,7 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::System {
                 system: &mut composer,

@@ -1012,6 +1012,7 @@ mod tests {
                 rows: ui::DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             ui::TextBackend::Bitmap,
         )
@@ -1036,6 +1037,7 @@ mod tests {
                 rows: ui::DEFAULT_ROWS,
                 width_floor: None,
                 prev: None,
+                hint_numbers: true,
             },
             ui::TextBackend::Bitmap,
         )

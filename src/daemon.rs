@@ -2629,6 +2629,7 @@ fn show_selection(
             rows: current.rows,
             width_floor: current.width_floor,
             prev: current.viewport,
+            hint_numbers: current.show_hint_numbers,
         };
         // The frozen decision builds what the frozen decision paints:
         // compose and render share one backend for the session's life.
@@ -2683,6 +2684,7 @@ fn show_selection(
                                 tiles: current.tiles,
                                 width_floor: current.width_floor,
                                 prev: current.viewport,
+                                hint_numbers: current.show_hint_numbers,
                             },
                             crate::ui::text_backend(&text, session.text_system()),
                         )
@@ -2731,6 +2733,7 @@ fn show_selection(
                     tiles: current.tiles,
                     width_floor: current.width_floor,
                     prev: current.viewport,
+                    hint_numbers: current.show_hint_numbers,
                 },
                 crate::ui::text_backend(&text, session.text_system()),
             );
@@ -2778,6 +2781,7 @@ fn show_selection(
                                 tiles: current.tiles,
                                 width_floor: current.width_floor,
                                 prev: current.viewport,
+                                hint_numbers: current.show_hint_numbers,
                             },
                             crate::ui::text_backend(&text, session.text_system()),
                         )
