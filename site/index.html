@@ -167,11 +167,12 @@
           <code>layout = "horizontal"</code> lays the same list out as a
           wide strip of icon-only tiles under one caption naming what
           release would activate</li>
-          <li><strong>Card sizing</strong> — a long list never grows the
-          card (<code>rows</code> stay in view, 8 by default,
-          <code>…</code> marking the truncated edges); <code>columns</code>
-          and <code>width</code>/<code>min-width</code> fit the strip to
-          the screen</li>
+          <li><strong>Card sizing</strong> — every card is at least
+          512 px wide, so a short title never shrinks it to a strip; a
+          long list never grows it (<code>rows</code> stay in view, 8 by
+          default, <code>…</code> marking the truncated edges);
+          <code>columns</code> and <code>width</code>/<code>min-width</code>
+          fit the strip to the screen</li>
           <li><strong>Fonts</strong> — titles render in the desktop's
           interface font, accents, CJK and emoji included, at 12 logical px
           by default; <code>font</code> and <code>font_size</code>

@@ -22,12 +22,13 @@
 # columns = "auto"      # the horizontal band's tile budget: "auto" (fit
                         # the screen) or a whole number 3–12; the vertical
                         # card ignores it
-# width = "auto"        # the card's width floor: "auto" (content-sized),
-                        # a percentage like "100%" (1–100), or a pixel
-                        # count (1 at least). A floor below the content
-                        # changes nothing — a title never clips; a pixel
-                        # count past the screen clamps to it.
-# min-width = "auto"    # the never-below width, same values as `width`;
+# width = "auto"        # a floor above the card's 512 px minimum:
+                        # "auto" (no floor above it), a percentage like
+                        # "100%" (1–100), or a pixel count (1 at least).
+                        # A floor below the card's width changes nothing
+                        # — a title never clips; a pixel count past the
+                        # screen clamps to it.
+# min-width = "auto"    # the same floor, same values as `width`;
                         # the two collapse to the wider floor
 
 # --- The list ---------------------------------------------------------

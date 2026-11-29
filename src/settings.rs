@@ -100,8 +100,9 @@ pub struct Settings {
     /// `layout = "horizontal"` only; the vertical card ignores it.
     pub columns: ColumnsSetting,
     /// The card's width floor; missing key = [`WidthSetting::Auto`]:
-    /// the content-sized card. Both layouts read it; a floor below the
-    /// card's content width does nothing (nothing ever clips) and the
+    /// no configured floor (the card still carries the structural
+    /// [`crate::ui::CARD_FLOOR_W`]). Both layouts read it; a floor
+    /// below the card's width does nothing (nothing ever clips) and the
     /// daemon clamps one past the invoking output.
     pub width: WidthSetting,
     /// The card's never-below width; same syntax as [`Self::width`],
@@ -2010,8 +2011,9 @@ isolated = false
 
     #[test]
     fn parse_without_width_keys_defaults_to_auto() {
-        // An empty file and a rules-only file alike: no width keys, the
-        // content-sized card: the no-config card is unchanged.
+        // An empty file and a rules-only file alike: no width keys, no
+        // configured floor; the structural floor is geometry, not a
+        // setting.
         assert_eq!(
             Settings::parse(b"").expect("empty").width,
             WidthSetting::Auto

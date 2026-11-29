@@ -391,14 +391,27 @@ pub const fn band_width(slots: u32) -> u32 {
         CAPTION_FLOOR_W
     }
 }
+/// The width floor both card presentations carry, logical px: below it
+/// the card reads as a strip rather than a card. Re-decided 2026-11-29
+/// (the owner's eye on the installed default): the vertical card had
+/// been content-sized since 2026-11-09, so a short title shrank it to
+/// about 200 px; the floor is structural now and always on, and
+/// `width`/`min-width` only raise it. The number is the band's caption
+/// floor adopted as the one shared minimum: at the default 12-px cell
+/// the title band holds 33 columns, enough for the realistic titles,
+/// and a long title still widens the card to the [`MAX_COLS`] band
+/// past it. The daemon resolves the floor against the invoking output
+/// and clamps it there, so a narrow output keeps the card whole.
+pub const CARD_FLOOR_W: u32 = 512;
 /// The width floor every horizontal card carries, logical px, the
 /// caption's guarantee: the spec's ≥ 40-bitmap-column sizing target at
 /// the ~512 working estimate, on the 8-grid (glance-tiles G1,
 /// 2026-11-09). At the floor the caption's ink budget (width minus
 /// the card's horizontal padding) is 464 px ≈ 38 bitmap columns; the
 /// 528 that buys the full 40 is the G4 sheet's call, judged beside a
-/// floored three-tile card's air.
-pub const CAPTION_FLOOR_W: u32 = 512;
+/// floored three-tile card's air. It is [`CARD_FLOOR_W`] by decision
+/// since 2026-11-29, so the two presentations share one minimum.
+pub const CAPTION_FLOOR_W: u32 = CARD_FLOOR_W;
 /// The workspace label's size step below the resolved text cell
 /// (workspace-label W2, 2026-11-09; 2 → 4 by the owner's −20 % call,
 /// 2026-11-10, 10 → 8 at the default 12-px text): the name reads
@@ -1022,9 +1035,10 @@ pub enum ColumnsSetting {
     Pinned(usize),
 }
 
-/// One card-width key's answer. `Auto` (the default) keeps the
-/// content-sized card: the widest title row on the vertical card, the
-/// tile shape on the band; `Px(n)` floors the card at n logical px;
+/// One card-width key's answer. `Auto` (the default) adds no floor:
+/// the card still sizes from content (the widest title row on the
+/// vertical card, the tile shape on the band) above the structural
+/// [`CARD_FLOOR_W`]; `Px(n)` floors the card at n logical px;
 /// `Percent(n)` at n % of the invoking output's logical width (`"100%"`
 /// the whole output), the percentage parser-guaranteed ≤ 100. Parsed by
 /// `settings` from the `width`/`min-width` keys; both layouts read them,
@@ -1032,7 +1046,8 @@ pub enum ColumnsSetting {
 /// widens, so nothing clips mid-gesture.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WidthSetting {
-    /// The content-sized card (default).
+    /// No configured floor (default): content sizing above
+    /// [`CARD_FLOOR_W`].
     #[default]
     Auto,
     /// A fixed width floor, logical px.
@@ -1105,6 +1120,8 @@ const _: () = {
     assert!(TILE_CELL_H == tile_cell_h_at(TEXT_H));
     assert!(TILE_CELL_H == TEXT_H + TILE_PARENT_GAP + TILE_ICON + PIP_GAP + PIP_SIDE);
     assert!(band_card_height() == 168);
+    // Both presentations carry the one width floor (2026-11-29).
+    assert!(CAPTION_FLOOR_W == CARD_FLOOR_W);
     assert!(band_strip_top() == TILE_PAD_Y + TEXT_H + CAPTION_GAP);
     assert!(band_icon_top() == band_strip_top() + TEXT_H + TILE_PARENT_GAP);
     assert!(TEXT_H == GLYPH_H * FONT_SCALE_NUM / FONT_SCALE_DEN);
@@ -1676,9 +1693,10 @@ pub struct Viewport {
 
 /// The two inputs to the windowing rule, carried together into
 /// [`overlay_model`]: the session's `rows` budget (frozen at open from
-/// the setting), the card's resolved width floor (frozen at open from
-/// the `width`/`min-width` settings; `None` sizes from content), and
-/// the window the previous rebuild computed, `None` at open.
+/// the setting), the card's resolved width floor (frozen at open, at
+/// least [`CARD_FLOOR_W`] in a live session; `None` sizes from content
+/// for synthetic callers), and the window the previous rebuild
+/// computed, `None` at open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Windowing {
     pub rows: usize,
@@ -1690,8 +1708,9 @@ pub struct Windowing {
 /// [`overlay_model_horizontal`]: the session's resolved tile budget
 /// (frozen at open from the `columns` setting and the invoking
 /// output's logical width), the card's resolved width floor (frozen at
-/// open beside it; `None` sizes from the tile shape), and the window
-/// the previous rebuild computed, `None` at open.
+/// open beside it; `None` sizes from the tile shape, a live session
+/// never passes it), and the window the previous rebuild computed,
+/// `None` at open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Banding {
     pub tiles: usize,
@@ -1700,7 +1719,8 @@ pub struct Banding {
 }
 
 /// Resolves one card-width key against the invoking output's logical
-/// width: `Auto` stays `None` (the content-sized card), `Px(n)` is `n`
+/// width: `Auto` stays `None` (no configured floor; the daemon's
+/// structural [`CARD_FLOOR_W`] still applies), `Px(n)` is `n`
 /// verbatim, `Percent(n)` is `output × n / 100` (whole logical px,
 /// parser-guaranteed ≤ 100 so never past the output). Like
 /// [`resolved_tiles`]: read once at map and frozen for the session.
@@ -1948,10 +1968,11 @@ pub fn overlay_model_horizontal(
     }
     // The card is the tile grid: wide-short, the `…` tile inside the
     // slots (the spec's "card width = N × tile pitch"), floored at the
-    // caption's guarantee and (when the session carries one) the
-    // `width`/`min-width` floor; the floor only widens, the tiles stay
-    // left-aligned in the air it buys. The caption names the selected
-    // window: the commit target of a flat band is always a window.
+    // caption's guarantee and the session's resolved floor (a live
+    // session always carries at least [`CARD_FLOOR_W`]); the floor only
+    // widens, the tiles stay left-aligned in the air it buys. The caption
+    // names the selected window: the commit target of a flat band is
+    // always a window.
     let width = band_width(slots as u32).max(banding.width_floor.unwrap_or(0));
     let caption = compose_caption_at(
         rows.iter()
@@ -2378,11 +2399,12 @@ fn finish_model(
     // The title band's width is the widest row's own measure, columns ×
     // TEXT_W on the Bitmap floor, measured ink on System, under the same
     // ceiling: the band never exceeds MAX_COLS × TEXT_W (the compile-time
-    // pin above its formula). The card adds its chrome and, when the
-    // session carries one, the `width`/`min-width` floor; the floor only
-    // widens, so the ceiling caps the title's ink, never the card; rows
-    // stay left-aligned and the hint band right-anchors to the wider
-    // edge, the band's floored-width behavior on end.
+    // pin above its formula). The card adds its chrome and the session's
+    // resolved floor (a live session always carries at least
+    // [`CARD_FLOOR_W`]); the floor only widens, so the ceiling caps the
+    // title's ink, never the card; rows stay left-aligned and the hint
+    // band right-anchors to the wider edge, the band's floored-width
+    // behavior on end.
     let cell = profile.text.cell();
     let width = (2 * PAD_X + ICON + ICON_GAP + band + HINT_GAP + HINT_COLS * cell)
         .max(windowing.width_floor.unwrap_or(0));
@@ -5456,6 +5478,19 @@ mod tests {
         )
         .expect("eligible windows exist");
         assert_eq!(over.width, content + 96, "the floor above widens");
+        // The shipped structural floor reaches a caller that passes it,
+        // which is what the serve loop does on every open.
+        let shipped = build_floored(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            Some(CARD_FLOOR_W),
+        )
+        .expect("eligible windows exist");
+        assert_eq!(
+            shipped.width, CARD_FLOOR_W,
+            "the structural floor widens a short card to the shared minimum"
+        );
     }
 
     #[test]
