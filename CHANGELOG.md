@@ -14,13 +14,23 @@ observe, not internal mechanics.
 
 ### Fixed
 
-- **Multi-monitor: Alt+Tab lists every display's windows.** COSMIC marks
-  one workspace active per output (and one per output set when
-  workspaces span displays), but Airlock kept only one of them and
-  listed that workspace's windows alone, so windows on the other
-  display were missing from the card. The switcher now offers the
-  windows of every workspace a display is currently showing, and
-  `airlock list` names all of them.
+- **Under "Displays have separate workspaces", Alt+Tab lists only the
+  display's windows.** With COSMIC's per-display workspaces, a gesture
+  on one monitor used to offer the other monitor's apps too. It now
+  lists the windows of the workspaces that monitor is showing, sticky
+  windows where they sit, and leaves the other display alone. The
+  all-windows key (Alt+Esc) and `isolated = false` rules still list
+  everything, and under "Workspaces span displays" nothing changes. The
+  daemon log names the resolved scope: `windows: this display` or
+  `windows: all displays`.
+- **Multi-monitor: the right workspaces list on each display.** COSMIC
+  keeps one active workspace per output (or per output set when
+  workspaces span displays), but Airlock kept only one of them, so
+  windows went missing from the card. Under "Workspaces span displays"
+  the card now lists every visible workspace's windows; under "Displays
+  have separate workspaces" it lists the workspaces shown on the
+  display it opened on, so each display offers its own apps.
+  `airlock list` names all of them either way.
 - **Multi-monitor: the card opens on the display you are using.** It
   used to always open on the first output, and its size and density were
   read from that output too. The card now opens on the display the

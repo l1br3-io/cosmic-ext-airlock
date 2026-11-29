@@ -48,15 +48,27 @@
   and windows on each, so you can check what Airlock sees. The daemon
   log carries one `overlay on …` line per gesture, in one of three
   forms:
-  - `overlay on DP-1 (enter)` — the compositor named the monitor the
-    card was placed on, and the card opened there.
-  - `overlay on output 1 (fallback: no enter within 50 ms)` — the
-    compositor did not name a monitor in time, so the first monitor was
-    used. Repeated fallbacks on a multi-monitor desktop are worth
-    reporting.
-  - `overlay on unknown monitor (fallback: no outputs)` — no monitor
-    reported itself, so the card kept the 1080p width and the render
-    floor's density.
+  - `overlay on DP-1 (enter), windows: this display` — the compositor
+    named the monitor the card was placed on, and the card opened there.
+  - `overlay on output 1 (fallback: no enter within 50 ms), windows: this display`
+    — the compositor did not name a monitor in time, so the first
+    monitor was used. Repeated fallbacks on a multi-monitor desktop are
+    worth reporting.
+  - `overlay on unknown monitor (fallback: no outputs), windows: all displays`
+    — no monitor reported itself, so the card kept the 1080p width and
+    the render floor's density.
+  The last word names the window scope: `windows: this display` when the
+  list follows the monitor the gesture started on (COSMIC's "Displays
+  have separate workspaces"), `windows: all displays` when it spans the
+  visible workspaces. See the next entry if the wrong one appears.
+- **The card lists the other display's windows, or hides windows it
+  should show.** Under "Displays have separate workspaces" the card
+  lists only the workspaces the monitor you pressed on is showing;
+  under "Workspaces span displays" it lists both displays' visible
+  workspaces. Check Settings → Desktop → Workspaces, then the `windows:`
+  word on the daemon's `overlay on …` line: `this display` for the first
+  mode, `all displays` for the second. The **Alt+Esc** family and
+  `isolated = false` rules always list every window, whatever the mode.
 
 Every release build goes through the
 [hardware verification checklist](hardware-checklist.md); if something

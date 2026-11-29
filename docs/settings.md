@@ -1,8 +1,10 @@
 # Settings
 
-By default, Airlock seals Alt+Tab to the current workspace, meaning
-every workspace a display is currently showing, so a multi-monitor
-desktop lists both screens' windows. A config file
+By default, Airlock seals Alt+Tab to the current workspace. Under
+COSMIC's "Workspaces span displays" that is every workspace either
+display is showing, so both screens' windows list. Under "Displays have
+separate workspaces" the list follows the monitor the gesture started
+on, so each screen lists its own windows. A config file
 can opt individual workspaces out: there the switcher lists every
 non-minimized window across **all** workspaces — parked windows join
 after the live ones with `show_minimized = true` — most-recently-used
@@ -412,9 +414,11 @@ numeric default) or that has no name gets the synthesized **"# Workspace
 N"** — the digits, or the 1-based position within that monitor's own
 workspace list, the same position `index` rules count, so the label and
 the config name the same workspace the same way; the `#` mark is the one
-glyph every text face paints. The line sits at the top left of a vertical
-card and the bottom center of a horizontal one. A long name truncates
-with `…`; the label never widens the card.
+glyph every text face paints. The window list follows the same monitor
+under "Displays have separate workspaces", so the label names the
+workspace whose windows you are choosing between. The line sits at the
+top left of a vertical card and the bottom center of a horizontal one.
+A long name truncates with `…`; the label never widens the card.
 
 The label answers one question at a glance — *which workspace is this
 card anchored to* — which matters most where `isolated = false` makes

@@ -482,6 +482,20 @@ the presses below exercise the installed binary.
       apply with the pointer on either monitor
 - [ ] `index = 2` targets the second workspace of the monitor under the
       pointer, not the second workspace counted across both monitors
+- [ ] Under "Displays have separate workspaces", Alt+Tab on each monitor
+      lists only that monitor's windows: with one window open on each
+      monitor, the card offers the window on the monitor you pressed on,
+      not both
+- [ ] Under the same setting, a sticky window lists only on the monitor
+      it sits on, and a window straddling both lists on both
+- [ ] Under the same setting, the daemon log says
+      `windows: this display` on every gesture
+- [ ] Switch COSMIC to "Workspaces span displays": both displays'
+      visible workspaces list again, the log says `windows: all displays`,
+      and the label, `index` rules and numbers still follow the pointer's
+      monitor
+- [ ] Under "Displays have separate workspaces", the Alt+Esc family and
+      an `isolated = false` rule still list every window on both displays
 
 ## 4. Takeover and restore
 

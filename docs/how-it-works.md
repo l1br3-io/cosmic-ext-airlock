@@ -164,17 +164,20 @@ content-sized), `"100%"` for the whole output, or a pixel count. See
 ## Workspace scoping
 
 Only windows whose workspace set includes a workspace that is currently
-shown on a display are listed. COSMIC keeps one active workspace per
-output (or per output set when workspaces span displays), so on a
-multi-monitor desktop the switcher lists both displays' visible windows,
-and nothing from a workspace no display is showing. Sticky windows
-appear everywhere, minimized windows nowhere
+shown on a display are listed, and which workspaces count depends on
+COSMIC's monitor setting. Under **Workspaces span displays** one
+workspace spans both monitors, so the switcher lists every visible
+workspace's windows. Under **Displays have separate workspaces** each
+monitor has its own workspace, so the card lists the windows of the
+workspaces shown on the monitor it opened on: Alt+Tab on one display no
+longer offers the other display's apps. Sticky windows appear on every
+workspace of the monitor they sit on, minimized windows nowhere
 unless `show_minimized = true` lists them after the live ones
 ([settings](settings.md#show-minimized)), and a window parked on
 another workspace can never be focused through plain Alt+Tab. The
 isolation is per-workspace configurable: a workspace can opt into the
-global switcher through a config file, and the **Alt+Esc** family
-below reaches every window for one press whatever the rules say. See
+global switcher through a config file, and both that and the **Alt+Esc**
+family below list every window whatever the monitor setting says. See
 [settings.md](settings.md).
 
 The workspace *rules* and the label follow the monitor under the pointer
@@ -182,7 +185,8 @@ instead: a `[[workspace]]` entry and `show_workspace` resolve against the
 workspace that monitor is showing, and both `index` positions and the
 label's synthesized number count within that monitor's own workspace
 list, so a second monitor's copies never shift them. The listed windows
-are still every visible workspace's, as above.
+follow the same monitor, so the rules, the label and the numbers always
+describe the list you see.
 
 ## The extra keys
 
