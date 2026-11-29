@@ -2680,7 +2680,7 @@ fn show_selection(
         let windowing = crate::ui::Windowing {
             rows: current.rows,
             width_floor: current.width_floor,
-            width_ceil: None,
+            width_ceil: current.width_ceil,
             prev: current.viewport,
             hint_numbers: current.show_hint_numbers,
         };
@@ -2698,6 +2698,7 @@ fn show_selection(
                     &current.query,
                     current.profile,
                     current.width_floor,
+                    current.width_ceil,
                 );
             }
             let matched = filtered.handles().to_vec();
@@ -2736,7 +2737,7 @@ fn show_selection(
                             crate::ui::Banding {
                                 tiles: current.tiles,
                                 width_floor: current.width_floor,
-                                width_ceil: None,
+                                width_ceil: current.width_ceil,
                                 prev: current.viewport,
                                 hint_numbers: current.show_hint_numbers,
                             },
@@ -2786,7 +2787,7 @@ fn show_selection(
                 crate::ui::Banding {
                     tiles: current.tiles,
                     width_floor: current.width_floor,
-                    width_ceil: None,
+                    width_ceil: current.width_ceil,
                     prev: current.viewport,
                     hint_numbers: current.show_hint_numbers,
                 },
@@ -2835,7 +2836,7 @@ fn show_selection(
                             crate::ui::Banding {
                                 tiles: current.tiles,
                                 width_floor: current.width_floor,
-                                width_ceil: None,
+                                width_ceil: current.width_ceil,
                                 prev: current.viewport,
                                 hint_numbers: current.show_hint_numbers,
                             },

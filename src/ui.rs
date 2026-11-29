@@ -1778,6 +1778,29 @@ const fn hint_band_width(shown: bool, cell: u32) -> u32 {
     }
 }
 
+/// The tall card's chrome outside its title band: the horizontal
+/// padding, the icon cell and its gap, and the hint band when it is
+/// shown. The one source of the card's non-title width, read by the
+/// builders' ceiling arithmetic and their final width alike (max-width,
+/// 2026-11-29).
+const fn card_chrome(hint_numbers: bool, cell: u32) -> u32 {
+    2 * PAD_X + ICON + ICON_GAP + hint_band_width(hint_numbers, cell)
+}
+
+/// The title band's available width under a session's ceiling: the
+/// profile's own band, narrowed by what the ceiling leaves after the
+/// card's chrome. Known before any title is measured, so the builders
+/// stay single-pass; `None` leaves the profile's band untouched
+/// (max-width, 2026-11-29).
+fn title_budget(windowing: Windowing, profile: StyleProfile) -> u32 {
+    let band = profile.text.title_band();
+    match windowing.width_ceil {
+        Some(ceiling) => band
+            .min(ceiling.saturating_sub(card_chrome(windowing.hint_numbers, profile.text.cell()))),
+        None => band,
+    }
+}
+
 /// Resolves one card-width key against the invoking output's logical
 /// width: `Auto` stays `None` (no configured floor; the daemon's
 /// structural [`CARD_FLOOR_W`] still applies), `Px(n)` is `n`
@@ -1940,6 +1963,9 @@ pub fn overlay_model(
     let sel = entries.iter().position(|&handle| handle == selected)?;
     let mut rows = Vec::with_capacity(entries.len());
     let mut bands = Vec::with_capacity(entries.len());
+    // The title budget is known before any title is measured, so the
+    // card stays single-pass under a ceiling (max-width, 2026-11-29).
+    let budget = title_budget(windowing, profile);
     for (index, &handle) in entries.iter().enumerate() {
         // Unreachable in practice: the sequence draws from this same
         // snapshot.
@@ -1951,6 +1977,7 @@ pub fn overlay_model(
             &mut text,
             scale,
             profile.text,
+            budget,
         );
         rows.push(RowModel {
             title,
@@ -2102,6 +2129,9 @@ pub fn overlay_model_grouped(
     let sel = visible.iter().position(|&index| index == selected)?;
     let mut rows = Vec::with_capacity(visible.len());
     let mut bands = Vec::with_capacity(visible.len());
+    // The ceiling's title budget, known before any row is measured, so
+    // the grouped card stays single-pass (max-width, 2026-11-29).
+    let budget = title_budget(windowing, profile);
     // The hint ordinal: level-1 position (Ctrl). Children hint nothing.
     let mut level1 = 0;
     for &index in visible {
@@ -2121,6 +2151,7 @@ pub fn overlay_model_grouped(
                     &mut text,
                     scale,
                     profile.text,
+                    budget,
                 );
                 rows.push(RowModel {
                     title,
@@ -2161,6 +2192,7 @@ pub fn overlay_model_grouped(
                         &mut text,
                         scale,
                         profile.text,
+                        budget,
                     );
                     rows.push(RowModel {
                         title,
@@ -2181,6 +2213,7 @@ pub fn overlay_model_grouped(
                         &mut text,
                         scale,
                         profile.text,
+                        budget,
                     );
                     rows.push(RowModel {
                         title,
@@ -2326,15 +2359,21 @@ pub fn overlay_model_grouped_horizontal(
 /// kind's extras are geometry and ride in the same number so
 /// [`finish_model`] sees one width per row).
 ///
+/// `budget` is the row's title-band budget in logical px, computed
+/// once by [`title_budget`] before any title is measured, so the pass
+/// stays single (max-width, 2026-11-29). A row that has to truncate
+/// reserves the whole budget it was given, so a card fitted to a
+/// ceiling lands on the ceiling rather than a partial cell short.
+///
 /// The two backends are two honest faces of one budget: `Bitmap` folds
 /// and column-caps exactly as shipped (byte-identity at the default
 /// 12-px profile; the floor's every pin depends on it); `System`
 /// measures the un-folded title through the real font and pixel-budgets
 /// it (real glyphs, real accents, fallback chains) with the kind's
-/// extras paid out of the same [`TITLE_BAND_PX`] territory (the child
-/// indent and the parent's caret always fit, exactly as the column caps
-/// paid for them). `text_profile` chooses the cell and column budget, so
-/// a larger `font_size` fits fewer characters in the same band.
+/// extras paid out of the same budget (the child indent and the
+/// parent's caret always fit, exactly as the column caps paid for
+/// them). `text_profile` chooses the cell and column budget, so a
+/// larger `font_size` fits fewer characters in the same band.
 fn compose_title(
     title: &str,
     app_id: &str,
@@ -2342,19 +2381,21 @@ fn compose_title(
     text: &mut TextBackend<'_>,
     scale: u32,
     text_profile: TextProfile,
+    budget: u32,
 ) -> (String, u32) {
     // A parent's label is its app_id verbatim: no `display_title`
     // fallback (the grouping tree only parents non-empty app_ids, and
     // the floor's byte-identity keeps the raw path).
-    let label = |title: &str| -> String {
+    let row_label = |title: &str| -> String {
         if kind == RowKind::Parent {
             title.to_owned()
         } else {
             display_title(title, app_id)
         }
     };
+    let label = row_label(title);
     let cell = text_profile.cell();
-    let cols = text_profile.title_cols();
+    let cols = budget / text_profile.safe_size();
     match text {
         TextBackend::Bitmap => {
             let cap = match kind {
@@ -2362,10 +2403,16 @@ fn compose_title(
                 RowKind::Parent => cols.saturating_sub(text_profile.chevron_cols()),
                 RowKind::Leaf => cols,
             };
-            let folded = truncate_cols(fold_title(&label(title)), cap);
-            let band = folded.chars().count() as u32 * cell
-                + (kind == RowKind::Child) as u32 * TREE_INDENT
+            let full = fold_title(&label);
+            let truncated = full.chars().count() as u32 > cap;
+            let folded = truncate_cols(full, cap);
+            let extras = (kind == RowKind::Child) as u32 * TREE_INDENT
                 + (kind == RowKind::Parent) as u32 * text_profile.chevron_cols() * cell;
+            let band = if truncated {
+                budget
+            } else {
+                folded.chars().count() as u32 * cell + extras
+            };
             (folded, band)
         }
         TextBackend::System { system, query } => {
@@ -2374,12 +2421,18 @@ fn compose_title(
                 RowKind::Parent => text_profile.chevron_cols() * cell,
                 RowKind::Leaf => 0,
             };
-            let budget = text_profile.title_band().saturating_sub(extras) as f32;
+            let text_budget = budget.saturating_sub(extras) as f32;
             let (display, run) =
-                system.shape_budgeted(&label(title), *query, scale, budget, cell as f32);
+                system.shape_budgeted(&label, *query, scale, text_budget, cell as f32);
             // Ceiling: the card must be at least as wide as the ink it
-            // holds, whole logical px.
-            (display, run.width_px.ceil() as u32 + extras)
+            // holds, whole logical px. A truncated title reserves the
+            // whole budget instead, as on the Bitmap path.
+            let band = if display != label {
+                budget
+            } else {
+                run.width_px.ceil() as u32 + extras
+            };
+            (display, band)
         }
     }
 }
@@ -2465,20 +2518,20 @@ fn finish_model(
     }
     let count = windowed.len() as u32;
     // The title band's width is the widest row's own measure, columns ×
-    // TEXT_W on the Bitmap floor, measured ink on System, under the same
-    // ceiling: the band never exceeds MAX_COLS × TEXT_W (the compile-time
-    // pin above its formula). The card adds its chrome and the session's
-    // resolved floor (a live session always carries at least
-    // [`CARD_FLOOR_W`]); the floor only widens, so the ceiling caps the
-    // title's ink, never the card; rows stay left-aligned and the hint
-    // band right-anchors to the wider edge, the band's floored-width
-    // behavior on end. With the numbers hidden the band is not reserved
-    // at all (hint-toggle, 2026-11-29): the card narrows by it and the
-    // title keeps its ceiling.
+    // TEXT_W on the Bitmap floor, measured ink on System. The card adds
+    // its chrome, caps at the session's ceiling, and then takes the
+    // session's resolved floor (a live session always carries at least
+    // [`CARD_FLOOR_W`]): the minimum wins, so a ceiling below the floor
+    // cannot shrink the card under it (max-width, 2026-11-29). Rows stay
+    // left-aligned and the hint band right-anchors to the wider edge,
+    // the band's floored-width behavior on end. With the numbers hidden
+    // the band is not reserved at all (hint-toggle, 2026-11-29): the
+    // card narrows by it and the title keeps its ceiling.
     let cell = profile.text.cell();
-    let width =
-        (2 * PAD_X + ICON + ICON_GAP + band + hint_band_width(windowing.hint_numbers, cell))
-            .max(windowing.width_floor.unwrap_or(0));
+    let chrome = card_chrome(windowing.hint_numbers, cell);
+    let width = (chrome + band)
+        .min(windowing.width_ceil.unwrap_or(u32::MAX))
+        .max(windowing.width_floor.unwrap_or(0));
     Some(OverlayModel {
         workspace: String::new(),
         rows: windowed,
@@ -2525,9 +2578,28 @@ pub fn no_matches_model(
     query: &str,
     profile: StyleProfile,
     width_floor: Option<u32>,
+    width_ceil: Option<u32>,
 ) -> Option<OverlayModel> {
+    // Built without a session's decision: the verdict card keeps its
+    // band.
+    let windowing = Windowing {
+        rows: DEFAULT_ROWS,
+        width_floor,
+        width_ceil,
+        prev: None,
+        hint_numbers: true,
+    };
+    let budget = title_budget(windowing, profile);
     let mut text = TextBackend::Bitmap;
-    let (title, band) = compose_title("no matches", "", RowKind::Leaf, &mut text, 2, profile.text);
+    let (title, band) = compose_title(
+        "no matches",
+        "",
+        RowKind::Leaf,
+        &mut text,
+        2,
+        profile.text,
+        budget,
+    );
     let row = RowModel {
         title,
         icon: None,
@@ -2538,21 +2610,7 @@ pub fn no_matches_model(
         hint: None,
         expanded: false,
     };
-    let model = finish_model(
-        vec![row],
-        0,
-        Windowing {
-            rows: DEFAULT_ROWS,
-            width_floor,
-            width_ceil: None,
-            prev: None,
-            // Built without a session's decision: the verdict card
-            // keeps its band.
-            hint_numbers: true,
-        },
-        profile,
-        vec![band],
-    )?;
+    let model = finish_model(vec![row], 0, windowing, profile, vec![band])?;
     Some(with_query(model, query))
 }
 
@@ -4797,6 +4855,37 @@ mod tests {
         )
     }
 
+    /// [`build`] with the session's width bounds carried (max-width X3):
+    /// the floor and the ceiling together, and the hint-number
+    /// decision, so the card's clamping arithmetic reads in one place.
+    fn build_bounded(
+        snap: &Snapshot,
+        selected: Handle,
+        scope: Scope,
+        width_floor: Option<u32>,
+        width_ceil: Option<u32>,
+        hint_numbers: bool,
+    ) -> Option<OverlayModel> {
+        overlay_model(
+            snap,
+            &snap.visible,
+            selected,
+            scope,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Windowing {
+                rows: DEFAULT_ROWS,
+                width_floor,
+                width_ceil,
+                prev: None,
+                hint_numbers,
+            },
+            TextBackend::Bitmap,
+        )
+    }
+
     /// Renders `model` at `scale` into a fresh canvas; returns it with
     /// its stride. The dark palette is the behavior TH1 pinned; light
     /// lands in TH2.
@@ -5003,6 +5092,7 @@ mod tests {
             &mut text,
             2,
             TextProfile::new(FONT_SIZE_MIN),
+            TextProfile::new(FONT_SIZE_MIN).title_band(),
         );
         let large = compose_title(
             &title,
@@ -5011,6 +5101,7 @@ mod tests {
             &mut text,
             2,
             TextProfile::new(FONT_SIZE_MAX),
+            TextProfile::new(FONT_SIZE_MAX).title_band(),
         );
         assert_eq!(
             small.0.chars().count(),
@@ -5049,7 +5140,15 @@ mod tests {
     fn a_larger_text_profile_addresses_the_rows_it_paints() {
         let profile = StyleProfile::default().with_text(TextProfile::new(FONT_SIZE_MAX));
         let mut text = TextBackend::Bitmap;
-        let (title, band) = compose_title("Airlock", "", RowKind::Leaf, &mut text, 2, profile.text);
+        let (title, band) = compose_title(
+            "Airlock",
+            "",
+            RowKind::Leaf,
+            &mut text,
+            2,
+            profile.text,
+            profile.text.title_band(),
+        );
         let row = RowModel {
             title,
             ..RowModel::default()
@@ -5085,7 +5184,15 @@ mod tests {
     fn render_paints_a_larger_text_card() {
         let profile = StyleProfile::default().with_text(TextProfile::new(FONT_SIZE_MAX));
         let mut text = TextBackend::Bitmap;
-        let (title, band) = compose_title("Airlock", "", RowKind::Leaf, &mut text, 2, profile.text);
+        let (title, band) = compose_title(
+            "Airlock",
+            "",
+            RowKind::Leaf,
+            &mut text,
+            2,
+            profile.text,
+            profile.text.title_band(),
+        );
         let row = RowModel {
             title,
             handle: Some(Handle(1)),
@@ -5646,6 +5753,186 @@ mod tests {
             shipped.width, CARD_FLOOR_W,
             "the structural floor widens a short card to the shared minimum"
         );
+    }
+
+    #[test]
+    fn a_max_width_ceiling_sets_the_tall_cards_width_and_elides_titles() {
+        // The ceiling caps the card; the titles give way to fit. The
+        // widest title ends in the shipped `…` and its ink stops before
+        // the hint band's territory.
+        let ceiling = 600;
+        let long = "M".repeat(MAX_COLS as usize + 20);
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                &long,
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                2,
+            )],
+            Some(1),
+        );
+        let model = build_bounded(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            None,
+            Some(ceiling),
+            true,
+        )
+        .expect("eligible windows exist");
+        assert_eq!(model.width, ceiling, "the card is exactly the ceiling");
+        let title = &model.rows[0].title;
+        assert!(
+            title.ends_with('\u{2026}'),
+            "the widest title elides with …"
+        );
+        let chrome = 2 * PAD_X + ICON + ICON_GAP + HINT_GAP + HINT_COLS * TEXT_W;
+        assert!(
+            title.chars().count() as u32 * TEXT_W <= ceiling - chrome,
+            "the ink stops before the hint band"
+        );
+        assert!(
+            model.rows[0].title.chars().count() < long.chars().count(),
+            "the budget cut the title"
+        );
+    }
+
+    #[test]
+    fn a_ceiling_above_a_short_titles_width_changes_nothing() {
+        // A ceiling the content never approaches is a no-op: the card
+        // keeps today's width and rows.
+        let snap = long_snapshot(2);
+        let plain = build(&snap, Handle(1), Scope::CurrentWorkspace).expect("eligible");
+        let capped = build_bounded(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            None,
+            Some(600),
+            true,
+        )
+        .expect("eligible");
+        assert_eq!(capped.width, plain.width, "the ceiling only caps");
+        assert_eq!(capped.rows, plain.rows);
+    }
+
+    #[test]
+    fn a_grouped_card_under_a_ceiling_elides_parent_and_child_titles() {
+        let ceiling = 600;
+        let app = "app.alpha.with.the.longest.possible.identifier";
+        let snap = snapshot(
+            vec![
+                toplevel(
+                    1,
+                    "the very long first child title of this application",
+                    app,
+                    &[1],
+                    switcher::State::ACTIVATED,
+                    30,
+                ),
+                toplevel(
+                    2,
+                    "the very long second child title of this application",
+                    app,
+                    &[1],
+                    switcher::State::default(),
+                    20,
+                ),
+            ],
+            Some(1),
+        );
+        let model =
+            build_grouped_capped(&snap, 0, &[app], Some(ceiling), true).expect("visible rows");
+        assert_eq!(model.width, ceiling, "the grouped card is the ceiling");
+        assert_eq!(model.rows[0].kind, RowKind::Parent);
+        assert!(
+            model.rows[0].title.ends_with('\u{2026}'),
+            "the parent title elides"
+        );
+        assert_eq!(model.rows[1].kind, RowKind::Child);
+        assert!(
+            model.rows[1].title.ends_with('\u{2026}'),
+            "the child title elides"
+        );
+    }
+
+    #[test]
+    fn hidden_hint_numbers_give_the_title_the_bands_width_under_a_ceiling() {
+        // The ceiling is fixed, so dropping the reserved band hands its
+        // width to the title: the hidden card shows more characters.
+        let ceiling = 600;
+        let long = "M".repeat(MAX_COLS as usize + 20);
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                &long,
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                2,
+            )],
+            Some(1),
+        );
+        let shown = build_bounded(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            None,
+            Some(ceiling),
+            true,
+        )
+        .expect("eligible");
+        let hidden = build_bounded(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            None,
+            Some(ceiling),
+            false,
+        )
+        .expect("eligible");
+        assert_eq!(shown.width, ceiling);
+        assert_eq!(hidden.width, ceiling);
+        assert!(
+            hidden.rows[0].title.chars().count() > shown.rows[0].title.chars().count(),
+            "the dropped band's width goes to the title"
+        );
+        let hidden_chrome = 2 * PAD_X + ICON + ICON_GAP;
+        assert!(
+            hidden.rows[0].title.chars().count() as u32 * TEXT_W <= ceiling - hidden_chrome,
+            "the hidden card's ink still stops before the edge"
+        );
+    }
+
+    #[test]
+    fn a_ceiling_below_the_floor_keeps_the_floor() {
+        // The daemon raises such a ceiling before it reaches the card;
+        // the builder's own minimum-wins clamp keeps the invariant even
+        // for a synthetic caller.
+        let long = "M".repeat(MAX_COLS as usize + 20);
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                &long,
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                2,
+            )],
+            Some(1),
+        );
+        let model = build_bounded(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            Some(CARD_FLOOR_W),
+            Some(400),
+            true,
+        )
+        .expect("eligible");
+        assert_eq!(model.width, CARD_FLOOR_W, "the minimum wins");
     }
 
     #[test]
@@ -8053,6 +8340,44 @@ mod tests {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
                 width_ceil: None,
+                prev: None,
+                hint_numbers,
+            },
+            TextBackend::Bitmap,
+        )
+    }
+
+    /// [`build_grouped_at_hints`] with the session's width ceiling
+    /// carried (max-width X3).
+    fn build_grouped_capped(
+        snap: &Snapshot,
+        selected: usize,
+        expanded: &[&str],
+        width_ceil: Option<u32>,
+        hint_numbers: bool,
+    ) -> Option<OverlayModel> {
+        let tree = crate::switcher::Grouping::new(
+            &snap.toplevels,
+            &snap.workspaces,
+            &snap.visible,
+            Scope::CurrentWorkspace,
+        );
+        let expanded: std::collections::HashSet<String> =
+            expanded.iter().map(|app| app.to_string()).collect();
+        let visible = tree.visible(&expanded);
+        overlay_model_grouped(
+            &tree,
+            &visible,
+            selected,
+            snap,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Windowing {
+                rows: DEFAULT_ROWS,
+                width_floor: None,
+                width_ceil,
                 prev: None,
                 hint_numbers,
             },

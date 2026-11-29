@@ -1184,7 +1184,7 @@ fn scenarios(
         palette: base,
     });
     sheet.push(Scenario {
-        model: ui::no_matches_model("zzz", ui::StyleProfile::default(), None)
+        model: ui::no_matches_model("zzz", ui::StyleProfile::default(), None, None)
             .expect("the verdict card renders"),
         palette: base,
     });
