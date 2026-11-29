@@ -164,7 +164,7 @@ dev-reload:
 	-pkill -f '{{dev-kill-pattern}}'
 	sleep 0.3
 	systemd-run --user --scope --quiet -p MemoryMax={{dev-mem-max}} \
-	  -p MemoryHigh={{dev-mem-high}} -p MemorySwapMax=0 -- "{{dev-image}}"
+	  -p MemoryHigh={{dev-mem-high}} -p MemorySwapMax=0 -- "{{dev-image}}" daemon
 
 # Stops the dev instance only. The release daemon — and today's
 # `just stop` — is untouched.
