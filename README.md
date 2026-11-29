@@ -102,6 +102,10 @@ reaches any window regardless of the rules.
   `font_size` override
 - **Colors** — the card's two colors follow the desktop theme, dark or
   light as the desktop is; `card` and `text` pin a pair of your own
+- **Glass** — with the desktop's "Frosted system interface" on, the card
+  goes frosted: see-through at the desktop's own level, with the
+  compositor blurring what is behind it; `glass = "off"` keeps it solid
+  and `"on"` forces it
 
 Preview the card without a COSMIC session:
 

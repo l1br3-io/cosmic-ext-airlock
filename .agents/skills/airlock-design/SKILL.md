@@ -124,6 +124,13 @@ some briefs; here most are wrong:
 1. The glass card — semi-transparent fill, blur, wallpaper showing
    through. Translucency on a hand-composited shm surface means bleed, and
    the near-opaque contract exists precisely to prevent it.
+   Re-decided 2026-11-29: allowed, and only as the desktop's own frosted
+   follow. The `glass` key follows COSMIC's "Frosted system interface"
+   at the desktop's own see-through level, with the compositor's blur
+   behind the card (no soft edge of this renderer's own) and never
+   without that blur; a custom `card`/`text` pair is never frosted. A
+   glass fill of Airlock's own, or any see-through card with no blur
+   behind it, stays a don't.
 2. Per-app icons *standing in for* titles — icons accompany, never
    replace, the title (re-pinned 2026-11-01; see the tokens above).
 3. Fade-in/fade-out choreography. Motion here costs first-frame latency —

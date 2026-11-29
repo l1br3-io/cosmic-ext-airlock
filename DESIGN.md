@@ -106,7 +106,9 @@ painted.
   polarity, three derived fills (20% band, 18/22% hairline, 55%
   muted)
 - No shadows, no blur, no fade — the 1-px hairline is the only
-  card/backdrop separation this renderer has
+  card/backdrop separation this renderer has; the compositor's own blur
+  behind the frosted card is the one exception (re-decided 2026-11-29,
+  the Near-Opaque Contract's exception)
 - An 8-px grid stepped by the desktop's density (Compact 4 / Standard
   8 / Spacious 12), rows icon-driven at 40/48/56 px
 - One text weight (Regular), one glyph vocabulary, real Unicode
@@ -161,6 +163,15 @@ a picked one, and a custom pair still pins the card.
 **The Near-Opaque Contract.** Fill alphas are ≥ 0xFA, asserted at
 compile time. Translucency on this renderer means wallpaper bleed; a
 new color states what it does on both polarities or it doesn't ship.
+
+Re-decided 2026-11-29: one written exception, the followed glass card.
+When the desktop's "Frosted system interface" is on, the card takes the
+desktop's own see-through level on its fills and the compositor blurs
+what is behind it, rounded to the card's corners. The level is never
+Airlock's (there is no key for it), the card is solid without that blur,
+and the contract keeps the solid card whole: its constants and their
+compile-time assert are untouched. Raw translucency, a see-through fill
+with no blur behind it, stays refused.
 
 **The Two-Chosen-Colors Rule.** A palette is two picked colors and a
 polarity; the band, hairline, and muted fills are always computed

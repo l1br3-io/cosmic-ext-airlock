@@ -151,6 +151,39 @@ And like every setting, `theme` is read when a gesture starts. An edit
 mid-gesture changes nothing until the next press — a session keeps the
 card it was opened with until Alt is released.
 
+## Glass
+
+`glass` says whether the card goes frosted: see-through at the desktop's
+own level, with the compositor blurring what is behind it. Three values:
+
+- **`"auto"` (default)** — follow the desktop's **Frosted system
+  interface** toggle (COSMIC Settings → Appearance): frosted when the
+  desktop is, solid when it is not. The toggle is checked each time a
+  gesture starts, so switching it shows up on the next Alt+Tab. No
+  daemon restart.
+- **`"on"`** — always frosted, whatever the toggle says.
+- **`"off"`** — always the solid card, whatever the toggle says.
+
+**Glass is the desktop's.** Airlock asks for it and supplies nothing of
+its own: the see-through level is the level COSMIC pairs with its blur
+strength (76 % opaque at the factory default), the blur is the
+compositor's, and the card keeps the two colors [`theme`](#theme) gave
+it. There is no key for the level.
+
+**Without a blur the card is solid.** Glass needs the compositor to blur
+and to round that blur to the card's corners, and nothing is ever painted
+see-through without a blur behind it. A desktop, or a COSMIC version,
+that cannot do both shows the solid card, and the daemon log says which
+it lacks: see [Troubleshooting](troubleshooting.md).
+
+**A custom pair is always solid.** `card` and `text` are your own colors
+at the card's near-opaque fill; they are never frosted, whatever `glass`
+says.
+
+Like every setting, `glass` is read when a gesture starts. An edit
+mid-gesture changes nothing until the next press — a session keeps the
+card it was opened with, frosted or solid, until Alt is released.
+
 ## Rows
 
 `rows` sets how many windows the card keeps in view on a long list —
@@ -653,6 +686,10 @@ A bad config never breaks switching:
 - **A bad `scrollbar` value** — `scrollbar = 1`, `scrollbar = "yes"` —
   is named in a diagnostic ("`scrollbar` must be a boolean") and the
   last-good settings apply, like any malformed edit.
+- **A bad `glass` value** — a wrong type (`glass = 1`, `glass = true`) or
+  an unknown string (`glass = "yes"`) — is named in one diagnostic
+  ("`glass` must be \"auto\", \"on\", or \"off\"") and the last-good
+  settings apply.
 - **A bad `all_windows_key` value** — a wrong type
   (`all_windows_key = 1`, `[all_windows_key]`), an empty or
   whitespace-only string, or a string outside the keysym charset (a
@@ -689,6 +726,13 @@ A bad config never breaks switching:
 - Set `card` and `text` to a pair of your own (the classic dark card is
   `#1E2126` and `#F2F4F8`); the next Alt+Tab paints that card whatever
   the theme
+- With `glass` unset, switch **Frosted system interface** off in COSMIC
+  Settings: the next Alt+Tab paints the solid card, and switching it
+  back frosts the one after
+- Set `glass = "on"` with that toggle off: the next Alt+Tab is frosted
+  all the same (`glass = "off"` with the toggle on is solid)
+- Set `card` and `text` with `glass = "on"` and the toggle on: the
+  Alt+Tab card is still solid — a pair of your own is never frosted
 - Pick a theme whose background and text colors sit close together; the
   daemon log names a ratio under 4.5:1 and the next Alt+Tab paints
   Airlock's card

@@ -35,6 +35,13 @@ observe, not internal mechanics.
   yet, it writes the all-commented starter and opens that; a file that
   is there is never rewritten. If nothing on the desktop opens it, the
   command prints the path and exits with an error.
+- **The card goes frosted with the desktop.** When COSMIC's "Frosted
+  system interface" is on, the Alt+Tab card is see-through at the
+  desktop's own level, with the compositor blurring what is behind it,
+  rounded to the card's corners. `glass = "off"` keeps the card solid,
+  `"on"` forces it, and `"auto"` (the default) follows the desktop. A
+  `card`/`text` pair of your own is never frosted, and a desktop that
+  cannot blur shows the solid card; the daemon log says why.
 
 ### Changed
 

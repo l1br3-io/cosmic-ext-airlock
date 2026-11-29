@@ -372,6 +372,43 @@ the presses below exercise the installed binary.
 - [ ] Re-measure daemon RSS (section 7) — unchanged from the reference
       row
 
+### Glass (frosted card)
+
+Needs a COSMIC session whose compositor offers the blur protocol and
+the corner-radius protocol at version 2 (the cosmic-comp installed on
+the development desktop does, read 2026-11-29). Anywhere else every step
+reads `glass off: no … protocol` and the card is solid: the correct
+fallback, not a failure.
+
+- [ ] With **Frosted system interface** on in COSMIC Settings
+      (Appearance) and `glass` unset: Alt+Tab paints a see-through card
+      with blur behind it, and the daemon log carries one
+      ``glass on: the desktop's system interface is frosted`` line per
+      gesture
+- [ ] The blur is rounded to the card's corners at 100% scale: no
+      blurred square past a corner, no visible seam between the card's
+      own anti-aliased arc and the blur's edge (screenshot a corner,
+      zoomed)
+- [ ] The same at 200% scale (screenshot a corner, zoomed)
+- [ ] Switch **Frosted system interface** off: the next Alt+Tab paints
+      the solid card and the log says ``glass off: the desktop``; a flip
+      mid-gesture does not repaint the open card
+- [ ] `glass = "on"` with the toggle off: the next Alt+Tab is frosted
+      (``glass on: forced by `glass```)
+- [ ] `glass = "off"` with the toggle on: the next Alt+Tab is solid
+      (``glass off: the setting``)
+- [ ] A `card`/`text` pair with `glass = "on"` and the toggle on: solid
+      (``glass off: a custom `card`/`text` pair``)
+- [ ] Move the glass opacity slider in COSMIC Settings: the next Alt+Tab
+      is see-through at the new level
+- [ ] Edit `glass` while the daemon runs: the next press reflects it, no
+      restart
+- [ ] Release the gesture: the blur leaves with the card, nothing stays
+      blurred where it was
+- [ ] Regression: the warm-press round-trip (section 7) is unchanged,
+      and Tab / Shift+Tab / arrows / Enter / Escape / pointer input /
+      Alt release behave exactly as before on the frosted card
+
 ### Grouping (app tree)
 
 - [ ] Set `grouping = true` on a workspace with 3+ apps — one

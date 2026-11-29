@@ -69,6 +69,34 @@
   word on the daemon's `overlay on …` line: `this display` for the first
   mode, `all displays` for the second. The **Alt+Esc** family and
   `isolated = false` rules always list every window, whatever the mode.
+- **The card is not frosted, or is when you did not expect it.** With
+  `glass = "auto"` (the default) the card follows the desktop's
+  **Frosted system interface** toggle (COSMIC Settings → Appearance);
+  `glass = "on"` and `"off"` force it either way, and a `card`/`text`
+  pair of your own is always solid ([Glass](settings.md#glass)). The
+  daemon log carries one `glass` line per gesture, naming the outcome
+  and its reason:
+  - ``glass on: the desktop's system interface is frosted`` — the
+    toggle is on and the card followed it.
+  - ``glass on: forced by `glass``` — `glass = "on"`.
+  - ``glass off: the setting`` — `glass = "off"`.
+  - ``glass off: the desktop`` — the toggle is off, or no COSMIC theme
+    store could be read to answer it; a store that cannot be read adds
+    its own line naming the paths it tried.
+  - ``glass off: a custom `card`/`text` pair`` — your own colors are
+    never frosted; drop the pair to follow the desktop.
+  - ``glass off: no blur protocol`` — the compositor does not offer
+    `ext_background_effect_manager_v1`.
+  - ``glass off: no corner protocol`` — it does not offer
+    `cosmic_corner_radius_manager_v1` at version 2, the version that
+    rounds a layer surface's blur. An unrounded blur would show past the
+    card's corners, so the card is solid.
+  - ``glass off: no blur capability`` — the compositor offers the blur
+    protocol but answered that it cannot blur.
+  Nothing is ever painted see-through without a blur behind it. When the
+  card is frosted and the desktop's level cannot be read, one more line
+  names it (`no usable COSMIC frosted alpha`), and the card uses the
+  desktop's factory default level.
 
 Every release build goes through the
 [hardware verification checklist](hardware-checklist.md); if something
