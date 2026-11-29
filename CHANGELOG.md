@@ -13,10 +13,13 @@ observe, not internal mechanics.
   same windows, and the tall card gets a little narrower. The default,
   `true`, leaves every card as it is.
 - **A long list can be dragged.** When the list outgrows the tall
-  card, a small bar along its right edge shows how much is in view and
-  where; drag its thumb to move the window, and the selection stays on
-  a visible row. A press on the bar never switches or closes. The
-  horizontal band has no bar, and `scrollbar = false` turns it off.
+  card, a small bar in its own column on the right edge shows where
+  the highlighted window sits and how much of the list is in view; the
+  thumb moves with every Tab or wheel step, and dragging it scrubs the
+  highlight, the window following to keep that row on screen. A press
+  on the bar never switches or closes, and a press in the column
+  outside the thumb does nothing. The horizontal band has no bar, and
+  `scrollbar = false` turns it off and gives the column back.
 - **The card can be given a width ceiling.** `max-width` caps how wide
   the tall card grows; a title too long for it elides with `…` instead
   of widening the card. It takes `"auto"` (the default, no ceiling), a

@@ -332,12 +332,15 @@ the card is decoration.
 - **When:** the tall card only, and only while the list hides rows
   behind an `…`; a list that fits paints nothing
 - **Shape:** one 4-px thumb, 16-px minimum length, pill ends (2-px
-  radius), centered in the card's 20-px right padding, clear of the
-  hint band
+  radius), in its own 20-px column added to the card's right edge while
+  the bar paints; the content column keeps its offsets (band, titles,
+  hints, `…` center) and the column addresses no row
 - **Ink:** muted, the hint digits' color, on both polarities; no
   track, no groove, no motion
-- **Behavior:** dragging moves the window in whole rows, and a press
-  on the bar is never a row click
+- **Behavior:** the thumb's top follows the highlighted row (row 0 at
+  the track's top, the last row at its bottom); dragging scrubs the
+  highlight and the window follows; a press on the bar is never a row
+  click
 
 ## Do's and Don'ts
 

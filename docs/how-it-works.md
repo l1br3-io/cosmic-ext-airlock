@@ -154,11 +154,14 @@ the card; `auto`, the default, follows the desktop's dark/light
 preference. See [settings.md](settings.md#theme).
 
 A list longer than the card shows a window of it between `…` rows at
-the truncated edges, with a small scroll bar along the card's right
-edge. Drag the bar's thumb to move the window: the selection moves to
-stay on a visible row, Enter switches to it, and the keyboard and the
-wheel carry on from there. The bar appears only while the list hides
-rows, only on the tall card, and `scrollbar = false` turns it off. See
+the truncated edges, with a small scroll bar in its own column along
+the card's right edge. The thumb marks where the highlighted window
+sits in the list and how much of the list is in view, and it moves with
+every Tab or wheel step; drag the thumb to scrub the highlight through
+the list, and the window follows to keep that row on screen. Enter
+switches to it, and the keyboard and the wheel carry on from there. The
+bar appears only while the list hides rows, only on the tall card, and
+`scrollbar = false` turns it off. See
 [settings.md](settings.md#scrollbar).
 
 The `layout = "horizontal"` setting trades the column for a wide,

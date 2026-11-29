@@ -208,38 +208,45 @@ a non-integer) is named in a diagnostic and the last-good settings
 apply. At Spacious density the effective budget clamps to what fits —
 see [Follows](#follows).
 
-A long list carries a small bar along the card's right edge beside
-those `…` rows; see [Scrollbar](#scrollbar).
+A long list carries a small bar in its own column along the card's
+right edge beside those `…` rows; see [Scrollbar](#scrollbar).
 
 ## Scrollbar
 
 `scrollbar = false` turns off the bar a long list carries along the
-tall card's right edge: a small thumb showing how much of the list is
-in view, and where. The default, `true`, paints it.
+tall card's right edge: a small thumb that shows where the highlighted
+window sits in the list, and how much of the list is in view. The
+default, `true`, paints it.
 
 - **It appears only when something is hidden.** A list that fits the
-  card paints no bar at all, so the default card looks unchanged until
-  a list outgrows it.
+  card paints no bar and adds no column, so the default card looks
+  unchanged until a list outgrows it.
 - **Only the thumb paints.** There is no track, no groove, and no
   animation: one muted bar, rounded like the card's other shapes.
-- **Dragging moves the window.** Press the thumb and drag: the card
-  shows the part of the list under your pointer, in whole rows, with
-  the `…` rows keeping their hidden counts. A press on the bar never
-  activates or closes a window.
-- **The highlight stays in view.** When a drag would carry the
-  selected row off the card, the selection moves to the edge content
-  row still in view, so Enter still switches to something on screen.
-  **Tab** and the **wheel** carry on from wherever the drag left the
-  selection.
+- **The thumb follows the highlight.** Every Tab or wheel step moves
+  it: the first row sits at the top, the last row at the bottom. The
+  window itself still moves only when the highlight reaches its edge,
+  so the rows hold still until there is somewhere to scroll.
+- **The bar has its own column.** While the bar shows, the card grows
+  by 20 px on the right and the thumb sits there, clear of the
+  selection band and the titles. A list that fits, or
+  `scrollbar = false`, gets no column at all; a drag or press in the
+  column outside the thumb does nothing.
+- **Dragging scrubs the highlight.** Press the thumb and drag: the row
+  under it becomes the highlight, in whole rows, and the window follows
+  to keep that row on screen, with the `…` rows keeping their hidden
+  counts. A press on the bar never activates or closes a window.
 - **The vertical card only.** The horizontal band has no bar; it
   windows with its `…` tile as before.
 
 The flag is read when a gesture starts and freezes with the session:
 an edit mid-gesture changes nothing until the next press. The drag
 position is not remembered, and a drag never switches or closes:
-the next gesture opens on its selection as always. A non-boolean value
-(`scrollbar = 1`, `scrollbar = "yes"`) is named in a diagnostic and the
-last-good settings apply.
+the next gesture opens on its selection as always. Under
+[`max-width`](#width), the ceiling covers the bar's column too, so
+a capped card pays for it out of its title budget instead of growing
+past the cap. A non-boolean value (`scrollbar = 1`, `scrollbar =
+"yes"`) is named in a diagnostic and the last-good settings apply.
 
 ## Font
 
@@ -417,7 +424,9 @@ cannot narrow the band and the band ignores the key (the way it ignores
 `rows`). A ceiling below the card's effective floor changes nothing
 either: the floor wins, and one daemon log line names both values. A
 pixel count past the invoking output clamps back to it with the same
-note as the floor.
+note as the floor. A long list's [bar column](#scrollbar) counts toward
+the ceiling: a barred card under a tight cap pays for it out of the
+title budget instead of growing past the cap.
 
 On the horizontal band, `columns` still counts tiles: a widened card
 keeps its tiles left-aligned with air on the right, exactly as the
@@ -738,14 +747,20 @@ A bad config never breaks switching:
   Airlock's card
 - Set `rows = 10`, then `rows = 3`; the next Alt+Tab keeps that many
   windows in view, `…` rows riding on top — no restart
-- With 20 or more windows open, press Alt+Tab and drag the bar's thumb
-  to the tail: the `…` row above updates, the highlight stays on a
-  visible row, and Enter switches to it; drag back to the head
+- With 20 or more windows open, press Alt+Tab and step down the
+  visible rows: the thumb moves with every step, and the window scrolls
+  only when the highlight reaches its edge
+- Drag the bar's thumb to the list's tail: the row under the thumb
+  becomes the highlight, the `…` row above updates, and Enter switches
+  to that window; drag back to the head
+- Press in the bar's column outside the thumb: nothing happens (no
+  switch, no close)
 - Hold the bar's drag for several seconds with Alt held: the card stays
   up and keeps following the pointer, and releasing the button leaves
-  it on the dragged window
-- Set `scrollbar = false`; the next Alt+Tab paints no bar, and a press
-  at the card's right edge selects nothing
+  it on the scrubbed window
+- Set `scrollbar = false`; the next Alt+Tab paints no bar and adds no
+  right-hand column, and a press at the card's right edge selects
+  nothing
 - Set `layout = "horizontal"`; the next Alt+Tab lays the same windows
   out as a strip of icon-only tiles under the one caption —
   Left/Right step, the first nine tiles show their digit badges, a

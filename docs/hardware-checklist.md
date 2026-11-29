@@ -230,20 +230,28 @@ the presses below exercise the installed binary.
 ### Scroll bar (long list)
 
 - [ ] With 20+ windows and the default `rows = 8`, the tall card paints
-      a thumb at its right edge, inside the padding, over both themes
-      and both wallpapers; a card whose list fits paints none
-- [ ] Drag the thumb to the list's tail: the `…` row above updates, the
-      highlight stays on a visible row, and Enter switches to that
-      window; drag back to the head and release
+      a thumb in its own 20-px column at the right edge, clear of the
+      selection band, over both themes and both wallpapers; a card whose
+      list fits paints none and keeps its width
+- [ ] Tab through more rows than the card shows: the thumb moves with
+      every step, and the window scrolls only when the highlight
+      reaches an edge
+- [ ] Drag the thumb to the list's tail: the row under the thumb
+      becomes the highlight, the `…` row above updates, and Enter
+      switches to that window; drag back to the head and release
+- [ ] Press in the bar's column outside the thumb: nothing happens (no
+      switch, no close)
 - [ ] Hold the drag still past two seconds with Alt held: the card
-      stays up, and releasing the button leaves it on the dragged
+      stays up, and releasing the button leaves it on the scrubbed
       window
-- [ ] `scrollbar = false`: no bar paints, and a press at the card's
-      right edge does nothing (no switch, no close)
+- [ ] `scrollbar = false`: no bar paints, the card is 20 px narrower,
+      and a press at the card's right edge does nothing (no switch, no
+      close)
 - [ ] `grouping = true`: the bar covers the tree's visible rows, and a
       drag to the tail keeps the highlight on a visible tree row
 - [ ] `show_hint_numbers = false`: the bar keeps its place, the digits'
-      band is gone, and a drag still moves the window (screenshot each)
+      band is gone, and a drag still scrubs the highlight (screenshot
+      each)
 
 ### Layout (the horizontal card)
 
