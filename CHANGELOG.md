@@ -12,6 +12,12 @@ observe, not internal mechanics.
   horizontal band's tiles. The Ctrl+1..9 chords keep switching to the
   same windows, and the tall card gets a little narrower. The default,
   `true`, leaves every card as it is.
+- **The card can be given a width ceiling.** `max-width` caps how wide
+  the tall card grows; a title too long for it elides with `…` instead
+  of widening the card. It takes `"auto"` (the default, no ceiling), a
+  percentage of the output, or a pixel count, and a value below the
+  card's 512 px minimum changes nothing. The horizontal band ignores
+  it because its tiles and caption share that minimum.
 
 ### Changed
 

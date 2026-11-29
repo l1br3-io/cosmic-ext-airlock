@@ -30,6 +30,13 @@
                         # screen clamps to it.
 # min-width = "auto"    # the same floor, same values as `width`;
                         # the two collapse to the wider floor
+# max-width = "auto"    # a ceiling on the card's width: "auto" (no
+                        # ceiling), a percentage like "100%" (1–100), or
+                        # a pixel count (1 at least). A long title elides
+                        # with `…` to fit. A value below the 512 px
+                        # minimum changes nothing (the floor wins, one log
+                        # line). The horizontal band ignores it: its tiles
+                        # and caption floor share that minimum.
 
 # --- The list ---------------------------------------------------------
 

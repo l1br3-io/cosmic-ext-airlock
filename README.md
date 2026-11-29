@@ -91,7 +91,8 @@ reaches any window regardless of the rules.
 - **Card sizing** — every card is at least 512 px wide, so a short
   title never shrinks it to a strip; a long list never grows it
   (`rows` stay in view, 8 by default, `…` marking the truncated edges);
-  `columns` and `width`/`min-width` fit the strip to the screen
+  `columns` and `width`/`min-width` fit the strip to the screen, and
+  `max-width` caps the tall card, eliding long titles to fit
 - **Fonts** — titles render in the desktop's interface font, accents,
   CJK and emoji included, at 12 logical px by default; `font` and
   `font_size` override

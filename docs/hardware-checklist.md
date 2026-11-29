@@ -200,6 +200,12 @@ the presses below exercise the installed binary.
       horizontal band; the tall card is narrower beside a long title,
       the band's tiles keep their size and spacing, and Ctrl+1 still
       switches to the first entry
+- [ ] `max-width = 600` with a long-title list: the tall card is exactly
+      600 px wide and its titles end in `…`; `max-width = "50%"` sizes
+      the card to that share of each monitor; `max-width = 400` keeps
+      the 512 px minimum and the daemon log says the floor wins; on the
+      band, `columns = 12` with `max-width = 600` still paints the same
+      twelve tiles (screenshot the tall card)
 
 ### Rows (list density)
 

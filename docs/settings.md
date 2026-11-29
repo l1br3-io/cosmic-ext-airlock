@@ -308,28 +308,38 @@ the session like it — a pinned value live-applies on the next press.
 Every card is at least 512 logical px wide, on both the vertical card
 and the horizontal band (or as wide as the output, when the output is
 narrower), so a short title never shrinks it to a strip. `width` and
-`min-width` raise that floor; they take the same values and mean the
-same on both presentations:
+`min-width` raise that floor; `max-width` caps the card above it. All
+three take the same values:
 
-- **`"auto"`** (the default) — no floor above the minimum: the card
+- **`"auto"`** (the default) — no configured floor or ceiling: the card
   still sizes from its content, the widest title row on the vertical
   card and the tile shape on the band. An unset key is `"auto"`.
 - **`"100%"`** — the whole invoking output's logical width. A
   percentage from `"1%"` to `"100%"` is a share of that width.
 - **A whole number** — that many logical pixels.
 
-The card grows to the largest of the minimum, the two keys, and its
-content: a value below what the card needs changes nothing, so a title
-never clips. A pixel count past the invoking output clamps back to the
-output — the card stays whole on the screen — and the daemon log names
-the clamp.
+`width` and `min-width` set a floor: the card grows to the largest of
+the minimum, the two keys, and its content. A value below what the card
+needs changes nothing, so a title never clips. A pixel count past the
+invoking output clamps back to the output, the card stays whole on the
+screen, and the daemon log names the clamp.
+
+`max-width` sets a ceiling: the card never grows past it, and a title
+too long to fit elides with `…` instead of widening the card. It can
+bind only on the tall card. The horizontal band's tiles and its caption
+floor share the 512 px minimum, and the minimum wins, so a ceiling
+cannot narrow the band and the band ignores the key (the way it ignores
+`rows`). A ceiling below the card's effective floor changes nothing
+either: the floor wins, and one daemon log line names both values. A
+pixel count past the invoking output clamps back to it with the same
+note as the floor.
 
 On the horizontal band, `columns` still counts tiles: a widened card
 keeps its tiles left-aligned with air on the right, exactly as the
 caption floor already does for a short strip.
 
-Both keys are read when a gesture starts and frozen for the session
-like `columns` — an edit applies on the next press.
+All three keys are read when a gesture starts and frozen for the
+session like `columns`; an edit applies on the next press.
 
 ## Grouping
 
@@ -563,13 +573,15 @@ A bad config never breaks switching:
   3–12 (`columns = "many"`, `columns = 2`, `columns = 12.5`) — is
   named in one diagnostic ("`columns` must be \"auto\" or a whole
   number between 3 and 12") and the last-good settings apply.
-- **A bad `width` or `min-width` value** — anything but `"auto"`, a
-  percentage 1–100 (`"0%"`, `"101%"`), or a whole pixel count of 1 or
-  more (`0`, `-640`, `"640"`, `640.5`) — is named per key ("`width`
-  must be \"auto\", a percentage like \"100%\" (1–100), or a pixel
-  count (1 at least)") and the last-good settings apply. A pixel
+- **A bad `width`, `min-width` or `max-width` value** — anything but
+  `"auto"`, a percentage 1–100 (`"0%"`, `"101%"`), or a whole pixel
+  count of 1 or more (`0`, `-640`, `"640"`, `640.5`) — is named per key
+  ("`width` must be \"auto\", a percentage like \"100%\" (1–100), or a
+  pixel count (1 at least)") and the last-good settings apply. A pixel
   count past the invoking output is not an error: it clamps to the
-  output with a logged note, and the setting keeps its value.
+  output with a logged note, and the setting keeps its value. A
+  `max-width` below the card's effective floor is not an error either:
+  the floor wins, and one logged line names both values.
 - **A bad `grouping` value** — `grouping = 1`, `grouping = "yes"` —
   is named in a diagnostic ("`grouping` must be a boolean") and the
   last-good settings apply, like any malformed edit.
@@ -629,6 +641,13 @@ A bad config never breaks switching:
   floor never clips and never shrinks the card below the minimum. A
   pixel count past the output clamps to it and the daemon log names
   the clamp
+- Set `max-width = 600` with a long-title list; the next Alt+Tab's tall
+  card is 600 px wide and its titles end in `…` instead of widening
+  the card. Set `max-width = "50%"` and the card is half the output's
+  logical width. Set `max-width = 400` and the card keeps its 512 px
+  minimum, with a daemon log line saying the floor wins. The band
+  ignores the key: `columns = 12` with `max-width = 600` still paints
+  the same twelve tiles
 - Set `layout = "vertical"`; the next Alt+Tab is the tall card again,
   unchanged — and `grouping = true` renders the grouped card, vertical
   whatever `layout` says
