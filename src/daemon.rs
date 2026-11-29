@@ -205,6 +205,14 @@ pub struct Switch {
     /// serve loop the moment the session opens, exactly the
     /// `width_floor` pattern: `ring_step` never sees the settings.
     glass: crate::ui::GlassSetting,
+    /// Whether this session's card is frosted: the glass decision
+    /// resolved once at open (cosmic-glass, 2026-11-29) and frozen like
+    /// the palette it already colored, so a desktop toggle or a config
+    /// edit landing mid-gesture never frosts or solids the open card.
+    /// The overlay reads it to ask the compositor for the blur. Written
+    /// by the serve loop the moment the session opens, exactly the
+    /// `width_floor` pattern: `ring_step` never sees the decision.
+    frosted: bool,
     /// The card's monitor's render scale, frozen at open with the
     /// width floor. The monitor is named once, at open, from the surface
     /// the compositor placed (or the first monitor when it names none);
@@ -558,6 +566,10 @@ pub fn ring_step(
             // (see the field's note); ring_step itself never sees the
             // settings.
             glass: crate::ui::GlassSetting::Auto,
+            // Filled in by the serve loop the moment the session opens
+            // (see the field's note); ring_step itself never sees the
+            // decision.
+            frosted: false,
             // Filled in by the serve loop the moment this session opens
             // (see the field's note): the monitor is named by the
             // compositor, and ring_step never sees the surface.
@@ -2537,6 +2549,9 @@ fn step_and_show(
     let mut glass = open
         .as_ref()
         .map_or(crate::ui::GlassSetting::Auto, |session| session.glass);
+    // The glass decision replays and freezes by the same rule
+    // (cosmic-glass, 2026-11-29).
+    let mut frosted = open.as_ref().is_none_or(|session| session.frosted);
     let mut scale = open
         .as_ref()
         .map_or(wayland::RENDER_SCALE_FLOOR, |session| session.scale);
@@ -2660,6 +2675,7 @@ fn step_and_show(
             if let Some(alpha) = frost {
                 palette = palette.frosted(alpha);
             }
+            frosted = frost.is_some();
             eprintln!(
                 "airlock daemon: glass {}: {word}",
                 if frost.is_some() { "on" } else { "off" }
@@ -2791,6 +2807,7 @@ fn step_and_show(
         session.show_hint_numbers = hint_numbers;
         session.scrollbar = scrollbar;
         session.glass = glass;
+        session.frosted = frosted;
         session.scale = scale;
         session.display = display;
         session.workspace_label = label;
@@ -3290,7 +3307,14 @@ fn show_selection(
                 || crate::text::TextDecision::Bitmap,
                 |session| session.text.clone(),
             );
-            session.overlay_show(model, palette, text, mode, scale)
+            session.overlay_show(
+                model,
+                palette,
+                text,
+                mode,
+                scale,
+                open_session.is_some_and(|session| session.frosted),
+            )
         }
         None => {
             session.overlay_hide("nothing eligible");
@@ -5924,6 +5948,7 @@ mod tests {
             show_hint_numbers: true,
             scrollbar: true,
             glass: crate::ui::GlassSetting::Auto,
+            frosted: false,
             scale: crate::wayland::RENDER_SCALE_FLOOR,
             display: None,
             tree: None,
@@ -10183,6 +10208,47 @@ mod tests {
             open.as_ref().expect("open").glass,
             crate::ui::GlassSetting::Off,
             "the setting survives a step"
+        );
+    }
+
+    #[test]
+    fn the_glass_decision_freezes_across_steps() {
+        // The freeze seam beside the setting's twin: the serve loop
+        // writes the open's decision onto the fresh session and every
+        // later step replays it, so the overlay is told "frosted" or
+        // "solid" by the frozen session and never by a new read.
+        let snap = snapshot(
+            (1..=20)
+                .map(|handle| toplevel(handle, &[1], State::default(), 21 - handle))
+                .collect(),
+            Some(1),
+        );
+        let (mut open, mut expanded) = flat_session(&snap);
+        assert!(
+            !open.as_ref().expect("open").frosted,
+            "a fresh session opens with the placeholder"
+        );
+        open.as_mut().expect("open").frosted = true;
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut expanded,
+        );
+        assert!(
+            open.as_ref().expect("open").frosted,
+            "the decision survives a step"
         );
     }
 

@@ -51,6 +51,12 @@ use cctk::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_ke
     self as ksi_inhibitor, ZwpKeyboardShortcutsInhibitorV1,
 };
 use cctk::workspace::{WorkspaceHandler, WorkspaceState};
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
+    self as blur_manager, ExtBackgroundEffectManagerV1,
+};
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::{
+    self as blur_surface, ExtBackgroundEffectSurfaceV1,
+};
 
 use crate::ipc::Direction;
 use crate::switcher::{
@@ -281,6 +287,91 @@ pub struct GlassSupport {
     pub corners: bool,
     /// The background-effect manager answered with the blur bit.
     pub capability: bool,
+}
+
+/// The glass support of a session from what it bound and heard: `blur`
+/// when the background-effect manager is bound, `capability` when that
+/// manager answered with the blur bit (a bit is only heard through a
+/// bound manager). The corner-radius manager has no binding yet, so
+/// `corners` is false whatever else is true.
+fn glass_support_from(blur_manager: bool, blur_capable: bool) -> GlassSupport {
+    GlassSupport {
+        blur: blur_manager,
+        corners: false,
+        capability: blur_manager && blur_capable,
+    }
+}
+
+/// Whether the manager's `capabilities` event carries the blur bit. The
+/// flags arrive as a [`WEnum`]: a value with bits this binding does not
+/// know is `Unknown` carrying the raw bits, and the blur bit counts
+/// there too, because a newer compositor's extra capability says
+/// nothing about whether it blurs.
+fn blur_capable(flags: WEnum<blur_manager::Capability>) -> bool {
+    let bits = match flags {
+        WEnum::Value(capability) => u32::from(capability),
+        WEnum::Unknown(raw) => raw,
+    };
+    bits & u32::from(blur_manager::Capability::Blur) != 0
+}
+
+/// One request a glass overlay asks of the blur protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlurRequest {
+    /// `get_background_effect`: the surface's effect object.
+    GetEffect,
+    /// `set_blur_region` over the whole card, in buffer pixels.
+    Region { width: u32, height: u32 },
+    /// `destroy` on the effect object.
+    Destroy,
+}
+
+/// The blur an overlay has asked its compositor for (cosmic-glass,
+/// 2026-11-29), kept apart from the proxies so the request sequence is
+/// one pure rule. The effect object is asked for by the first update of
+/// a frosted card and never again; the region by every update whose card
+/// is not the size last sent, and by none other; a card that is not
+/// frosted asks nothing. A drop destroys what was created.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BlurPlan {
+    /// Whether the effect object exists.
+    created: bool,
+    /// The card whose region was last sent, in buffer pixels.
+    sent: Option<(u32, u32)>,
+}
+
+impl BlurPlan {
+    /// The requests one update owes, in order: `width × height` is the
+    /// card in logical pixels and `scale` the device pixels each covers,
+    /// because the protocol defines the region in surface-local (buffer)
+    /// coordinates.
+    fn update(&mut self, frosted: bool, width: u32, height: u32, scale: u32) -> Vec<BlurRequest> {
+        if !frosted {
+            return Vec::new();
+        }
+        let mut requests = Vec::new();
+        if !self.created {
+            self.created = true;
+            requests.push(BlurRequest::GetEffect);
+        }
+        let card = (width.saturating_mul(scale), height.saturating_mul(scale));
+        if self.sent != Some(card) {
+            self.sent = Some(card);
+            requests.push(BlurRequest::Region {
+                width: card.0,
+                height: card.1,
+            });
+        }
+        requests
+    }
+
+    /// The request a drop owes: `None` when nothing was created.
+    fn teardown(&mut self) -> Option<BlurRequest> {
+        self.created.then(|| {
+            self.created = false;
+            BlurRequest::Destroy
+        })
+    }
 }
 
 /// The render scale for a reported output scale: `max(2, scale)`, so
@@ -524,6 +615,16 @@ pub(crate) struct App {
     /// (`SeatHandler::new_capability`) so the overlay can set its hand
     /// cursor on entry.
     shape_device: Option<WpCursorShapeDeviceV1>,
+    /// The background-effect manager (`ext_background_effect_manager_v1`),
+    /// when the compositor offers it: an optional protocol like the
+    /// cursor-shape manager (cosmic-glass, 2026-11-29). `None` carries
+    /// "no blur protocol": no request is ever sent, the session never
+    /// fails, and the daemon keeps the card solid.
+    blur_manager: Option<ExtBackgroundEffectManagerV1>,
+    /// Whether the manager answered with the blur capability, cached
+    /// from its `capabilities` event: a compositor can offer the protocol
+    /// and still be unable to blur.
+    blur_capable: bool,
     /// Last shift state the seat reported, for classifying Tab presses.
     shift_held: bool,
     /// Last Ctrl state the seat reported, for classifying digit presses.
@@ -1212,6 +1313,55 @@ impl cctk::wayland_client::Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for App
     }
 }
 
+// The blur protocol's proxies (cosmic-glass, 2026-11-29). sctk 0.20 has
+// no delegate macro for either interface, so both are hand-written like
+// the shortcuts-inhibit pair above. The manager's one event is its
+// capabilities; the surface object has none.
+impl cctk::wayland_client::Dispatch<ExtBackgroundEffectManagerV1, ()> for App {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtBackgroundEffectManagerV1,
+        event: blur_manager::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let blur_manager::Event::Capabilities { flags } = event {
+            state.blur_capable = blur_capable(flags);
+        }
+    }
+}
+
+impl cctk::wayland_client::Dispatch<ExtBackgroundEffectSurfaceV1, ()> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtBackgroundEffectSurfaceV1,
+        _event: blur_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // This interface has no events.
+    }
+}
+
+// Each blur region is a `wl_region`, created and destroyed with the
+// request that carries it. The interface has no events.
+impl cctk::wayland_client::Dispatch<cctk::wayland_client::protocol::wl_region::WlRegion, ()>
+    for App
+{
+    fn event(
+        _state: &mut Self,
+        _proxy: &cctk::wayland_client::protocol::wl_region::WlRegion,
+        _event: cctk::wayland_client::protocol::wl_region::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // This interface has no events.
+    }
+}
+
 impl App {
     /// Unmaps the overlay if one is up. Dropping the layer surface is the
     /// unmap: its `Drop` destroys the role object.
@@ -1414,8 +1564,62 @@ pub struct Overlay {
     output: Option<WlOutput>,
     /// Size granted by the compositor; `None` until the first configure.
     size: Option<(u32, u32)>,
+    /// The blur a glass overlay asks its compositor for (cosmic-glass,
+    /// 2026-11-29): `Some` exactly when the session bound the
+    /// background-effect manager. Nothing is asked until an update says
+    /// the card is frosted; the first such update creates the effect
+    /// object, and the drop destroys it.
+    blur: Option<Blur>,
     close_at: Instant,
     hard_close_at: Instant,
+}
+
+/// A glass overlay's blur (cosmic-glass, 2026-11-29): what the requests
+/// need from the session, cloned at open, and what has been asked.
+struct Blur {
+    /// The session's manager: creates the surface's effect object.
+    manager: ExtBackgroundEffectManagerV1,
+    /// The surface's effect object, created by the first update of a
+    /// frosted card: `None` until then and on a card that stays solid.
+    effect: Option<ExtBackgroundEffectSurfaceV1>,
+    /// The compositor, for the `wl_region` every blur region is.
+    compositor: CompositorState,
+    /// The queue handle the created objects are bound to.
+    qh: QueueHandle<App>,
+    /// What has been asked so far.
+    plan: BlurPlan,
+}
+
+impl Blur {
+    /// Sends one planned request for `surface`.
+    fn send(&mut self, request: BlurRequest, surface: &WlSurface) {
+        match request {
+            BlurRequest::GetEffect => {
+                self.effect = Some(self.manager.get_background_effect(surface, &self.qh, ()));
+            }
+            BlurRequest::Region { width, height } => {
+                // The request has copy semantics: the compositor takes
+                // the region with it, so the object is destroyed at once.
+                let region = self.compositor.wl_compositor().create_region(&self.qh, ());
+                region.add(0, 0, extent(width), extent(height));
+                if let Some(effect) = &self.effect {
+                    effect.set_blur_region(Some(&region));
+                }
+                region.destroy();
+            }
+            BlurRequest::Destroy => {
+                if let Some(effect) = self.effect.take() {
+                    effect.destroy();
+                }
+            }
+        }
+    }
+}
+
+/// A card extent as the `i32` a region takes: the whole range when a
+/// size is past what a surface could show, never a wrap.
+fn extent(pixels: u32) -> i32 {
+    i32::try_from(pixels).unwrap_or(i32::MAX)
 }
 
 /// Everything the overlay paints once its first update has arrived. The
@@ -1447,6 +1651,8 @@ pub struct OverlayEnv<'a> {
     pub seat: &'a wl_seat::WlSeat,
     pub qh: &'a QueueHandle<App>,
     pub output: Option<&'a WlOutput>,
+    /// The session's background-effect manager, when it bound one.
+    pub blur_manager: Option<&'a ExtBackgroundEffectManagerV1>,
 }
 
 impl Overlay {
@@ -1467,6 +1673,7 @@ impl Overlay {
             seat,
             qh,
             output,
+            blur_manager,
         } = env;
         let surface = compositor.create_surface(qh);
         let layer = layer_shell.create_layer_surface(
@@ -1498,23 +1705,34 @@ impl Overlay {
             card: None,
             output: None,
             size: None,
+            blur: blur_manager.cloned().map(|manager| Blur {
+                manager,
+                effect: None,
+                compositor: compositor.clone(),
+                qh: qh.clone(),
+                plan: BlurPlan::default(),
+            }),
             close_at: now + ui::CLOSE_AFTER,
             hard_close_at: now + ui::HARD_CLOSE,
         }
     }
 
     /// Swaps in the card `model` in the colors of `palette` under the text
-    /// `decision`, at the render `scale`. The first update stores all of
-    /// it, declares the buffer scale before any buffer attaches, creates
-    /// the shared-memory pool at `scale ×` the model and requests the
-    /// card's size, which draws on the next configure. Same-sized redraws
-    /// happen immediately; a size change goes through `set_size` + commit
-    /// and draws on the next configure.
+    /// `decision`, at the render `scale`, frosted or solid as `frosted`
+    /// says. The first update stores all of it, declares the buffer scale
+    /// before any buffer attaches, creates the shared-memory pool at
+    /// `scale ×` the model and requests the card's size, which draws on
+    /// the next configure. Same-sized redraws happen immediately; a size
+    /// change goes through `set_size` + commit and draws on the next
+    /// configure. A frosted card's blur is requested before whichever
+    /// commit follows (cosmic-glass, 2026-11-29): the region is
+    /// double-buffered state, so it lands with the commit that shows the
+    /// card.
     ///
     /// Returns whether the overlay is still mapped: a pool that cannot be
     /// created is logged, and the caller drops the overlay so the gesture
     /// keeps cycling blind, the outcome a failed surface creation has.
-    // Seven inputs: the card's five frozen properties, the text system the
+    // Eight inputs: the card's six frozen properties, the text system the
     // first same-size redraw paints through, and the shm only the first
     // update reads for the pool. A bundle would rename the seam without
     // shrinking it.
@@ -1526,6 +1744,7 @@ impl Overlay {
         text: crate::text::TextDecision,
         mode: ui::KeyMode,
         scale: u32,
+        frosted: bool,
         system: &mut crate::text::TextSystem,
         shm: &Shm,
     ) -> bool {
@@ -1553,6 +1772,7 @@ impl Overlay {
             mode,
             scale,
         });
+        self.request_blur(frosted, width, height, scale);
         if !first && unchanged {
             self.draw(system);
         } else {
@@ -1560,6 +1780,18 @@ impl Overlay {
             self.layer.commit();
         }
         true
+    }
+
+    /// Asks the compositor to blur behind a frosted card, as
+    /// [`BlurPlan`] says: nothing on a session that bound no manager, and
+    /// nothing from a card that is solid.
+    fn request_blur(&mut self, frosted: bool, width: u32, height: u32, scale: u32) {
+        let Some(blur) = self.blur.as_mut().filter(|_| frosted) else {
+            return;
+        };
+        for request in blur.plan.update(frosted, width, height, scale) {
+            blur.send(request, self.layer.wl_surface());
+        }
     }
 
     /// Applies a configure: remember the granted size and draw. A zero
@@ -1654,9 +1886,16 @@ impl Drop for Overlay {
     /// Sends the inhibitor's destroy request: dropping the proxy alone does
     /// not uninhibit, and a leaked inhibitor would keep the compositor
     /// swallowing its own keyboard shortcuts after the overlay is gone.
-    /// The layer surface (and the unmap) follows in field drops.
+    /// A glass overlay then releases its effect object, before the surface
+    /// it blurs behind goes: the blur leaves with the card. The layer
+    /// surface (and the unmap) follows in field drops.
     fn drop(&mut self) {
         self.inhibitor.destroy();
+        if let Some(blur) = self.blur.as_mut()
+            && let Some(request) = blur.plan.teardown()
+        {
+            blur.send(request, self.layer.wl_surface());
+        }
     }
 }
 
@@ -1732,6 +1971,12 @@ impl Session {
         // `wp_cursor_shape_v1` keeps the cursor it was showing, and every
         // shape request is skipped (`None` carries that contract).
         let cursor_shapes = CursorShapeManager::bind(&globals, &qh).ok();
+        // The blur manager is optional the same way (cosmic-glass,
+        // 2026-11-29): a compositor without `ext_background_effect_v1`
+        // binds `None`, and the daemon's resolution keeps the card solid.
+        let blur_manager = globals
+            .bind::<ExtBackgroundEffectManagerV1, App, ()>(&qh, 1..=1, ())
+            .ok();
 
         let toplevel_manager_state =
             toplevel_manager_state.expect("check_protocols verified the manager global");
@@ -1751,6 +1996,8 @@ impl Session {
             pointer: None,
             cursor_shapes,
             shape_device: None,
+            blur_manager,
+            blur_capable: false,
             shift_held: false,
             ctrl_held: false,
             alt_held: false,
@@ -2078,6 +2325,7 @@ impl Session {
             seat: &seat,
             qh: &qh,
             output,
+            blur_manager: self.app.blur_manager.as_ref(),
         });
         eprintln!("airlock daemon: overlay surface opened");
         self.app.overlay = Some(overlay);
@@ -2145,10 +2393,11 @@ impl Session {
     }
 
     /// What this session's compositor offers the glass card, read once
-    /// at open beside the palette and frozen with it. All false while
-    /// the session binds neither protocol: the card is solid.
+    /// at open beside the palette and frozen with it: the blur protocol
+    /// and its capability from the real binding, the corners from none
+    /// yet. All false is the solid card.
     pub fn glass_support(&self) -> GlassSupport {
-        GlassSupport::default()
+        glass_support_from(self.app.blur_manager.is_some(), self.app.blur_capable)
     }
 
     /// The logical width a monitor reported: what `columns = "auto"`
@@ -2179,7 +2428,8 @@ impl Session {
 
     /// Refreshes the mapped overlay with `model` in the card colors of
     /// `palette` under the text `decision`, at the session's frozen
-    /// `scale`. Update-only: the surface is opened by
+    /// `scale`, asking the compositor to blur behind it when `frosted`.
+    /// Update-only: the surface is opened by
     /// [`Session::overlay_open`] before anything is drawn, and a press
     /// with no surface up draws nothing. A pool that cannot be created
     /// drops the overlay, so the press keeps cycling focus.
@@ -2190,6 +2440,7 @@ impl Session {
         text: crate::text::TextDecision,
         mode: ui::KeyMode,
         scale: u32,
+        frosted: bool,
     ) {
         // The overlay and its text system are sibling fields: borrow
         // them together so a refresh draws through the decision it
@@ -2203,7 +2454,7 @@ impl Session {
                 ..
             } = &mut self.app;
             if let Some(overlay) = overlay.as_mut() {
-                mapped = overlay.update(model, palette, text, mode, scale, system, shm);
+                mapped = overlay.update(model, palette, text, mode, scale, frosted, system, shm);
                 if mapped {
                     let rows = overlay.card().map_or(0, |card| card.model.rows.len());
                     eprintln!("airlock daemon: overlay updated ({rows} rows)");
@@ -2727,5 +2978,157 @@ mod tests {
         assert_eq!(logical_width_from(None), None);
         assert_eq!(logical_width_from(Some((0, 1080))), None);
         assert_eq!(logical_width_from(Some((-1920, 1080))), None);
+    }
+
+    // --- the blur protocol (cosmic-glass G4) --------------------------------
+
+    use BlurRequest::{Destroy, GetEffect, Region};
+
+    #[test]
+    fn a_frosted_card_asks_for_the_effect_once_then_its_whole_region() {
+        // The card is 316 × 584 logical px at render scale 2: 632 × 1168
+        // buffer px, the units the region is defined in (surface-local).
+        let mut plan = BlurPlan::default();
+        assert_eq!(
+            plan.update(true, 316, 584, 2),
+            vec![
+                GetEffect,
+                Region {
+                    width: 632,
+                    height: 1168
+                }
+            ],
+            "the first update: the effect object, then the whole card"
+        );
+        assert!(
+            plan.update(true, 316, 584, 2).is_empty(),
+            "a same-sized redraw asks nothing"
+        );
+    }
+
+    #[test]
+    fn a_resized_card_re_sends_its_region_and_never_the_effect() {
+        let mut plan = BlurPlan::default();
+        let _ = plan.update(true, 316, 584, 2);
+        assert_eq!(
+            plan.update(true, 316, 420, 2),
+            vec![Region {
+                width: 632,
+                height: 840
+            }],
+            "a shorter card re-sends its new rect"
+        );
+        assert_eq!(
+            plan.update(true, 400, 420, 2),
+            vec![Region {
+                width: 800,
+                height: 840
+            }],
+            "a wider one too"
+        );
+        assert!(!plan.update(true, 400, 420, 2).contains(&GetEffect));
+    }
+
+    #[test]
+    fn a_solid_card_asks_nothing_and_destroys_nothing() {
+        let mut plan = BlurPlan::default();
+        assert!(plan.update(false, 316, 584, 2).is_empty());
+        assert!(plan.update(false, 500, 584, 2).is_empty());
+        assert_eq!(
+            plan.teardown(),
+            None,
+            "nothing was created, nothing to destroy"
+        );
+    }
+
+    #[test]
+    fn the_whole_life_of_a_frosted_overlay_asks_in_order_and_tears_down() {
+        // The recorded list, the fake the real overlay's proxies stand in
+        // for: open asks nothing, the first update asks for the effect
+        // object and the card, a same-sized redraw asks nothing, a
+        // resize re-sends the card, and the drop destroys the object.
+        let mut plan = BlurPlan::default();
+        let mut log = Vec::new();
+        log.extend(plan.update(true, 316, 584, 2));
+        log.extend(plan.update(true, 316, 584, 2));
+        log.extend(plan.update(true, 316, 420, 2));
+        log.extend(plan.teardown());
+        assert_eq!(
+            log,
+            vec![
+                GetEffect,
+                Region {
+                    width: 632,
+                    height: 1168
+                },
+                Region {
+                    width: 632,
+                    height: 840
+                },
+                Destroy,
+            ]
+        );
+        assert_eq!(plan.teardown(), None, "destroyed once");
+    }
+
+    #[test]
+    fn a_card_that_starts_solid_and_later_frosts_is_asked_for_in_order() {
+        // A decision that lands after the first update (a re-opened
+        // surface, or a session whose first card was solid) still asks
+        // for the object before any region.
+        let mut plan = BlurPlan::default();
+        assert!(plan.update(false, 316, 584, 2).is_empty());
+        assert_eq!(
+            plan.update(true, 316, 584, 2),
+            vec![
+                GetEffect,
+                Region {
+                    width: 632,
+                    height: 1168
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn the_blur_bit_is_read_from_known_and_unknown_capability_flags() {
+        use blur_manager::Capability;
+        assert!(!blur_capable(WEnum::Value(Capability::empty())));
+        assert!(blur_capable(WEnum::Value(Capability::Blur)));
+        // A newer compositor's extra bit makes the value unknown to this
+        // binding; the blur bit still counts.
+        assert!(blur_capable(WEnum::Unknown(1)));
+        assert!(blur_capable(WEnum::Unknown(0x81)));
+        assert!(!blur_capable(WEnum::Unknown(0x80)));
+        assert!(!blur_capable(WEnum::Unknown(0)));
+    }
+
+    #[test]
+    fn glass_support_follows_the_manager_and_its_blur_bit() {
+        // Without the global there is no blur and no capability to hear.
+        assert_eq!(glass_support_from(false, false), GlassSupport::default());
+        assert_eq!(
+            glass_support_from(false, true),
+            GlassSupport::default(),
+            "a bit is only heard through a bound manager"
+        );
+        // Bound without the bit: the protocol, not the capability.
+        assert_eq!(
+            glass_support_from(true, false),
+            GlassSupport {
+                blur: true,
+                corners: false,
+                capability: false,
+            }
+        );
+        assert_eq!(
+            glass_support_from(true, true),
+            GlassSupport {
+                blur: true,
+                corners: false,
+                capability: true,
+            },
+            "corners stay off until their binding lands"
+        );
     }
 }

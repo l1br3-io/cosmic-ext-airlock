@@ -82,6 +82,11 @@ resvg = { version = "0.45.1", default-features = false }
 # never derive), FromStr needs `parse`, fs/env need `std`; only `display`
 # is trimmed from the default set.
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+# The blur protocol's client (cosmic-glass): `ext_background_effect_v1`
+# is generated under the `staging` feature. The crate is already in the
+# tree through cosmic-client-toolkit, at the same version with the same
+# feature on; this entry names the direct use and adds no crate.
+wayland-protocols = { version = "0.32", features = ["staging"] }
 
 [dev-dependencies]
 # Test-only schema check for the `custom` shortcuts file: parse what
