@@ -2,7 +2,7 @@
 description: Implement tasks incrementally from module chunks — build, test, verify, commit. "auto" runs every task of one module in one unattended run.
 ---
 
-Load the `incremental-implementation` skill alongside `test-driven-development` with the `skill` tool, then discover the task's tech stack and load every additional skill the `Intent → skill mapping` in AGENTS.md calls for (see below).
+Load the `staying-inside-the-task` skill (the owner ruling that a task is done by what its text asks, and by that alone) alongside `incremental-implementation` and `test-driven-development` with the `skill` tool, then discover the task's tech stack and load every additional skill the `Intent → skill mapping` in AGENTS.md calls for (see below).
 
 ## Artifact layout (see AGENTS.md "Spec & task artifacts")
 
