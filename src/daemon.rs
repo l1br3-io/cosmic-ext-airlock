@@ -2229,13 +2229,15 @@ pub fn run() -> Result<(), RunError> {
                 PointerInput::Click { handle } => {
                     activate_row(&mut session, &mut gesture, &mut open, &snapshot, handle)?;
                 }
-                PointerInput::Close { handle } => {
-                    // The × (`close-window`): the press-time capture
-                    // closes the hovered row's windows through the
-                    // shared close path: the selection and query stay
+                PointerInput::Close { handle, app } => {
+                    // The × (`close-window`, `group-close`): the
+                    // press-time capture closes the pressed row's
+                    // windows through the shared close path: the one
+                    // window for a window row, every window of the app
+                    // for an app row. The selection and query stay
                     // wherever the gesture left them unless a doomed
                     // window sits under the selection.
-                    let doomed = doomed_for_open(&open, &snapshot, handle, false);
+                    let doomed = doomed_for_open(&open, &snapshot, handle, app);
                     close_set(
                         &mut session,
                         &mut gesture,
@@ -9297,6 +9299,30 @@ mod tests {
         session.tree_sel = 2; // a's second child
         assert!(prepare_close(session, &snap, &expanded, &[Handle(2)]));
         assert_eq!(session.tree_sel, 3, "b's tile, the sequence's next");
+    }
+
+    #[test]
+    fn the_strip_app_tile_closes_the_apps_live_windows() {
+        // `group-close` on the strip: an app tile's × dooms every live
+        // window of the app (the same derivation the tall tree uses),
+        // and the selection on the tile advances past the whole group
+        // to the next live tile. A window tile's × still dooms one.
+        let snap = grouped_two_apps();
+        let (mut open, expanded) = combined_session(&snap);
+        let session = open.as_mut().expect("open");
+        let doomed = doomed_handles(
+            session.tree.as_ref().expect("tree"),
+            &snap,
+            &session.domain,
+            session.listing,
+            Handle(1),
+            true,
+        );
+        assert_eq!(doomed, vec![Handle(1), Handle(2)], "a's two windows");
+        session.tree_sel = 0; // a's app tile
+        assert!(prepare_close(session, &snap, &expanded, &doomed));
+        assert_eq!(session.tree_sel, 3, "b's app tile, past a's windows");
+        assert_eq!(session.selected_handle(), Some(Handle(3)));
     }
 
     #[test]

@@ -983,12 +983,12 @@ impl PointerHandler for App {
                 // captured at the press. The bar's grab comes first
                 // (list-scroll, 2026-11-29): a press inside the thumb's
                 // zone begins a drag and is never a click or a close.
-                // Then the `close-window` split: a press inside the
-                // hovered row's × zone closes that row's window; any
-                // other press on a content row activates. Non-left
-                // buttons, presses not on any row, and presses on
-                // continuation rows (no handle) mean nothing to the
-                // switcher.
+                // Then the `close-window` split: a press inside a
+                // row's × zone closes that row's windows (an app row's
+                // whole app); any other press on a content row
+                // activates. Non-left buttons, presses not on any row,
+                // and presses on continuation rows (no handle) mean
+                // nothing to the switcher.
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     if let Some(grab) = self.overlay_scrollbar_grab_at(event.position) {
                         self.drag = Some(grab);
@@ -996,8 +996,10 @@ impl PointerHandler for App {
                         if let Some(overlay) = self.overlay.as_mut() {
                             overlay.touch();
                         }
-                    } else if let Some(handle) = self.overlay_close_target_at(event.position) {
-                        self.pointer_inputs.push(PointerInput::Close { handle });
+                    } else if let Some((handle, app)) = self.overlay_close_target_at(event.position)
+                    {
+                        self.pointer_inputs
+                            .push(PointerInput::Close { handle, app });
                     } else if let (_, Some(handle)) = self.overlay_row_handle_at(event.position) {
                         self.pointer_inputs.push(PointerInput::Click { handle });
                     }
@@ -1241,19 +1243,20 @@ impl App {
             .and_then(|card| card.model.rows.get(row)?.handle)
     }
 
-    /// The window a press at `position` closes (`close-window`): the
-    /// ×-zone hit-test evaluated against the live model at event
-    /// receipt, the same (x, y, scale) the row hit-test uses, so the
-    /// zone is exactly what the user saw (a vertical row's hint band, a
-    /// horizontal tile's top-right corner), resolved to the row's own
-    /// handle. `None` off the zone, on a header or continuation row, or
-    /// with no card shown: the press falls through to ordinary activation.
-    fn overlay_close_target_at(&self, position: (f64, f64)) -> Option<Handle> {
+    /// The close request a press at `position` carries (`close-window`,
+    /// `group-close`): the ×-zone hit-test evaluated against the live
+    /// model at event receipt, the same (x, y, scale) the row hit-test
+    /// uses, so the zone is exactly what the user saw (a vertical row's
+    /// hint band, a horizontal tile's top-right corner), resolved to
+    /// the row's own handle and whether it is an app row. `None` off
+    /// the zone, on a continuation row, or with no card shown: the
+    /// press falls through to ordinary activation.
+    fn overlay_close_target_at(&self, position: (f64, f64)) -> Option<(Handle, bool)> {
         let card = self.overlay.as_ref()?.card()?;
         let (x, y) = position;
         let scale = card.scale as f64;
         let row = card.model.close_zone_at(x * scale, y * scale, card.scale)?;
-        self.overlay_row_handle(row)
+        card.model.close_target(row)
     }
 
     /// The scroll bar's grab at a press on `position` (list-scroll,

@@ -702,9 +702,10 @@ fn combined_scenarios(
         palette: base,
     })
     .collect();
-    // The × reveal on the open run (`close-window`): pointer presence
-    // paints the close glyph in the hovered window tile's top-right
-    // corner — never on an app tile or the `…` tile.
+    // The × reveal on the open run (`close-window`, `group-close`):
+    // pointer presence paints the close glyph in the hovered tile's
+    // top-right corner — on a window tile and on an app tile alike,
+    // never on the `…` tile.
     let mut hovered = combined(
         &[("Files", 2), ("Editor", 5), ("Terminal", 3)],
         1,
@@ -862,9 +863,9 @@ fn horizontal_scenarios(
     })
     .collect();
 
-    // The × reveal (`close-window`): hovering a window tile paints the
-    // close glyph in its top-right corner, beside the badge — never on
-    // the `…` tile.
+    // The × reveal (`close-window`, `group-close`): hovering a tile
+    // paints the close glyph in its top-right corner, beside the badge —
+    // on a window tile and on an app tile alike, never on the `…` tile.
     let mut hovered = band(&titles[..3], 1, 3, None, text);
     hovered.hovered = Some(1);
     scenarios.push(Scenario {
@@ -1341,11 +1342,11 @@ fn scenarios(
         ),
         palette: base,
     });
-    // The close family (`close-window`, CW2): the × badge revealed on
-    // the icon under the pointer — a hovered leaf (its hint stays put
-    // beside it), a hovered child under its unhovered parent, and the
-    // hovered header that never reveals. Judged like every scenario on
-    // both polarities.
+    // The close family (`close-window`, `group-close`): the × badge
+    // revealed on the icon under the pointer — a hovered leaf (its hint
+    // stays put beside it), a hovered child under its unhovered parent,
+    // and a hovered app row, whose press closes every window of the
+    // app. Judged like every scenario on both polarities.
     let mut close_leaf = sized(OverlayModel {
         workspace: String::new(),
         rows: vec![
@@ -1373,16 +1374,16 @@ fn scenarios(
         model: close_child,
         palette: base,
     });
-    let mut close_header = tree_card(
+    let mut close_app = tree_card(
         vec![
             parent_row("firefox", 3, icons[0].clone(), true, true, Some(1)),
             child_row("firefox — docs", icons[1].clone(), false),
         ],
         0,
     );
-    close_header.hovered = Some(0);
+    close_app.hovered = Some(0);
     sheet.push(Scenario {
-        model: close_header,
+        model: close_app,
         palette: base,
     });
     // The long-list family (list-viewport), each windowed and sized by

@@ -1440,8 +1440,8 @@ pub struct OverlayModel {
     /// observations, validated against the rows this model just built,
     /// and the renderer paints the close badge on the row's icon (
     /// both cards share the badge, on the icon's top-right corner)
-    /// when the row is a window row (leaves, children, query rows,
-    /// never headers or continuations). `None` on every pointerless
+    /// when the row has a window to close (leaves, children, app rows,
+    /// query rows, never continuations). `None` on every pointerless
     /// card, so nothing paints without pointer presence.
     pub hovered: Option<usize>,
     /// The one caption (glance-tiles G3, 2026-11-09): the commit
@@ -1585,10 +1585,10 @@ impl OverlayModel {
     /// cell (the same footprint [`OverlayModel::row_at`] resolves, the
     /// profile's rhythm, the query strip's shift, the child indent) or
     /// a horizontal tile's icon cell (via [`OverlayModel::cell_at`]).
-    /// Both gate to window rows: a group header never offers a close,
-    /// and a continuation row has no window to close. The boundary
-    /// evaluates this at the press and closes the row's own event-time
-    /// handle.
+    /// Both close every row with a handle (`group-close`): an app row
+    /// and a window row offer the × alike, and only a continuation row
+    /// (no window) offers none. The boundary evaluates this at the
+    /// press and closes the row's own event-time handle.
     /// Whether the device-pixel point (`x`, `y`) grabs the card's scroll
     /// bar (list-scroll, 2026-11-29): inside the thumb, or within
     /// [`SCROLLBAR_FORGIVENESS`] of it on every side, and inside the
@@ -1613,6 +1613,18 @@ impl OverlayModel {
             && logical_x < (right + SCROLLBAR_FORGIVENESS) as f64
             && logical_y >= (top.saturating_sub(SCROLLBAR_FORGIVENESS)) as f64
             && logical_y < (bottom + SCROLLBAR_FORGIVENESS) as f64
+    }
+
+    /// The close request a press on `row` carries (`close-window`,
+    /// `group-close`): the row's event-time handle, and whether the row
+    /// is an app row (`RowKind::Parent`) whose press closes the app's
+    /// whole window set. A parent and its front child share a handle,
+    /// so the flag is what tells the daemon which row was pressed.
+    /// `None` on a continuation row: it has no window to close.
+    pub fn close_target(&self, row: usize) -> Option<(Handle, bool)> {
+        let row_model = self.rows.get(row)?;
+        let handle = row_model.handle?;
+        Some((handle, row_model.kind == RowKind::Parent))
     }
 
     /// The ×'s click territory on a vertical row, the row's own band.
@@ -1650,13 +1662,12 @@ impl OverlayModel {
     }
 }
 
-/// Whether a row offers the × (`close-window`): a window row (a leaf,
-/// a group child, or a query row) whose handle resolves the window it
-/// closes. Group headers close their app's front window through
-/// Alt+minus but never reveal a pointer target, and a continuation row
+/// Whether a row offers the × (`close-window`, `group-close`): any row
+/// with a window to close. An app row (`RowKind::Parent`) closes its
+/// whole app, a leaf or child row its own window; a continuation row
 /// has no window at all.
 fn closeable(row: &RowModel) -> bool {
-    row.handle.is_some() && row.kind != RowKind::Parent
+    row.handle.is_some()
 }
 
 /// The × badge's rectangle over an icon cell, logical px: the icon's
@@ -3513,11 +3524,12 @@ pub fn render(
                 );
             }
         }
-        // The × reveal (`close-window`): pointer presence on a window
-        // row claims the icon's top-right corner, the same knockout
-        // badge the horizontal tiles paint, so the affordance is one
-        // vocabulary on both cards. Headers and continuations never
-        // reveal, whatever the pointer does.
+        // The × reveal (`close-window`, `group-close`): pointer
+        // presence on a row with a window claims the icon's top-right
+        // corner, the same knockout badge the horizontal tiles paint,
+        // so the affordance is one vocabulary on both cards and on app
+        // rows and window rows alike. Continuations never reveal,
+        // whatever the pointer does.
         if model.hovered == Some(index) && closeable(row) {
             paint_close_badge(canvas, stride, scale, cell_x, cell_y, ICON, palette);
         }
@@ -3923,12 +3935,10 @@ fn render_band(
                 }
             }
         }
-        // The × reveal (`close-window`): pointer presence on a window
-        // tile claims the top-right corner of its icon, the same
-        // knockout badge the vertical rows paint. App tiles (group
-        // headers) and the `…` tile never reveal, whatever the pointer
-        // does; app tiles still close their front window through
-        // Alt+minus.
+        // The × reveal (`close-window`, `group-close`): pointer
+        // presence on a tile with a window claims the top-right corner
+        // of its icon, the same knockout badge the vertical rows paint.
+        // App tiles reveal like window tiles; the `…` tile never does.
         if model.hovered == Some(index) && closeable(tile) {
             paint_close_badge(
                 canvas,
@@ -4453,13 +4463,14 @@ pub enum PointerInput {
     /// motion, addressing the handle captured at the press. Presses on
     /// continuation rows queue nothing.
     Click { handle: Handle },
-    /// Left-button press inside the hovered row's × zone
-    /// (`close-window`): close that row's window: the handle captured
-    /// at the press, the same event-time resolution
-    /// [`PointerInput::Click`] carries. The boundary's click split
-    /// produces this only on the vertical card's window rows; every
-    /// other press activates.
-    Close { handle: Handle },
+    /// Left-button press inside a row's × zone (`close-window`,
+    /// `group-close`): close the row's windows: the handle captured at
+    /// the press, the same event-time resolution
+    /// [`PointerInput::Click`] carries, and whether the row is an app
+    /// row, whose press closes every window of the app. The boundary's
+    /// click split produces this only inside a content row's badge;
+    /// every other press activates.
+    Close { handle: Handle, app: bool },
     /// One discrete wheel notch, riding the existing [`Direction`]
     /// vocabulary.
     Wheel(Direction),
@@ -9894,10 +9905,11 @@ mod tests {
     }
 
     #[test]
-    fn the_close_zone_refuses_headers_and_continuations() {
-        // A group header closes nothing from its icon ("close an app"
-        // is not this module), and a continuation affordance has no
-        // window to close. Children are window rows like leaves.
+    fn the_close_zone_is_the_app_rows_icon_badge() {
+        // `group-close`: an app row offers the same × a window row
+        // does, on the same icon corner; a press just outside its badge
+        // still activates, and a continuation row still has no window
+        // to close. Children are window rows like leaves.
         let mut model = hit_model(3);
         model.rows[0].kind = RowKind::Parent;
         model.rows[2].handle = None;
@@ -9908,8 +9920,14 @@ mod tests {
         let (x, y) = center(&model, 0);
         assert_eq!(
             model.close_zone_at(x, y, 1),
+            Some(0),
+            "an app row offers its icon's badge"
+        );
+        let (left, top, _, _) = close_row_zone(&model, 0).expect("row");
+        assert_eq!(
+            model.close_zone_at(left as f64 - 0.5, top as f64, 1),
             None,
-            "a header never offers its icon's badge"
+            "one pixel outside the badge is icon land"
         );
         let (x, y) = center(&model, 1);
         assert_eq!(
@@ -9996,11 +10014,11 @@ mod tests {
     }
 
     #[test]
-    fn the_horizontal_close_zone_refuses_app_tiles_and_continuations() {
-        // An app tile closes its front window through Alt+minus but is
-        // not a pointer target ("close an app" is not this module), and
-        // the `…` tile has no window to close. Window tiles (the flat
-        // band's leaves and the open run's children) are the zone.
+    fn the_horizontal_close_zone_is_the_app_tiles_icon_badge() {
+        // `group-close` on the band: an app tile offers the same × the
+        // window tiles do; one pixel outside its badge is icon land,
+        // and the `…` tile has no window to close. Window tiles (the
+        // flat band's leaves and the open run's children) are the zone.
         let mut model = build_band(&band_snapshot(4), Handle(2), 4, None).expect("builds");
         model.rows[0].kind = RowKind::Parent;
         model.rows[3].handle = None;
@@ -10012,8 +10030,14 @@ mod tests {
         let (x, y) = center(0);
         assert_eq!(
             model.close_zone_at(x as f64, y as f64, 1),
+            Some(0),
+            "an app tile offers its ×"
+        );
+        let (left, top, _, _) = close_tile_zone(TILE_PAD_X);
+        assert_eq!(
+            model.close_zone_at(left as f64 - 0.5, top as f64, 1),
             None,
-            "an app tile never offers its ×"
+            "one pixel outside the badge is icon land"
         );
         let (x, y) = center(1);
         assert_eq!(
@@ -10030,7 +10054,39 @@ mod tests {
     }
 
     #[test]
-    fn hover_presence_paints_the_close_badge_on_window_rows_only() {
+    fn the_close_request_carries_the_pressed_rows_kind() {
+        // `group-close`: a press in a parent row's zone is an app-row
+        // press (`app: true`), a window row's is not; a continuation
+        // row resolves nothing. The boundary forwards both at the
+        // press, the same event-time capture the handle gets.
+        let mut model = hit_model(3);
+        model.rows[0].kind = RowKind::Parent;
+        model.rows[2].handle = None;
+        assert_eq!(
+            model.close_target(0),
+            Some((Handle(1), true)),
+            "the app row"
+        );
+        assert_eq!(
+            model.close_target(1),
+            Some((Handle(2), false)),
+            "a window row"
+        );
+        assert_eq!(model.close_target(2), None, "a continuation row");
+
+        let mut band = build_band(&band_snapshot(4), Handle(2), 4, None).expect("builds");
+        band.rows[0].kind = RowKind::Parent;
+        let app = band.rows[0].handle.expect("the app tile's front window");
+        assert_eq!(band.close_target(0), Some((app, true)), "the app tile");
+        assert_eq!(
+            band.close_target(1),
+            Some((Handle(2), false)),
+            "a window tile"
+        );
+    }
+
+    #[test]
+    fn hover_presence_paints_the_close_badge_on_the_hovered_row() {
         // Pointer presence is what reveals the ×: a hovered leaf's icon
         // gains the badge it did not carry without the hover, while a
         // header hovered the same way paints byte-identically to the
@@ -10077,17 +10133,76 @@ mod tests {
                 }
             }
         }
-        // The refusal: a hovered header paints nothing over the
-        // pointerless card, and neither does a hovered continuation.
-        let mut header_model = hit_model(3);
-        header_model.rows[0].kind = RowKind::Parent;
-        let header_base = rendered(&header_model, 2);
-        header_model.hovered = Some(0);
-        assert_eq!(
-            rendered(&header_model, 2).0,
-            header_base.0,
-            "a hovered header is byte-identical to no hover"
+        // The app row's reveal (`group-close`): a hovered parent paints
+        // the same badge a window row does, pixel for pixel at the same
+        // icon cell, and no other row changes under its hover.
+        let mut app_model = hit_model(3);
+        app_model.rows[0].kind = RowKind::Parent;
+        let app_base = rendered(&app_model, 2);
+        app_model.hovered = Some(0);
+        let app_revealed = rendered(&app_model, 2);
+        assert_ne!(
+            app_revealed.0, app_base.0,
+            "the hovered app row paints the ×"
         );
+        let mut window_model = hit_model(3);
+        window_model.hovered = Some(1);
+        let window_revealed = rendered(&window_model, 2);
+        let badge = |model: &OverlayModel, row: usize| {
+            let (icon_left, icon_top) = row_icon_origin(model, row).expect("row");
+            close_badge_rect(icon_left, icon_top, ICON)
+        };
+        let (app_left, app_top, app_right, app_bottom) = badge(&app_model, 0);
+        let (window_left, window_top, window_right, window_bottom) = badge(&window_model, 1);
+        assert_eq!(
+            (app_right - app_left, app_bottom - app_top),
+            (window_right - window_left, window_bottom - window_top),
+            "one badge on both kinds of row"
+        );
+        for dx in 0..(app_right - app_left) {
+            for dy in 0..(app_bottom - app_top) {
+                assert_eq!(
+                    pixel(
+                        &app_revealed.0,
+                        app_revealed.1,
+                        (app_left + dx) * 2,
+                        (app_top + dy) * 2
+                    ),
+                    pixel(
+                        &window_revealed.0,
+                        window_revealed.1,
+                        (window_left + dx) * 2,
+                        (window_top + dy) * 2
+                    ),
+                    "the app row's badge pixel is a window row's"
+                );
+            }
+        }
+        // An app row that is not hovered paints none: hovering its
+        // child leaves its icon exactly as the pointerless card had it.
+        app_model.hovered = Some(1);
+        let app_other_hover = rendered(&app_model, 2);
+        for dx in 0..(app_right - app_left) {
+            for dy in 0..(app_bottom - app_top) {
+                assert_eq!(
+                    pixel(
+                        &app_other_hover.0,
+                        app_other_hover.1,
+                        (app_left + dx) * 2,
+                        (app_top + dy) * 2
+                    ),
+                    pixel(
+                        &app_base.0,
+                        app_base.1,
+                        (app_left + dx) * 2,
+                        (app_top + dy) * 2
+                    ),
+                    "the unhovered app row paints no badge"
+                );
+            }
+        }
+        // The refusal: a hovered continuation paints nothing over the
+        // pointerless card.
         let mut dots_model = hit_model(3);
         dots_model.rows[2].handle = None;
         dots_model.rows[2].title = String::new();
@@ -10101,7 +10216,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_presence_paints_the_close_glyph_on_horizontal_window_tiles_only() {
+    fn hover_presence_paints_the_close_glyph_on_the_hovered_tile() {
         // The band's reveal twin: a hovered window tile gains the ×'s
         // ink in its top-right corner, every other tile is untouched,
         // and a hovered app tile or `…` tile paints byte-identically
@@ -10138,15 +10253,37 @@ mod tests {
         }
         // The refusal: a hovered app tile and a hovered continuation
         // paint nothing over the pointerless card.
-        let mut app_model = build_band(&band_snapshot(4), Handle(2), 4, None).expect("builds");
+        // The app tile's reveal (`group-close`): a hovered app tile
+        // paints the same badge a window tile does, pixel for pixel at
+        // the same icon cell and selection state.
+        let mut app_model = build_band(&band_snapshot(4), Handle(1), 4, None).expect("builds");
         app_model.rows[0].kind = RowKind::Parent;
         let app_base = rendered(&app_model, 2);
         app_model.hovered = Some(0);
-        assert_eq!(
-            rendered(&app_model, 2).0,
-            app_base.0,
-            "a hovered app tile is byte-identical to no hover"
+        let app_revealed = rendered(&app_model, 2);
+        assert_ne!(
+            app_revealed.0, app_base.0,
+            "the hovered app tile paints the ×"
         );
+        let mut window_model = build_band(&band_snapshot(4), Handle(1), 4, None).expect("builds");
+        window_model.hovered = Some(0);
+        let window_revealed = rendered(&window_model, 2);
+        let (left, top, right, bottom) = close_badge_rect(
+            TILE_PAD_X + (TILE_W - TILE_ICON) / 2,
+            band_icon_top(),
+            TILE_ICON,
+        );
+        for x in left * 2..right * 2 {
+            for y in top * 2..bottom * 2 {
+                assert_eq!(
+                    pixel(&app_revealed.0, app_revealed.1, x, y),
+                    pixel(&window_revealed.0, window_revealed.1, x, y),
+                    "the app tile's badge is a window tile's"
+                );
+            }
+        }
+        // The refusal: a hovered continuation tile paints nothing over
+        // the pointerless card.
         let mut dots_model = build_band(&band_snapshot(4), Handle(2), 4, None).expect("builds");
         dots_model.rows[3].handle = None;
         let dots_base = rendered(&dots_model, 2);
