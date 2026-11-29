@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::switcher::{Scope, Workspace, WorkspaceId};
+use crate::switcher::{Scope, Workspace, WorkspaceId, shares_monitor_set};
 use crate::ui::{
     self, ColumnsSetting, LayoutSetting, SelectionSetting, ThemeSetting, WidthSetting,
 };
@@ -61,8 +61,8 @@ impl WorkspaceRule {
 pub enum WorkspaceRef {
     /// Matches a workspace COSMIC reports with exactly this name.
     Name(String),
-    /// Matches the workspace at this 1-based position in
-    /// coordinates-sorted order.
+    /// Matches the workspace at this 1-based position within the
+    /// monitor's own workspace list, coordinates-sorted.
     Position(u32),
 }
 
@@ -166,7 +166,7 @@ impl Default for Settings {
 pub struct ActiveWorkspace<'a> {
     /// Compositor-reported name; `None` when the workspace is unnamed.
     pub name: Option<&'a str>,
-    /// 1-based position in coordinates-sorted workspace order.
+    /// 1-based position within the monitor's own workspace list.
     pub position: u32,
 }
 
@@ -197,14 +197,20 @@ fn last_matching(
     settings.workspaces.iter().rev().find(|rule| matches(rule))
 }
 
-/// Name and 1-based position of `active` within `workspaces`, the position
-/// being the index in coordinates-sorted (lexicographic) order. `None`
-/// when the active workspace is absent from the list.
+/// Name and 1-based position of `active` within the workspace list of the
+/// monitors showing it: the position is the index in
+/// coordinates-sorted (lexicographic) order inside that list, so each
+/// monitor numbers its own workspaces from 1 (display-workspace,
+/// 2026-11-29). `None` when the active workspace is absent from the list.
 pub fn active_workspace(
     workspaces: &[Workspace],
     active: WorkspaceId,
 ) -> Option<ActiveWorkspace<'_>> {
-    let mut sorted: Vec<&Workspace> = workspaces.iter().collect();
+    let invoking = workspaces.iter().find(|workspace| workspace.id == active)?;
+    let mut sorted: Vec<&Workspace> = workspaces
+        .iter()
+        .filter(|workspace| shares_monitor_set(invoking, workspace))
+        .collect();
     sorted.sort_by(|a, b| a.coordinates.cmp(&b.coordinates));
     let (index, workspace) = sorted
         .into_iter()
@@ -837,7 +843,10 @@ pub(crate) const CONFIG_SUBDIR: &str = "airlock-dev";
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+    use crate::switcher::OutputId;
 
     // --- Parse ---------------------------------------------------------
 
@@ -2291,16 +2300,19 @@ isolated = false
                 id: WorkspaceId(30),
                 name: String::new(),
                 coordinates: vec![2, 0],
+                outputs: HashSet::new(),
             },
             Workspace {
                 id: WorkspaceId(10),
                 name: "code".to_owned(),
                 coordinates: vec![0, 0],
+                outputs: HashSet::new(),
             },
             Workspace {
                 id: WorkspaceId(20),
                 name: String::new(),
                 coordinates: vec![1, 0],
+                outputs: HashSet::new(),
             },
         ];
         let first = active_workspace(&workspaces, WorkspaceId(10)).expect("known workspace");
@@ -2312,12 +2324,59 @@ isolated = false
         assert_eq!(third.position, 3);
     }
 
+    /// One workspace in a numbering test: id, name, coordinates, monitors.
+    fn workspace(id: u64, name: &str, coordinates: [u32; 2], monitors: &[u64]) -> Workspace {
+        Workspace {
+            id: WorkspaceId(id),
+            name: name.to_owned(),
+            coordinates: coordinates.to_vec(),
+            outputs: monitors.iter().copied().map(OutputId).collect(),
+        }
+    }
+
+    #[test]
+    fn active_workspace_numbers_within_the_monitors_own_workspace_set() {
+        // Two monitors, "Displays have separate workspaces": A shows a
+        // three-workspace stack, B a two-workspace one, and both use the
+        // same coordinate grid. Each stack numbers from 1 on its own.
+        let workspaces = vec![
+            workspace(40, "four", [0, 0], &[2]),
+            workspace(10, "one", [0, 0], &[1]),
+            workspace(50, "", [0, 1], &[2]),
+            workspace(20, "two", [0, 1], &[1]),
+            workspace(30, "three", [0, 2], &[1]),
+        ];
+        let second_of_b = active_workspace(&workspaces, WorkspaceId(50)).expect("known workspace");
+        assert_eq!(second_of_b.position, 2);
+        assert_eq!(second_of_b.name, None, "empty name means unnamed");
+        let second_of_a = active_workspace(&workspaces, WorkspaceId(20)).expect("known workspace");
+        assert_eq!(second_of_a.position, 2);
+        assert_eq!(second_of_a.name, Some("two"), "names resolve as before");
+    }
+
+    #[test]
+    fn active_workspace_on_one_monitor_keeps_todays_positions() {
+        // Every workspace on the same monitors: one set, so the numbers
+        // are the global coordinates order, exactly as before.
+        let monitors = [1];
+        let workspaces = vec![
+            workspace(30, "", [2, 0], &monitors),
+            workspace(10, "code", [0, 0], &monitors),
+            workspace(20, "", [1, 0], &monitors),
+        ];
+        let first = active_workspace(&workspaces, WorkspaceId(10)).expect("known workspace");
+        assert_eq!(first.position, 1);
+        let third = active_workspace(&workspaces, WorkspaceId(30)).expect("known workspace");
+        assert_eq!(third.position, 3);
+    }
+
     #[test]
     fn active_workspace_on_an_unknown_workspace_is_none() {
         let workspaces = vec![Workspace {
             id: WorkspaceId(1),
             name: String::new(),
             coordinates: vec![0, 0],
+            outputs: HashSet::new(),
         }];
         assert_eq!(active_workspace(&workspaces, WorkspaceId(99)), None);
     }

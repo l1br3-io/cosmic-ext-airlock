@@ -3,6 +3,47 @@
 Consumer-facing changes, newest first. Phrased around what you can
 observe, not internal mechanics.
 
+## [Unreleased]
+
+### Changed
+
+- **`airlock list` names your monitors.** It prints an `outputs:` line
+  with each monitor's name, logical size and scale, and every workspace
+  and window line now carries the monitor it is on, so a multi-monitor
+  report arrives with the evidence to read it.
+
+### Fixed
+
+- **Under "Displays have separate workspaces", Alt+Tab lists only the
+  display's windows.** With COSMIC's per-display workspaces, a gesture
+  on one monitor used to offer the other monitor's apps too. It now
+  lists the windows of the workspaces that monitor is showing, sticky
+  windows where they sit, and leaves the other display alone. The
+  all-windows key (Alt+Esc) and `isolated = false` rules still list
+  everything, and under "Workspaces span displays" nothing changes. The
+  daemon log names the resolved scope: `windows: this display` or
+  `windows: all displays`.
+- **Multi-monitor: the right workspaces list on each display.** COSMIC
+  keeps one active workspace per output (or per output set when
+  workspaces span displays), but Airlock kept only one of them, so
+  windows went missing from the card. Under "Workspaces span displays"
+  the card now lists every visible workspace's windows; under "Displays
+  have separate workspaces" it lists the workspaces shown on the
+  display it opened on, so each display offers its own apps.
+  `airlock list` names all of them either way.
+- **Multi-monitor: the card opens on the display you are using.** It
+  used to always open on the first output, and its size and density were
+  read from that output too. The card now opens on the display the
+  pointer is on, at that display's scale and width, and stays there for
+  the gesture; the daemon log names the monitor it chose.
+- **Multi-monitor: workspace rules, the label and the numbers follow the
+  display under the pointer.** `[[workspace]]` entries and
+  `show_workspace` resolved against the first display's workspace, and
+  `index` and "# Workspace N" counted every workspace on every display.
+  All three now read the workspace shown on the display where the
+  gesture started, with positions counted within that display's own
+  workspace list.
+
 ## [0.4.6] — 2026-11-15
 
 ### Fixed

@@ -55,8 +55,9 @@ fn user_is_dark_path() -> Option<PathBuf> {
 /// The user's COSMIC store root: `$XDG_CONFIG_HOME` (absolute) else
 /// `$HOME/.config`, plus `cosmic`, cosmic-config's `Config::new_inner`
 /// rule, the same one the installer and `settings` use. `None` when
-/// the environment names neither.
-fn user_cosmic_root() -> Option<PathBuf> {
+/// the environment names neither. Crate-visible so `workspace_mode`
+/// reads the same root (display-scope, 2026-11-29).
+pub(crate) fn user_cosmic_root() -> Option<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
@@ -96,8 +97,9 @@ fn parse_preference(bytes: &[u8]) -> Option<bool> {
 // cosmic-settings owns; it never writes them and never creates the
 // directories cosmic-config's `Config::new` does as a side effect.
 
-/// The system-wide COSMIC store root (xdg data prefix `cosmic`).
-const SYSTEM_COSMIC_ROOT: &str = "/usr/share/cosmic";
+/// The system-wide COSMIC store root (xdg data prefix `cosmic`),
+/// crate-visible to `workspace_mode` (display-scope, 2026-11-29).
+pub(crate) const SYSTEM_COSMIC_ROOT: &str = "/usr/share/cosmic";
 
 /// The per-polarity theme store ids (`cosmic-theme`'s `DARK_THEME_ID` /
 /// `LIGHT_THEME_ID`): accents are real per-polarity values, not one
@@ -160,8 +162,9 @@ fn accent_base_at(
 /// default). Each rung is one read-only `read_to_string`; nothing is
 /// ever created. A rung whose text does not parse is a miss and the
 /// ladder continues; the answer is the first value, or `None` with
-/// every rung labeled, never a panic.
-fn ladder_at<T>(
+/// every rung labeled, never a panic. Crate-visible: `workspace_mode`
+/// reads the mode through the same ladder (display-scope, 2026-11-29).
+pub(crate) fn ladder_at<T>(
     user_root: Option<&Path>,
     system_root: &Path,
     id: &str,

@@ -6,14 +6,19 @@ after meaningful changes, and always before calling a build release-ready.
 
 Setup: a COSMIC session with windows on **at least two workspaces**, one of
 them sticky, at least one minimized, and at least one application with two
-windows on the current workspace (a second terminal is enough). Build and
-install first (`just install`), so the presses below exercise the installed
-binary.
+windows on the current workspace (a second terminal is enough). The
+multi-monitor placement checks at the end of section 3 also need a second
+monitor at a different scale. Build and install first (`just install`), so
+the presses below exercise the installed binary.
 
 ## 1. State layer
 
-- [ ] `airlock list` prints every toplevel with title, app id, state flags,
-      and workspace set, and names the active workspace
+- [ ] `airlock list` prints every monitor once with its logical size and
+      scale, every toplevel with title, app id, state flags, workspace set,
+      and the monitors it is on, and every workspace with its monitor,
+      naming the active (visible) workspaces
+- [ ] The `outputs:` line matches the real monitors: name, logical size and
+      scale as COSMIC's Displays settings show them
 - [ ] Output matches what the dock/overview shows for the same windows
 
 ## 2. Terminal cycling and isolation
@@ -453,6 +458,44 @@ binary.
       same way (no × needed); closing never adds a window back
 - [ ] Regression: without closing anything, every card, key, and click
       behaves exactly as before
+
+### Multi-monitor placement (the card follows the pointer)
+
+- [ ] With the pointer on each monitor in turn, press Alt+Tab: the card
+      opens on that monitor, at that monitor's density and width
+- [ ] With the keyboard focus on a window on the other monitor, the card
+      still opens where the pointer is
+- [ ] Move the pointer to the other monitor while the card is up: the
+      card stays where it opened
+- [ ] Alt+Esc behaves the same on both monitors
+- [ ] The daemon log shows one `overlay on … (enter)` line per gesture,
+      naming the monitor the card opened on; no fallback line
+- [ ] The card never appears at the wrong density: titles and icons stay
+      crisp on the lower-scale monitor too, no upscaled blur
+- [ ] Workspace rules and the label follow the pointer. Under COSMIC's
+      "Displays have separate workspaces", with a differently named
+      workspace active on each monitor, Alt+Tab under the pointer on each
+      monitor shows that monitor's workspace name, and an
+      `isolated = false` rule set for it applies there (the other
+      monitor's name and rule do not)
+- [ ] Repeat under "Workspaces span displays": the same label and rule
+      apply with the pointer on either monitor
+- [ ] `index = 2` targets the second workspace of the monitor under the
+      pointer, not the second workspace counted across both monitors
+- [ ] Under "Displays have separate workspaces", Alt+Tab on each monitor
+      lists only that monitor's windows: with one window open on each
+      monitor, the card offers the window on the monitor you pressed on,
+      not both
+- [ ] Under the same setting, a sticky window lists only on the monitor
+      it sits on, and a window straddling both lists on both
+- [ ] Under the same setting, the daemon log says
+      `windows: this display` on every gesture
+- [ ] Switch COSMIC to "Workspaces span displays": both displays'
+      visible workspaces list again, the log says `windows: all displays`,
+      and the label, `index` rules and numbers still follow the pointer's
+      monitor
+- [ ] Under "Displays have separate workspaces", the Alt+Esc family and
+      an `isolated = false` rule still list every window on both displays
 
 ## 4. Takeover and restore
 

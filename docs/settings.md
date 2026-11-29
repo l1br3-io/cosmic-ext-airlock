@@ -1,6 +1,10 @@
 # Settings
 
-By default, Airlock seals Alt+Tab to the current workspace. A config file
+By default, Airlock seals Alt+Tab to the current workspace. Under
+COSMIC's "Workspaces span displays" that is every workspace either
+display is showing, so both screens' windows list. Under "Displays have
+separate workspaces" the list follows the monitor the gesture started
+on, so each screen lists its own windows. A config file
 can opt individual workspaces out: there the switcher lists every
 non-minimized window across **all** workspaces — parked windows join
 after the live ones with `show_minimized = true` — most-recently-used
@@ -51,7 +55,7 @@ name = "code"          # matches a workspace COSMIC reports as named "code"
 isolated = true        # the default — shown for completeness
 
 [[workspace]]
-index = 2              # the 2nd workspace in COSMIC's order, named or not
+index = 2              # the 2nd workspace on the monitor you press on, named or not
 isolated = false       # Alt+Tab here cycles all windows, workspace-grouped
 ```
 
@@ -63,7 +67,7 @@ flag:
 | Key | Type | Meaning |
 |-----|------|---------|
 | `name` | string | Matches a workspace COSMIC reports with exactly this name |
-| `index` | whole number ≥ 1 | Matches the workspace at this 1-based position |
+| `index` | whole number ≥ 1 | Matches the workspace at this 1-based position within the monitor's own workspace list |
 | `isolated` | boolean | `true` (default): only this workspace's windows; `false`: all windows, grouped by workspace (this workspace's first) |
 
 An entry needs `name` or `index` — never both.
@@ -89,10 +93,12 @@ all-windows binding holds (see [All windows key](#all-windows-key)).
   live on every press: rename `code` to `dev` in COSMIC and the rule
   stops matching that workspace on the next invocation — and matches
   whichever workspace later takes the name `code`.
-- **Positions shift with the grid.** `index` is the workspace's 1-based
-  place in COSMIC's order (sorted by grid coordinates). Creating,
-  removing, or moving workspaces re-points an `index` rule at whatever
-  now sits there. Prefer `name` for workspaces you have named.
+- **Positions count within a monitor's list.** `index` is the workspace's
+  1-based place among the workspaces shown on the same monitor, sorted by
+  grid coordinates, so a second monitor's copies do not push the numbers
+  along. Creating, removing, or moving workspaces re-points an `index`
+  rule at whatever now sits there. Prefer `name` for workspaces you have
+  named.
 - **Out-of-range `index` matches nothing** — that workspace falls back to
   the isolated default.
 - **Duplicates are allowed; the last entry wins.** If several entries
@@ -401,15 +407,18 @@ last-good settings apply.
 
 ## Show workspace
 
-`show_workspace = true` labels the card with the workspace you pressed
-on: its name, small — used verbatim when it is real words. A workspace
-whose name is itself just digits (COSMIC's numeric default) or that has
-no name gets the synthesized **"# Workspace N"** — the digits, or the
-same 1-based position `index` rules count, so the label and the config
-name the same workspace the same way; the `#` mark is the one glyph
-every text face paints. The line sits at the top left of a vertical
-card and the bottom center of a horizontal one. A long name truncates
-with `…`; the label never widens the card.
+`show_workspace = true` labels the card with the workspace shown on the
+monitor where the gesture started: its name, small — used verbatim when
+it is real words. A workspace whose name is itself just digits (COSMIC's
+numeric default) or that has no name gets the synthesized **"# Workspace
+N"** — the digits, or the 1-based position within that monitor's own
+workspace list, the same position `index` rules count, so the label and
+the config name the same workspace the same way; the `#` mark is the one
+glyph every text face paints. The window list follows the same monitor
+under "Displays have separate workspaces", so the label names the
+workspace whose windows you are choosing between. The line sits at the
+top left of a vertical card and the bottom center of a horizontal one.
+A long name truncates with `…`; the label never widens the card.
 
 The label answers one question at a glance — *which workspace is this
 card anchored to* — which matters most where `isolated = false` makes
@@ -573,6 +582,13 @@ A bad config never breaks switching:
 - With the band open, set `columns = 3`, then `columns = 12` — each
   applies on the next press; on `"auto"` the band refits when the
   gesture starts on a different-sized output
+- Move the pointer to the second display and press Alt+Tab; the card
+  opens there, sized for that display's scale and width, and lists both
+  displays' windows
+- With a workspace rule and `show_workspace = true`, press Alt+Tab under
+  the pointer on each monitor: the label names that monitor's workspace,
+  the rule set for it applies there and not on the other monitor, and
+  `index = 2` picks the second workspace of that monitor's own list
 - Set `width = "100%"`; the next Alt+Tab's card spans the output's
   logical width, its rows or tiles left-aligned inside it. Set
   `width = 400` on a card that needs more and the card stays as wide

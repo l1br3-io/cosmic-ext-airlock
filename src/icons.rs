@@ -466,6 +466,7 @@ fn tint_text_color(bitmap: &mut IconBitmap, color: u32) {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::collections::HashSet;
     use std::rc::Rc;
 
     /// A 10×10 SVG: the left half opaque red, the right half empty.
@@ -988,16 +989,19 @@ mod tests {
             app_id: "org.test.e2e".into(),
             state: switcher::State::ACTIVATED,
             workspaces: [switcher::WorkspaceId(1)].into(),
+            outputs: HashSet::new(),
             last_activated: 1,
         };
         let snap = Snapshot {
             toplevels: vec![toplevel],
             workspaces: Vec::new(),
-            active: Some(switcher::WorkspaceId(1)),
+            outputs: Vec::new(),
+            visible: vec![switcher::WorkspaceId(1)],
         };
 
         let model = overlay_model(
             &snap,
+            &snap.visible,
             Handle(1),
             Scope::CurrentWorkspace,
             &cache,
@@ -1021,6 +1025,7 @@ mod tests {
         // An unprepared scale is a plain miss: the row draws the glyph.
         let model = overlay_model(
             &snap,
+            &snap.visible,
             Handle(1),
             Scope::CurrentWorkspace,
             &cache,

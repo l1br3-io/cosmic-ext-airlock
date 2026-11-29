@@ -11,9 +11,12 @@ use std::time::{Duration, Instant};
 
 use crate::ipc::{self, Direction, IpcError};
 use crate::settings::{self, ReadError, Reload, SettingsSource};
-use crate::switcher::{self, Handle, Listing, Scope, Snapshot, State, Toplevel, WorkspaceId};
+use crate::switcher::{
+    self, Handle, Listing, OutputId, Scope, Snapshot, State, Toplevel, WindowScope, WorkspaceId,
+};
 use crate::ui::{Gesture, GestureInput, GestureOutput, PointerHover, PointerInput};
 use crate::wayland;
+use crate::workspace_mode::WorkspaceMode;
 
 /// How long after the last activity the serve loop keeps polling fast.
 const ACTIVITY_WINDOW: Duration = Duration::from_millis(250);
@@ -92,13 +95,19 @@ impl Mru {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Switch {
     ring: switcher::Ring,
+    /// The workspace the session opened on: the invoking monitor's active
+    /// workspace at open ([`Snapshot::primary_on`], display-workspace,
+    /// 2026-11-29), the first visible workspace when no monitor is known.
+    /// [`session_holds`] keeps the session while this workspace stays
+    /// visible on any output: a switch on the invoking monitor voids the
+    /// gesture, a change on the other monitor does not.
     workspace: WorkspaceId,
     /// The session's workspace label (workspace-label W4, 2026-11-09):
-    /// the invoking workspace's name (or "Workspace N") derived once
-    /// at open beside the scope and frozen for the session's life;
-    /// empty whenever `show_workspace` is off. Written by the serve
-    /// loop the moment the session opens, exactly the `width_floor`
-    /// pattern: `ring_step` never sees the settings.
+    /// the name (or "Workspace N") of the workspace shown on the invoking
+    /// monitor, derived once at open beside the scope and frozen for the
+    /// session's life; empty whenever `show_workspace` is off. Written by
+    /// the serve loop the moment the session opens, exactly the
+    /// `width_floor` pattern: `ring_step` never sees the settings.
     workspace_label: String,
     /// The listing this session froze at open: the workspace scope and
     /// the minimized flag (minimized-listing, 2026-11-15), resolved once
@@ -106,6 +115,14 @@ pub struct Switch {
     /// landing mid-gesture changes nothing until the next press.
     /// Mid-gesture re-validation reads this, never the settings.
     listing: Listing,
+    /// The workspace domain this session listed from, frozen at open
+    /// (display-scope, 2026-11-29): the visible workspaces the ring and
+    /// the tree were built on, narrowed to the invoking monitor once the
+    /// open path says so, `snapshot.visible` otherwise. Every
+    /// mid-gesture revalidation (commit target, grouped rows, the card's
+    /// models) reads this, never the live visible list, so a change on
+    /// the other monitor can neither re-admit nor drop a row.
+    domain: Vec<WorkspaceId>,
     /// The app a same-app session lists windows of, or `None` for a plain
     /// Alt+Tab session. Chosen once at open and never re-derived: fresh
     /// snapshots are re-filtered by it, but a mid-gesture press never
@@ -144,19 +161,33 @@ pub struct Switch {
     /// the `columns` setting and frozen with the layout. Binds
     /// `layout = "horizontal"` only; the vertical card never reads it.
     columns: crate::ui::ColumnsSetting,
-    /// The `columns` setting resolved against the invoking output's
-    /// logical width, computed by the serve loop at open (the one
-    /// place that sees both) and frozen with everything else: an
-    /// output change mid-gesture never re-windows the open band.
+    /// The `columns` setting resolved against the card's monitor's
+    /// logical width, computed by the serve loop at open (the one place
+    /// that sees the monitor) and frozen with everything else: the
+    /// monitor is named once and the card cannot move, so no later
+    /// change re-windows the open band.
     tiles: usize,
     /// The `width`/`min-width` settings collapsed to one floor against
-    /// the invoking output's logical width, resolved by the serve loop
+    /// the card's monitor's logical width, resolved by the serve loop
     /// at open (a pixel count past the output clamps back to it, one
     /// diagnostic) and written onto the freshly built session right
     /// after `session_step` opens it; frozen with everything else.
     /// `None` sizes the card from content. Both layouts read it, and it
     /// only ever widens, never past the output, never below content.
     width_floor: Option<u32>,
+    /// The card's monitor's render scale, frozen at open with the
+    /// width floor. The monitor is named once, at open, from the surface
+    /// the compositor placed (or the first monitor when it names none);
+    /// the card cannot move afterwards, so every repaint replays this
+    /// value instead of re-deriving it (a second display with a
+    /// different scale would otherwise repaint at the wrong density).
+    scale: u32,
+    /// The monitor the card opened on and how it was chosen, frozen at
+    /// open beside the scale and the width floor. The serve loop writes
+    /// it (like `width_floor`, `ring_step` never sees the surface); a
+    /// surface the compositor drops mid-gesture is re-opened on this
+    /// monitor, so one gesture never moves between monitors.
+    display: Option<wayland::DisplayChoice>,
     /// The frozen tree a grouped plain session walks: the partition of
     /// the eligible list at open, kept so every grouped input (Tab's
     /// linear steps, →/←'s level walks, the card's rows) addresses one
@@ -325,29 +356,40 @@ fn grouped_visible(
     };
     tree.visible(expanded)
         .into_iter()
-        .filter(|&index| switcher::switchable(snapshot, tree.rows()[index].handle, session.listing))
+        .filter(|&index| {
+            switcher::switchable(
+                snapshot,
+                tree.rows()[index].handle,
+                &session.domain,
+                session.listing,
+            )
+        })
         .collect()
 }
 
 /// Whether an open session still matches reality: the workspace it was
-/// built for is still active, and its selection is still switchable there
-/// under the session's scope (not closed, minimized, or, for a
-/// CurrentWorkspace session, moved or unstickied away).
+/// built for is still visible on some output (the gesture can span
+/// displays, so another output's active workspace keeps it visible), and
+/// its selection is still switchable on the session's frozen domain
+/// under its scope (not closed, minimized, or, for a CurrentWorkspace
+/// session, moved or unstickied away).
 pub fn session_holds(open: &Switch, snapshot: &Snapshot) -> bool {
-    snapshot.active == Some(open.workspace)
-        && open
-            .selected_handle()
-            .is_some_and(|handle| switcher::switchable(snapshot, handle, open.listing))
+    snapshot.visible.contains(&open.workspace)
+        && open.selected_handle().is_some_and(|handle| {
+            switcher::switchable(snapshot, handle, &open.domain, open.listing)
+        })
 }
 
 /// The handle a commit should activate: the session's selection, but only
-/// while it is still switchable in the current snapshot under the
-/// session's scope. A CurrentWorkspace selection that left its workspace
-/// mid-gesture commits as a no-op instead of crossing workspaces; an All
-/// session may legitimately activate a window on another workspace.
+/// while it is still switchable in the current snapshot on the session's
+/// frozen domain under its scope. A CurrentWorkspace selection that left
+/// its workspace mid-gesture commits as a no-op instead of crossing
+/// workspaces; an All session may legitimately activate a window on
+/// another workspace. The frozen domain is what makes a selection the
+/// narrowing would exclude a no-op too.
 pub fn commit_target(open: &Switch, snapshot: &Snapshot) -> Option<Handle> {
     open.selected_handle()
-        .filter(|&handle| switcher::switchable(snapshot, handle, open.listing))
+        .filter(|&handle| switcher::switchable(snapshot, handle, &open.domain, open.listing))
 }
 
 /// The window a quick toggle should activate: the second window of
@@ -357,10 +399,17 @@ pub fn commit_target(open: &Switch, snapshot: &Snapshot) -> Option<Handle> {
 /// overlay: the caller activates the target immediately or does nothing
 /// at all.
 pub fn quick_toggle_target(snapshot: &Snapshot, listing: impl Into<Listing>) -> Option<Handle> {
-    let active = snapshot.active?;
-    switcher::eligible(&snapshot.toplevels, &snapshot.workspaces, active, listing)
-        .get(1)
-        .copied()
+    if snapshot.visible.is_empty() {
+        return None;
+    }
+    switcher::eligible(
+        &snapshot.toplevels,
+        &snapshot.workspaces,
+        &snapshot.visible,
+        listing,
+    )
+    .get(1)
+    .copied()
 }
 
 /// Starts or advances the gesture session's selection by one step.
@@ -374,16 +423,19 @@ pub fn quick_toggle_target(snapshot: &Snapshot, listing: impl Into<Listing>) -> 
 /// parity). Later
 /// presses reuse the same frozen selection basis instead of rebuilding
 /// it: walking three windows takes three presses, unlike T4's
-/// per-press rebuild which toggled between the front two. `listing`,
-/// `palette`, `profile`, `rows`, `grouping`,
+/// per-press rebuild which toggled between the front two. `visible` is
+/// the workspace domain the session freezes and lists from
+/// (display-scope, 2026-11-29); `listing`, `palette`, `profile`,
+/// `rows`, `grouping`,
 /// `layout`, `columns`, and `text` are consumed only when the session
 /// opens; an already-open session keeps the ones it was built with.
-// Thirteen open-path parameters: the frozen-at-open values ride
+// Fourteen open-path parameters: the frozen-at-open values ride
 // individually (see session_step's note).
 #[expect(clippy::too_many_arguments)]
 pub fn ring_step(
     open: &mut Option<Switch>,
     snapshot: &Snapshot,
+    visible: &[WorkspaceId],
     direction: Direction,
     listing: impl Into<Listing>,
     palette: crate::ui::Palette,
@@ -397,23 +449,25 @@ pub fn ring_step(
     expanded: &mut std::collections::HashSet<String>,
 ) -> Option<Handle> {
     if open.is_none() {
-        let active = snapshot.active?;
+        if visible.is_empty() {
+            return None;
+        }
         let listing = listing.into();
         // A grouped session opens on the frozen tree with its selection
-        // on row 0 (the focused window's entry, its app's parent when
+        // on row 0 (the active window's entry, its app's parent when
         // the app is multi-window), and the opening press is the first
         // linear step past the active window's rows. Flat sessions keep
         // the eligible-list ring, no tree. The frozen window set (the
         // query's narrow domain) is the eligible list in both shapes.
         let eligible =
-            switcher::eligible(&snapshot.toplevels, &snapshot.workspaces, active, listing);
+            switcher::eligible(&snapshot.toplevels, &snapshot.workspaces, visible, listing);
         let (handles, tree) = if grouping {
             (
                 Vec::new(), // grouped selections live on the tree, not a ring
                 Some(switcher::Grouping::new(
                     &snapshot.toplevels,
                     &snapshot.workspaces,
-                    active,
+                    visible,
                     listing,
                 )),
             )
@@ -422,11 +476,15 @@ pub fn ring_step(
         };
         *open = Some(Switch {
             ring: switcher::Ring::new(handles),
-            workspace: active,
+            // A placeholder: the serve loop writes the invoking
+            // monitor's workspace here the moment this session opens
+            // (see the field's note); ring_step never sees the monitor.
+            workspace: snapshot.primary()?,
             // Filled in by the serve loop beside the width floor the
             // moment this session opens: see the field's note.
             workspace_label: String::new(),
             listing,
+            domain: visible.to_vec(),
             app: None,
             palette,
             rows,
@@ -438,8 +496,15 @@ pub fn ring_step(
             tiles,
             // Filled in by the serve loop the moment this session opens
             // (see the field's note); ring_step itself never sees the
-            // invoking output.
+            // monitor.
             width_floor: None,
+            // Filled in by the serve loop the moment this session opens
+            // (see the field's note): the monitor is named by the
+            // compositor, and ring_step never sees the surface.
+            display: None,
+            // Same write, same reason: the open-time scale, floored at
+            // the render floor until the monitor's own density lands.
+            scale: wayland::RENDER_SCALE_FLOOR,
             tree,
             tree_sel: 0,
             query: String::new(),
@@ -482,7 +547,7 @@ pub fn ring_step(
 /// [`step_and_show`]), but the selection basis never rebuilds: the same
 /// freeze philosophy as the scope and the palette, both consumed only when
 /// the session opens.
-// Fourteen open-path parameters: the frozen-at-open values (palette,
+// Fifteen open-path parameters: the frozen-at-open values (palette,
 // profile, rows, grouping, layout, columns + its
 // resolved tiles, text) each ride individually and the expansion state
 // is daemon memory the open may write: no bundle introduced (the GR3
@@ -491,6 +556,7 @@ pub fn ring_step(
 pub fn session_step(
     open: &mut Option<Switch>,
     snapshot: &Snapshot,
+    visible: &[WorkspaceId],
     direction: Direction,
     listing: impl Into<Listing>,
     same_app: bool,
@@ -532,15 +598,17 @@ pub fn session_step(
     let listing = listing.into();
     if open.is_some() || !same_app {
         return ring_step(
-            open, snapshot, direction, listing, palette, profile, rows, grouping, text, layout,
-            columns, tiles, expanded,
+            open, snapshot, visible, direction, listing, palette, profile, rows, grouping, text,
+            layout, columns, tiles, expanded,
         );
     }
     // A new same-app session: anchor, narrow, and hold the two-window
     // floor: one window of the app is nothing to cycle.
-    let active = snapshot.active?;
-    let app = switcher::app_anchor(&snapshot.toplevels, &snapshot.workspaces, active, listing)?;
-    let view = switcher::app_view(snapshot, &app, listing);
+    if visible.is_empty() {
+        return None;
+    }
+    let app = switcher::app_anchor(&snapshot.toplevels, &snapshot.workspaces, visible, listing)?;
+    let view = switcher::app_view(snapshot, &app, visible, listing);
     if view.toplevels.len() < 2 {
         return None;
     }
@@ -548,8 +616,8 @@ pub fn session_step(
     // app-scoped and renders flat, so it opens on the app's eligible
     // windows with no tree whatever the `grouping` setting says.
     let selected = ring_step(
-        open, &view, direction, listing, palette, profile, rows, false, text, layout, columns,
-        tiles, expanded,
+        open, &view, visible, direction, listing, palette, profile, rows, false, text, layout,
+        columns, tiles, expanded,
     );
     // ring_step stored the session on the filtered ring; freeze the anchor
     // into it so later steps re-filter by it.
@@ -641,7 +709,14 @@ fn enter_group(
     let children: Vec<usize> = tree
         .children_of(parent)
         .into_iter()
-        .filter(|index| switcher::switchable(snapshot, tree.rows()[*index].handle, session.listing))
+        .filter(|index| {
+            switcher::switchable(
+                snapshot,
+                tree.rows()[*index].handle,
+                &session.domain,
+                session.listing,
+            )
+        })
         .collect();
     let Some(front) = children.first().copied() else {
         return false; // every child died mid-gesture: nothing to enter
@@ -733,6 +808,7 @@ fn step_visible(
 fn strip_windows(
     tree: &switcher::Grouping,
     snapshot: &Snapshot,
+    visible: &[WorkspaceId],
     listing: impl Into<Listing>,
     app: usize,
 ) -> Vec<usize> {
@@ -743,7 +819,9 @@ fn strip_windows(
     };
     indices
         .into_iter()
-        .filter(|&index| switcher::switchable(snapshot, tree.rows()[index].handle, listing))
+        .filter(|&index| {
+            switcher::switchable(snapshot, tree.rows()[index].handle, visible, listing)
+        })
         .collect()
 }
 
@@ -756,7 +834,14 @@ fn strip_level1(session: &Switch, snapshot: &Snapshot) -> Vec<usize> {
     };
     tree.visible(&HashSet::new())
         .into_iter()
-        .filter(|&index| switcher::switchable(snapshot, tree.rows()[index].handle, session.listing))
+        .filter(|&index| {
+            switcher::switchable(
+                snapshot,
+                tree.rows()[index].handle,
+                &session.domain,
+                session.listing,
+            )
+        })
         .collect()
 }
 
@@ -785,7 +870,7 @@ fn strip_sequence(session: &Switch, snapshot: &Snapshot) -> Vec<usize> {
         .filter(|row| row.kind == switcher::RowKind::Child)
         .and_then(|_| tree.parent_of(session.tree_sel))
         .and_then(|parent| {
-            let windows = strip_windows(tree, snapshot, session.listing, parent);
+            let windows = strip_windows(tree, snapshot, &session.domain, session.listing, parent);
             (windows.len() >= 2).then_some((parent, windows))
         });
     let Some((parent, windows)) = run else {
@@ -815,7 +900,7 @@ fn coerce_shrunk_run(session: &mut Switch, snapshot: &Snapshot) -> bool {
     else {
         return false;
     };
-    if strip_windows(tree, snapshot, session.listing, parent).len() >= 2 {
+    if strip_windows(tree, snapshot, &session.domain, session.listing, parent).len() >= 2 {
         return false;
     }
     session.tree_sel = parent;
@@ -830,7 +915,7 @@ fn opens_run(session: &Switch, snapshot: &Snapshot, app: usize) -> bool {
     let Some(tree) = session.tree.as_ref() else {
         return false;
     };
-    strip_windows(tree, snapshot, session.listing, app).len() >= 2
+    strip_windows(tree, snapshot, &session.domain, session.listing, app).len() >= 2
 }
 
 /// The strip's render inputs: the derived sequence beside the width
@@ -855,7 +940,7 @@ fn strip_render(session: &Switch, snapshot: &Snapshot) -> (Vec<usize>, usize) {
         _ => Some(session.tree_sel),
     };
     let open_len = app.map_or(level1.len(), |app| {
-        level1.len() + strip_windows(tree, snapshot, session.listing, app).len()
+        level1.len() + strip_windows(tree, snapshot, &session.domain, session.listing, app).len()
             - usize::from(level1.contains(&app))
     });
     let slots = level1
@@ -935,8 +1020,14 @@ fn enter_band(session: &mut Switch, snapshot: &Snapshot) -> bool {
     if !opens_run(session, snapshot, session.tree_sel) {
         return false; // the ≥2 rule
     }
-    let Some(&front) = strip_windows(tree, snapshot, session.listing, session.tree_sel).first()
-    else {
+    let Some(&front) = strip_windows(
+        tree,
+        snapshot,
+        &session.domain,
+        session.listing,
+        session.tree_sel,
+    )
+    .first() else {
         return false;
     };
     session.tree_sel = front;
@@ -1023,7 +1114,7 @@ fn toggle_or_cycle(
         .get(focused)
         .filter(|row| row.kind == switcher::RowKind::Parent)
         .map(|row| row.app_id.clone());
-    let windows = strip_windows(tree, snapshot, session.listing, focused);
+    let windows = strip_windows(tree, snapshot, &session.domain, session.listing, focused);
     if on_window {
         if windows.is_empty() {
             return false;
@@ -1202,7 +1293,7 @@ fn advance_off_doomed(
     for step in 1..=len {
         let handle = sequence[(position + step) % len];
         if handle != doomed
-            && switcher::switchable(snapshot, handle, session.listing)
+            && switcher::switchable(snapshot, handle, &session.domain, session.listing)
             && select_fresh(session, snapshot, expanded, handle)
         {
             return true;
@@ -1432,20 +1523,79 @@ impl LiveSettings {
 }
 
 /// Listing for a session starting on this snapshot (minimized-listing,
-/// 2026-11-15): the active workspace's scope (name and
-/// coordinates-sorted position looked up in `settings`) beside the
-/// minimized flag from the same settings read, so one call resolves what
-/// the session freezes. Anything unresolvable (no active workspace, or
-/// one missing from the workspace list) keeps the v1 default scope.
-fn resolve_scope(snapshot: &Snapshot, settings: &settings::Settings) -> Listing {
+/// 2026-11-15): the invoking monitor's active workspace's scope (name
+/// and per-monitor position looked up in `settings`) beside the minimized
+/// flag from the same settings read, so one call resolves what the
+/// session freezes. Anything unresolvable (no visible workspace, an
+/// unknown monitor, or a workspace missing from the list) keeps the v1
+/// default scope.
+fn resolve_scope(
+    snapshot: &Snapshot,
+    settings: &settings::Settings,
+    display: Option<OutputId>,
+) -> Listing {
     Listing {
         scope: snapshot
-            .active
+            .primary_on(display)
             .and_then(|active| settings::active_workspace(&snapshot.workspaces, active))
             .map_or(Scope::CurrentWorkspace, |active| {
                 settings::scope_for(active, settings)
             }),
         minimized: settings.show_minimized,
+        // The monitor the list narrows to is [`window_domain`]'s call:
+        // scope and domain resolve from the same inputs, and the domain
+        // writes the field.
+        display: None,
+    }
+}
+
+/// One gesture's window domain, resolved once at open (display-scope,
+/// 2026-11-29): the visible workspaces the session lists from, the
+/// monitor its listing freezes, and the words the open line appends.
+/// All three come from the same inputs, so the line and the list cannot
+/// disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowDomain {
+    /// The visible workspaces the ring, the tree and the card list from.
+    workspaces: Vec<WorkspaceId>,
+    /// The monitor the listing freezes (`Listing::display`): `Some`
+    /// exactly when the list narrowed, so the sticky arm follows the
+    /// same decision.
+    display: Option<OutputId>,
+    /// Which displays the list covers, as the open line names it.
+    scope: WindowScope,
+}
+
+/// The gesture's window domain: narrowed to the invoking monitor exactly
+/// when all three hold (display-scope, 2026-11-29): the desktop runs
+/// "Displays have separate workspaces" (`OutputBound`), the listing's
+/// scope is `CurrentWorkspace`, and the gesture knows its monitor.
+///
+/// Everything else keeps today's set: the spanning mode at any scope,
+/// `Scope::All` (the `isolated = false` rules and the all-windows key),
+/// and an open that names no monitor. `all displays` covers those, and
+/// quick toggle never reaches here: it opens no card and names no
+/// monitor.
+fn window_domain(
+    snapshot: &Snapshot,
+    mode: WorkspaceMode,
+    display: Option<OutputId>,
+    listing: Listing,
+) -> WindowDomain {
+    let narrows = mode == WorkspaceMode::OutputBound
+        && listing.scope == Scope::CurrentWorkspace
+        && display.is_some();
+    if !narrows {
+        return WindowDomain {
+            workspaces: snapshot.visible.clone(),
+            display: None,
+            scope: WindowScope::EveryDisplay,
+        };
+    }
+    WindowDomain {
+        workspaces: snapshot.visible_on(display),
+        display,
+        scope: WindowScope::ThisDisplay,
     }
 }
 
@@ -1457,18 +1607,23 @@ const WORKSPACE_MARK: &str = "# ";
 
 /// The session's workspace label, derived once at open from the same
 /// lookup the scope resolves by (workspace-label W4, 2026-11-09): the
-/// invoking workspace's compositor name: verbatim when it is real
-/// words, the synthesized "# Workspace N" when the name is itself
-/// just digits (COSMIC's numeric default) or the workspace is unnamed
-/// (N the 1-based position `index` rules count). Empty whenever the
-/// setting is off or the active workspace is unresolvable: no label,
-/// the unchanged card.
-fn workspace_label(snapshot: &Snapshot, settings: &settings::Settings) -> String {
+/// compositor name of the workspace shown on the invoking monitor:
+/// verbatim when it is real words, the synthesized "# Workspace N" when
+/// the name is itself just digits (COSMIC's numeric default) or the
+/// workspace is unnamed (N the 1-based position within the monitor's own
+/// workspace list, which `index` rules count; display-workspace,
+/// 2026-11-29). Empty whenever the setting is off or the workspace is
+/// unresolvable: no label, the unchanged card.
+fn workspace_label(
+    snapshot: &Snapshot,
+    settings: &settings::Settings,
+    display: Option<OutputId>,
+) -> String {
     if !settings.show_workspace {
         return String::new();
     }
     let Some(active) = snapshot
-        .active
+        .primary_on(display)
         .and_then(|active| settings::active_workspace(&snapshot.workspaces, active))
     else {
         return String::new();
@@ -1998,7 +2153,7 @@ pub fn run() -> Result<(), RunError> {
                                 settings.refresh();
                                 // Fresh per press, as scope is: a reload
                                 // between presses changes the next toggle.
-                                let listing = resolve_scope(&snapshot, &settings.settings);
+                                let listing = resolve_scope(&snapshot, &settings.settings, None);
                                 if let Some(handle) = quick_toggle_target(&snapshot, listing) {
                                     session.activate(handle).map_err(RunError::Session)?;
                                 }
@@ -2106,28 +2261,69 @@ fn step_and_show(
 ) {
     // The card's width floor: an open session replays its frozen value
     // (rewritten below with the same one), a fresh open resolves it
-    // beside the tiles: the serve loop is the one place that sees the
-    // invoking output. The workspace label freezes by the same rule:
+    // beside the tiles from the monitor the card opened on. The render
+    // scale and the monitor itself freeze by the same rule: the
+    // compositor names the monitor once, at open, and the card cannot
+    // move afterwards. The workspace label freezes the same way:
     // replayed frozen, derived fresh only at open.
     let mut width_floor = open.as_ref().and_then(|session| session.width_floor);
+    let mut scale = open
+        .as_ref()
+        .map_or(wayland::RENDER_SCALE_FLOOR, |session| session.scale);
     let mut label = match open {
         Some(open) => open.workspace_label.clone(),
         None => String::new(),
     };
+    // The monitor the card opened on, replayed from the open session.
+    let mut display = open.as_ref().and_then(|session| session.display);
+    // The workspace the rules, the label and the session resolve against:
+    // replayed frozen for an open session like the scale, derived from the
+    // invoking monitor only at open (display-workspace, 2026-11-29).
+    let mut workspace = open.as_ref().map(|session| session.workspace);
+    // The workspace domain the session lists from: replayed frozen for an
+    // open session; a fresh open resolves it below from the mode, the
+    // monitor and the scope (display-scope, 2026-11-29).
+    let mut domain = open
+        .as_ref()
+        .map_or_else(Vec::new, |session| session.domain.clone());
     let (listing, palette, profile, rows, grouping, layout, columns, tiles, text) = match open {
-        Some(open) => (
-            open.listing,
-            open.palette,
-            open.profile,
-            open.rows,
-            open.grouping,
-            open.layout,
-            open.columns,
-            open.tiles,
-            open.text.clone(),
-        ),
+        Some(open) => {
+            // A surface that is no longer mapped (the compositor dropped
+            // it, or the seat arrived after the blind open) is re-opened
+            // on the session's own monitor, never with no output: one
+            // gesture never changes monitor.
+            if let Some(choice) = display
+                && session.overlay_output().is_none()
+            {
+                let chosen = session.display_output(choice);
+                session.overlay_open(chosen.as_ref());
+            }
+            (
+                open.listing,
+                open.palette,
+                open.profile,
+                open.rows,
+                open.grouping,
+                open.layout,
+                open.columns,
+                open.tiles,
+                open.text.clone(),
+            )
+        }
         None => {
             settings.refresh();
+            // The surface comes first, bufferless, created with no output:
+            // the compositor places it on the monitor the pointer is on and
+            // names it on the first commit. Nothing draws until that name
+            // is in, because scale and width resolve from it.
+            session.overlay_open(None);
+            let choice = session.await_display(wayland::ENTER_WAIT);
+            display = Some(choice);
+            let chosen = session.display_output(choice);
+            // The invoking monitor: what the workspace rules, the label
+            // and the session's workspace resolve against (display-workspace,
+            // 2026-11-29).
+            let invoking = display.and_then(wayland::DisplayChoice::output);
             // `auto` asks the system once per open (two small file reads
             // at most), and pinned values never touch the disk at all; a
             // present `card`/`text` pair pins the card over every
@@ -2164,18 +2360,25 @@ fn step_and_show(
             // and clamp when it binds, and the setting keeps its value.
             let style = crate::theme::style().unwrap_or_default();
             let density = crate::theme::density().unwrap_or_default();
+            // The desktop's workspace mode, read once per gesture beside
+            // the shape reads: it decides whether the window list narrows
+            // to this monitor (display-scope, 2026-11-29). No cache and
+            // no key of airlock's own.
+            let workspace_mode = crate::workspace_mode::mode();
             let profile = crate::ui::StyleProfile::resolve(style, density)
                 .with_text(crate::ui::TextProfile::new(settings.settings.font_size));
             let configured_rows = settings.settings.rows;
             let rows = crate::ui::effective_rows_rhythm(profile.rhythm, configured_rows);
-            // The band's budget resolves once, here: `auto` reads
-            // the invoking output's logical width (a 1080p
-            // fallback when no output has reported one) and
-            // freezes with the open.
+            // The band's budget resolves once, here: `auto` reads the
+            // chosen monitor's logical width (a 1080p fallback when it
+            // has reported none) and freezes with the open.
             let output_width = session
-                .output_logical_width()
+                .output_logical_width_for(chosen.as_ref())
                 .unwrap_or(crate::ui::FALLBACK_OUTPUT_WIDTH);
             let tiles = crate::ui::resolved_tiles(settings.settings.columns, output_width);
+            // The overlay's density, resolved from the same monitor: the
+            // one the compositor placed the surface on.
+            scale = session.render_scale_for(chosen.as_ref());
             // The card's width floor resolves beside it, once (the pair
             // collapsing to one floor is `card_width_floor`'s, below).
             width_floor = card_width_floor(
@@ -2201,8 +2404,8 @@ fn step_and_show(
             // Derived from the same active-workspace lookup the scope
             // reads; frozen onto the session below like every
             // open-path value.
-            label = workspace_label(snapshot, &settings.settings);
-            let mut listing = resolve_scope(snapshot, &settings.settings);
+            label = workspace_label(snapshot, &settings.settings, invoking);
+            let mut listing = resolve_scope(snapshot, &settings.settings, invoking);
             // The all-windows invoke bypasses the rules: its forced
             // scope stands, resolve_scope only answers for the paths
             // that consult it (all-windows A1.3, 2026-11-14). The
@@ -2211,6 +2414,21 @@ fn step_and_show(
             if let Some(scope) = step.scope_override {
                 listing.scope = scope;
             }
+            // The window domain resolves after the override, because the
+            // override decides the scope and the scope decides whether
+            // the list narrows. The open line prints the same answer the
+            // ring and the card list from.
+            let windows = window_domain(snapshot, workspace_mode, invoking, listing);
+            listing.display = windows.display;
+            domain = windows.workspaces;
+            eprintln!(
+                "airlock daemon: {}",
+                choice.log_line(&snapshot.outputs, windows.scope)
+            );
+            // The invoking monitor's active workspace: rules and label
+            // already resolved against it above; the session's own
+            // workspace follows it for `session_holds`.
+            workspace = snapshot.primary_on(invoking);
             (
                 listing,
                 palette,
@@ -2227,6 +2445,7 @@ fn step_and_show(
     session_step(
         open,
         snapshot,
+        &domain,
         step.direction,
         listing,
         step.same_app,
@@ -2241,21 +2460,26 @@ fn step_and_show(
         expanded,
     );
     // The width floor freezes like the tiles: `ring_step` builds the
-    // fresh session without it (it never sees the invoking output), so
-    // the serve loop (the one place that sees both) writes the
-    // resolved floor onto it here. A mid-gesture step replays the
-    // frozen value above and this write is a no-op. The workspace
-    // label rides the same write (W4): frozen at open, replayed as the
-    // same string every step after.
+    // fresh session without it (it never sees the surface), so the serve
+    // loop (the one place that does) writes the resolved floor onto it
+    // here. A mid-gesture step replays the frozen value above and this
+    // write is a no-op. The monitor, the render scale, the workspace
+    // label and the session's workspace ride the same write (W4): named
+    // and frozen at open, replayed as the same value every step after.
     if let Some(session) = open.as_mut() {
         session.width_floor = width_floor;
+        session.scale = scale;
+        session.display = display;
         session.workspace_label = label;
+        if let Some(workspace) = workspace {
+            session.workspace = workspace;
+        }
     }
     show_selection(session, gesture, open, snapshot, expanded, icons);
 }
 
 /// The session's card width floor: the `width`/`min-width` pair
-/// resolved against the invoking output's logical width, a pixel count
+/// resolved against the chosen monitor's logical width, a pixel count
 /// past the output clamped back to it, one diagnostic naming the key;
 /// a percentage is parser-guaranteed 100 at most, and the pair
 /// collapsing to the wider floor. `None` (both `auto`) sizes the card
@@ -2270,7 +2494,7 @@ fn card_width_floor(
         crate::ui::resolved_width(setting, output_width).map(|px| {
             if px > output_width {
                 eprintln!(
-                    "airlock daemon: {key} {px} clamps to the invoking output's {output_width}; the setting keeps its value"
+                    "airlock daemon: {key} {px} clamps to the card's monitor width {output_width}; the setting keeps its value"
                 );
                 output_width
             } else {
@@ -2339,7 +2563,12 @@ fn show_selection(
     let palette = open
         .as_ref()
         .map_or_else(crate::ui::Palette::dark, |session| session.palette);
-    let scale = session.render_scale();
+    // The density the card was opened at: frozen with the palette. A
+    // closed session never paints, so the render floor stands in for the
+    // monitor it never had.
+    let scale = open
+        .as_ref()
+        .map_or(wayland::RENDER_SCALE_FLOOR, |session| session.scale);
     // Icons rasterize at the side the shown card paints: the row's own
     // 32 for every vertical card, the tile's 48 for any horizontal card
     // (flat band or the grouped strip: both are tiles).
@@ -2404,7 +2633,8 @@ fn show_selection(
                     })
                     .collect(),
                 workspaces: snapshot.workspaces.clone(),
-                active: snapshot.active,
+                outputs: snapshot.outputs.clone(),
+                visible: current.domain.clone(),
             };
             // A matched selection is presence-guaranteed by refilter;
             // a dead one (closed between keystroke and rebuild) falls
@@ -2416,6 +2646,7 @@ fn show_selection(
                     if current.layout == crate::ui::LayoutSetting::Horizontal {
                         crate::ui::overlay_model_horizontal(
                             &pruned,
+                            &current.domain,
                             handle,
                             current.listing,
                             icons,
@@ -2432,6 +2663,7 @@ fn show_selection(
                     } else {
                         crate::ui::overlay_model(
                             &pruned,
+                            &current.domain,
                             handle,
                             current.listing,
                             icons,
@@ -2500,13 +2732,16 @@ fn show_selection(
             // module's, not this card's).
             _ => {
                 let list = match current.app.as_deref() {
-                    Some(app) => switcher::app_view(snapshot, app, current.listing),
+                    Some(app) => {
+                        switcher::app_view(snapshot, app, &current.domain, current.listing)
+                    }
                     None => snapshot.clone(),
                 };
                 current.ring.selected().and_then(|handle| {
                     if current.layout == crate::ui::LayoutSetting::Horizontal {
                         crate::ui::overlay_model_horizontal(
                             &list,
+                            &current.domain,
                             handle,
                             current.listing,
                             icons,
@@ -2523,6 +2758,7 @@ fn show_selection(
                     } else {
                         crate::ui::overlay_model(
                             &list,
+                            &current.domain,
                             handle,
                             current.listing,
                             icons,
@@ -2587,7 +2823,7 @@ fn show_selection(
                 || crate::text::TextDecision::Bitmap,
                 |session| session.text.clone(),
             );
-            session.overlay_show(model, palette, text, mode)
+            session.overlay_show(model, palette, text, mode, scale)
         }
         None => {
             session.overlay_hide("nothing eligible");
@@ -2623,15 +2859,17 @@ mod tests {
             app_id: format!("app.{handle}"),
             state,
             workspaces: workspaces.iter().copied().map(WorkspaceId).collect(),
+            outputs: HashSet::new(),
             last_activated,
         }
     }
 
-    fn snapshot(toplevels: Vec<Toplevel>, active: Option<u64>) -> Snapshot {
+    fn snapshot(toplevels: Vec<Toplevel>, workspace: Option<u64>) -> Snapshot {
         Snapshot {
             toplevels,
             workspaces: Vec::new(),
-            active: active.map(WorkspaceId),
+            outputs: Vec::new(),
+            visible: workspace.map(WorkspaceId).into_iter().collect(),
         }
     }
 
@@ -2695,7 +2933,7 @@ mod tests {
         assert!(stamped[1].last_activated > stamped[0].last_activated);
 
         // And the MRU order follows: window 2 sorts first.
-        let handles = switcher::eligible(&stamped, &[], WorkspaceId(1), Scope::CurrentWorkspace);
+        let handles = switcher::eligible(&stamped, &[], &[WorkspaceId(1)], Scope::CurrentWorkspace);
         assert_eq!(handles, vec![Handle(2), Handle(1)]);
     }
 
@@ -2772,6 +3010,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 Palette::dark(),
@@ -2803,6 +3042,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Previous,
                 Scope::CurrentWorkspace,
                 Palette::dark(),
@@ -2834,6 +3074,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 Palette::dark(),
@@ -2852,6 +3093,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 Palette::dark(),
@@ -2870,6 +3112,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 Palette::dark(),
@@ -2888,6 +3131,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Previous,
                 Scope::CurrentWorkspace,
                 Palette::dark(),
@@ -2922,6 +3166,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 Palette::dark(),
@@ -2946,6 +3191,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 Palette::dark(),
@@ -2964,6 +3210,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Previous,
                 Scope::CurrentWorkspace,
                 Palette::dark(),
@@ -2988,6 +3235,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 Palette::dark(),
@@ -3009,6 +3257,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 Palette::dark(),
@@ -3038,6 +3287,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3067,6 +3317,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3106,6 +3357,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3137,6 +3389,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3174,6 +3427,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3215,10 +3469,12 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Listing {
                 scope: Scope::CurrentWorkspace,
                 minimized: true,
+                display: None,
             },
             Palette::dark(),
             StyleProfile::default(),
@@ -3261,6 +3517,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3281,10 +3538,12 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Listing {
                 scope: Scope::CurrentWorkspace,
                 minimized: true,
+                display: None,
             },
             false,
             Palette::dark(),
@@ -3307,10 +3566,12 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Previous,
             Listing {
                 scope: Scope::CurrentWorkspace,
                 minimized: true,
+                display: None,
             },
             Palette::dark(),
             StyleProfile::default(),
@@ -3342,6 +3603,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3379,6 +3641,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3408,6 +3671,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3450,6 +3714,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3485,6 +3750,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3519,6 +3785,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3560,6 +3827,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3622,6 +3890,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3682,6 +3951,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3770,6 +4040,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3839,6 +4110,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3901,6 +4173,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -3955,6 +4228,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -4024,6 +4298,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -4059,6 +4334,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -4095,6 +4371,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             Palette::dark(),
@@ -4213,6 +4490,7 @@ mod tests {
                 Listing {
                     scope: Scope::CurrentWorkspace,
                     minimized: true,
+                    display: None,
                 }
             ),
             Some(Handle(2))
@@ -4231,6 +4509,7 @@ mod tests {
                 Listing {
                     scope: Scope::CurrentWorkspace,
                     minimized: true,
+                    display: None,
                 }
             ),
             Some(Handle(3))
@@ -4279,6 +4558,7 @@ mod tests {
             session_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 true,
@@ -4308,6 +4588,7 @@ mod tests {
             session_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Previous,
                 Scope::CurrentWorkspace,
                 true,
@@ -4340,6 +4621,7 @@ mod tests {
                 session_step(
                     &mut open,
                     &snap,
+                    &snap.visible,
                     direction,
                     Scope::CurrentWorkspace,
                     true,
@@ -4370,11 +4652,13 @@ mod tests {
                     id: WorkspaceId(1),
                     name: "code".to_owned(),
                     coordinates: vec![1],
+                    outputs: HashSet::new(),
                 },
                 switcher::Workspace {
                     id: WorkspaceId(2),
                     name: "web".to_owned(),
                     coordinates: vec![2],
+                    outputs: HashSet::new(),
                 },
             ],
             ..snapshot(
@@ -4401,16 +4685,19 @@ mod tests {
                     id: WorkspaceId(1),
                     name: "code".to_owned(),
                     coordinates: vec![1],
+                    outputs: HashSet::new(),
                 },
                 switcher::Workspace {
                     id: WorkspaceId(2),
                     name: "web".to_owned(),
                     coordinates: vec![2],
+                    outputs: HashSet::new(),
                 },
                 switcher::Workspace {
                     id: WorkspaceId(3),
                     name: "chat".to_owned(),
                     coordinates: vec![0],
+                    outputs: HashSet::new(),
                 },
             ],
             ..snapshot(
@@ -4447,15 +4734,16 @@ mod tests {
         let snap = isolated_snapshot();
         let mut settings = isolated_settings();
         assert_eq!(
-            resolve_scope(&snap, &settings),
+            resolve_scope(&snap, &settings, None),
             Listing::from(Scope::CurrentWorkspace)
         );
         settings.show_minimized = true;
         assert_eq!(
-            resolve_scope(&snap, &settings),
+            resolve_scope(&snap, &settings, None),
             Listing {
                 scope: Scope::CurrentWorkspace,
                 minimized: true,
+                display: None,
             }
         );
     }
@@ -4468,7 +4756,7 @@ mod tests {
         // Scope::All into the open, so the ring widens anyway. On this
         // fixture recency and the grouped order agree ([1, 2, 3, 4]).
         assert_eq!(
-            resolve_scope(&snap, &isolated_settings()).scope,
+            resolve_scope(&snap, &isolated_settings(), None).scope,
             Scope::CurrentWorkspace
         );
         let mut open = None;
@@ -4476,6 +4764,7 @@ mod tests {
             session_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::All,
                 false,
@@ -4511,6 +4800,7 @@ mod tests {
             session_step(
                 &mut open,
                 &grouped,
+                &grouped.visible,
                 Direction::Next,
                 Scope::All,
                 false,
@@ -4556,6 +4846,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::All,
             false,
@@ -4603,6 +4894,7 @@ mod tests {
         let press = session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::All,
             false,
@@ -4627,12 +4919,13 @@ mod tests {
         // The regression pin: the plain Alt+Tab path consults
         // resolve_scope, and on the isolated workspace it stays narrow:
         // the bypass widens only itself.
-        let scope = resolve_scope(&snap, &settings);
+        let scope = resolve_scope(&snap, &settings, None);
         assert_eq!(scope.scope, Scope::CurrentWorkspace);
         let mut open = None;
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             scope,
             false,
@@ -4666,6 +4959,7 @@ mod tests {
             session_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Previous,
                 Scope::All,
                 false,
@@ -4748,6 +5042,7 @@ mod tests {
             session_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 true,
@@ -4780,6 +5075,7 @@ mod tests {
             session_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 true,
@@ -4805,6 +5101,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             true,
@@ -4834,6 +5131,7 @@ mod tests {
             session_step(
                 &mut open,
                 &refocused,
+                &refocused.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 true,
@@ -4864,6 +5162,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             true,
@@ -4881,6 +5180,7 @@ mod tests {
             session_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 false,
@@ -4908,6 +5208,7 @@ mod tests {
             session_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 false,
@@ -4928,6 +5229,7 @@ mod tests {
             session_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::CurrentWorkspace,
                 true,
@@ -4963,6 +5265,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::All,
             true,
@@ -4989,6 +5292,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             true,
@@ -5048,6 +5352,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::All,
                 Palette::dark(),
@@ -5066,6 +5371,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::All,
                 Palette::dark(),
@@ -5084,6 +5390,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 Scope::All,
                 Palette::dark(),
@@ -5113,6 +5420,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::All,
             Palette::dark(),
@@ -5136,6 +5444,7 @@ mod tests {
             workspace: WorkspaceId(1),
             workspace_label: String::new(),
             listing: Listing::from(Scope::CurrentWorkspace),
+            domain: vec![WorkspaceId(1)],
             app: None,
             palette: Palette::dark(),
             rows: DEFAULT_ROWS,
@@ -5144,6 +5453,8 @@ mod tests {
             columns: crate::ui::ColumnsSetting::Auto,
             tiles: TILES,
             width_floor: None,
+            scale: crate::wayland::RENDER_SCALE_FLOOR,
+            display: None,
             tree: None,
             tree_sel: 0,
             query: String::new(),
@@ -5174,6 +5485,7 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::All,
             Palette::dark(),
@@ -5215,6 +5527,7 @@ mod tests {
             ring_step(
                 &mut open,
                 &snap,
+                &snap.visible,
                 Direction::Next,
                 scope,
                 Palette::dark(),
@@ -5234,6 +5547,77 @@ mod tests {
     }
 
     #[test]
+    fn a_session_survives_another_workspace_becoming_visible() {
+        // One active workspace per output: a gesture opened while the
+        // keyboard sat on workspace 1 must not void when the compositor
+        // reports workspace 2 as another output's active workspace.
+        let snap = snapshot(
+            vec![
+                toplevel(1, &[1], State::ACTIVATED, 30),
+                toplevel(2, &[1], State::default(), 20),
+            ],
+            Some(1),
+        );
+        let mut two_displays = snap.clone();
+        two_displays.visible = vec![WorkspaceId(2), WorkspaceId(1)];
+        let mut open = None;
+        ring_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        let open = open.expect("session opened");
+        assert!(!snap.visible.contains(&WorkspaceId(2)));
+        assert!(session_holds(&open, &two_displays));
+    }
+
+    #[test]
+    fn a_session_commits_a_window_on_any_visible_workspace() {
+        // The keyboard sits on workspace 1, but workspace 2 is the other
+        // display's active workspace: its window is on the card and a
+        // commit reaches it.
+        let mut snap = snapshot(
+            vec![
+                toplevel(1, &[1], State::ACTIVATED, 30),
+                toplevel(2, &[2], State::default(), 20),
+            ],
+            Some(1),
+        );
+        snap.visible = vec![WorkspaceId(1), WorkspaceId(2)];
+        let mut open = None;
+        let selected = ring_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        let open = open.expect("session opened");
+        assert_eq!(selected, Some(Handle(2)));
+        assert_eq!(commit_target(&open, &snap), Some(Handle(2)));
+    }
+
+    #[test]
     fn resolve_scope_applies_settings_for_the_active_workspace() {
         let snap = Snapshot {
             toplevels: Vec::new(),
@@ -5241,8 +5625,10 @@ mod tests {
                 id: WorkspaceId(1),
                 name: "browse".to_owned(),
                 coordinates: vec![0, 0],
+                outputs: HashSet::new(),
             }],
-            active: Some(WorkspaceId(1)),
+            outputs: Vec::new(),
+            visible: vec![WorkspaceId(1)],
         };
         let not_isolated = crate::settings::Settings {
             theme: crate::ui::ThemeSetting::Auto,
@@ -5264,19 +5650,20 @@ mod tests {
                 isolated: false,
             }],
         };
-        assert_eq!(resolve_scope(&snap, &not_isolated).scope, Scope::All);
+        assert_eq!(resolve_scope(&snap, &not_isolated, None).scope, Scope::All);
         // No settings, no rule, or an unknown workspace: v1 default.
         assert_eq!(
-            resolve_scope(&snap, &crate::settings::Settings::default()).scope,
+            resolve_scope(&snap, &crate::settings::Settings::default(), None).scope,
             Scope::CurrentWorkspace
         );
         let unknown = Snapshot {
             toplevels: Vec::new(),
             workspaces: Vec::new(),
-            active: Some(WorkspaceId(9)),
+            outputs: Vec::new(),
+            visible: vec![WorkspaceId(9)],
         };
         assert_eq!(
-            resolve_scope(&unknown, &not_isolated).scope,
+            resolve_scope(&unknown, &not_isolated, None).scope,
             Scope::CurrentWorkspace
         );
     }
@@ -5293,27 +5680,30 @@ mod tests {
                     id: WorkspaceId(1),
                     name: "code".to_owned(),
                     coordinates: vec![0, 0],
+                    outputs: HashSet::new(),
                 },
                 crate::switcher::Workspace {
                     id: WorkspaceId(2),
                     name: String::new(),
                     coordinates: vec![0, 1],
+                    outputs: HashSet::new(),
                 },
             ],
-            active: Some(WorkspaceId(2)),
+            outputs: Vec::new(),
+            visible: vec![WorkspaceId(2)],
         }
     }
 
     #[test]
     fn the_workspace_label_names_the_active_workspace() {
         let mut snap = labeled_snapshot();
-        snap.active = Some(WorkspaceId(1));
+        snap.visible = vec![WorkspaceId(1)];
         let settings = crate::settings::Settings {
             show_workspace: true,
             ..crate::settings::Settings::default()
         };
         // A real name passes through verbatim.
-        assert_eq!(workspace_label(&snap, &settings), "code");
+        assert_eq!(workspace_label(&snap, &settings, None), "code");
     }
 
     #[test]
@@ -5323,12 +5713,12 @@ mod tests {
         // both faces already paint.
         let mut snap = labeled_snapshot();
         snap.workspaces[0].name = "3".to_owned();
-        snap.active = Some(WorkspaceId(1));
+        snap.visible = vec![WorkspaceId(1)];
         let settings = crate::settings::Settings {
             show_workspace: true,
             ..crate::settings::Settings::default()
         };
-        assert_eq!(workspace_label(&snap, &settings), "# Workspace 3");
+        assert_eq!(workspace_label(&snap, &settings, None), "# Workspace 3");
     }
 
     #[test]
@@ -5340,7 +5730,7 @@ mod tests {
         // The unnamed second workspace in coordinates order: the same
         // 1-based position `index` rules count.
         assert_eq!(
-            workspace_label(&labeled_snapshot(), &settings),
+            workspace_label(&labeled_snapshot(), &settings, None),
             "# Workspace 2"
         );
     }
@@ -5348,7 +5738,11 @@ mod tests {
     #[test]
     fn the_workspace_label_stays_empty_when_the_setting_is_off() {
         assert_eq!(
-            workspace_label(&labeled_snapshot(), &crate::settings::Settings::default()),
+            workspace_label(
+                &labeled_snapshot(),
+                &crate::settings::Settings::default(),
+                None
+            ),
             ""
         );
     }
@@ -5356,12 +5750,356 @@ mod tests {
     #[test]
     fn the_workspace_label_is_empty_without_an_active_workspace() {
         let mut snap = labeled_snapshot();
-        snap.active = None;
+        snap.visible.clear();
         let settings = crate::settings::Settings {
             show_workspace: true,
             ..crate::settings::Settings::default()
         };
-        assert_eq!(workspace_label(&snap, &settings), "");
+        assert_eq!(workspace_label(&snap, &settings, None), "");
+    }
+
+    // --- Workspace resolution per monitor (display-workspace W2) --------
+
+    /// Two monitors with one active workspace each: monitor 1 shows the
+    /// named "code", monitor 2 the named "web". The visible order puts
+    /// monitor 2's workspace first, so the first-visible fallback stays
+    /// distinguishable from a per-monitor pick.
+    fn two_monitor_snapshot() -> Snapshot {
+        Snapshot {
+            toplevels: Vec::new(),
+            workspaces: vec![
+                crate::switcher::Workspace {
+                    id: WorkspaceId(1),
+                    name: "code".to_owned(),
+                    coordinates: vec![0, 0],
+                    outputs: HashSet::from([OutputId(1)]),
+                },
+                crate::switcher::Workspace {
+                    id: WorkspaceId(2),
+                    name: "web".to_owned(),
+                    coordinates: vec![1, 0],
+                    outputs: HashSet::from([OutputId(2)]),
+                },
+            ],
+            outputs: Vec::new(),
+            visible: vec![WorkspaceId(2), WorkspaceId(1)],
+        }
+    }
+
+    /// A settings carrying one non-isolated name rule: the workspace it
+    /// names lists every window, anything else keeps the v1 scope.
+    fn follows(name: &str) -> crate::settings::Settings {
+        crate::settings::Settings {
+            workspaces: vec![crate::settings::WorkspaceRule {
+                reference: crate::settings::WorkspaceRef::Name(name.to_owned()),
+                isolated: false,
+            }],
+            ..crate::settings::Settings::default()
+        }
+    }
+
+    #[test]
+    fn resolve_scope_applies_the_invoking_monitors_workspace_rule() {
+        let snap = two_monitor_snapshot();
+        // "web" is monitor 2's workspace: its rule applies there, not on
+        // monitor 1, and the reverse for "code".
+        assert_eq!(
+            resolve_scope(&snap, &follows("web"), Some(OutputId(2))).scope,
+            Scope::All
+        );
+        assert_eq!(
+            resolve_scope(&snap, &follows("web"), Some(OutputId(1))).scope,
+            Scope::CurrentWorkspace
+        );
+        assert_eq!(
+            resolve_scope(&snap, &follows("code"), Some(OutputId(1))).scope,
+            Scope::All
+        );
+        assert_eq!(
+            resolve_scope(&snap, &follows("code"), Some(OutputId(2))).scope,
+            Scope::CurrentWorkspace
+        );
+    }
+
+    #[test]
+    fn resolve_scope_without_a_monitor_keeps_the_first_visible_workspace() {
+        // QuickToggle opens no card, so it names no monitor: today's rule,
+        // the first visible workspace ("web"), answers. An unknown monitor
+        // falls back to the same workspace.
+        let snap = two_monitor_snapshot();
+        assert_eq!(
+            resolve_scope(&snap, &follows("web"), None).scope,
+            Scope::All
+        );
+        assert_eq!(
+            resolve_scope(&snap, &follows("web"), Some(OutputId(9))).scope,
+            Scope::All
+        );
+    }
+
+    // --- The gesture's window domain (display-scope S3, 2026-11-29) -----
+
+    use crate::workspace_mode::WorkspaceMode;
+
+    fn two_monitor_windows() -> Snapshot {
+        let mut snap = two_monitor_snapshot();
+        snap.toplevels = vec![
+            // Monitor 1's workspace.
+            toplevel(1, &[1], State::ACTIVATED, 30),
+            // Monitor 2's workspace, the more recent of the two.
+            toplevel(2, &[2], State::default(), 40),
+        ];
+        snap
+    }
+
+    #[test]
+    fn window_domain_narrows_to_the_invoking_monitor_under_output_bound() {
+        let snap = two_monitor_windows();
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            Some(OutputId(1)),
+            Listing::from(Scope::CurrentWorkspace),
+        );
+        assert_eq!(windows.workspaces, vec![WorkspaceId(1)]);
+        assert_eq!(windows.display, Some(OutputId(1)));
+        assert_eq!(windows.scope, WindowScope::ThisDisplay);
+        let other = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            Some(OutputId(2)),
+            Listing::from(Scope::CurrentWorkspace),
+        );
+        assert_eq!(other.workspaces, vec![WorkspaceId(2)]);
+        assert_eq!(other.display, Some(OutputId(2)));
+        assert_eq!(other.scope, WindowScope::ThisDisplay);
+    }
+
+    #[test]
+    fn window_domain_keeps_the_global_set_under_the_spanning_mode() {
+        let snap = two_monitor_windows();
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::Global,
+            Some(OutputId(1)),
+            Listing::from(Scope::CurrentWorkspace),
+        );
+        assert_eq!(windows.workspaces, snap.visible);
+        assert_eq!(windows.display, None, "the sticky arm never narrows");
+        assert_eq!(windows.scope, WindowScope::EveryDisplay);
+    }
+
+    #[test]
+    fn window_domain_keeps_the_global_set_for_an_all_scope_listing() {
+        // The isolated = false rules and the all-windows key are the
+        // explicit every-window escape hatch.
+        let snap = two_monitor_windows();
+        for mode in [WorkspaceMode::OutputBound, WorkspaceMode::Global] {
+            let windows = window_domain(&snap, mode, Some(OutputId(1)), Listing::from(Scope::All));
+            assert_eq!(windows.workspaces, snap.visible, "under {mode:?}");
+            assert_eq!(windows.display, None, "under {mode:?}");
+            assert_eq!(windows.scope, WindowScope::EveryDisplay, "under {mode:?}");
+        }
+    }
+
+    #[test]
+    fn window_domain_keeps_the_global_set_without_a_monitor() {
+        let snap = two_monitor_windows();
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            None,
+            Listing::from(Scope::CurrentWorkspace),
+        );
+        assert_eq!(windows.workspaces, snap.visible);
+        assert_eq!(windows.display, None);
+        assert_eq!(windows.scope, WindowScope::EveryDisplay);
+    }
+
+    #[test]
+    fn window_domain_with_an_unknown_monitor_narrows_to_the_first_visible_set() {
+        // The monitor the compositor named is not in the snapshot: the
+        // domain falls back to the first visible workspace's set, the
+        // primary_on rule, and still freezes that monitor on the listing.
+        let snap = two_monitor_windows();
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            Some(OutputId(9)),
+            Listing::from(Scope::CurrentWorkspace),
+        );
+        assert_eq!(windows.workspaces, vec![WorkspaceId(2)]);
+        assert_eq!(windows.display, Some(OutputId(9)));
+        assert_eq!(windows.scope, WindowScope::ThisDisplay);
+    }
+
+    #[test]
+    fn an_output_bound_session_lists_only_the_invoking_monitors_windows() {
+        // Criterion 3 through the real chain: the pure core's domain
+        // feeds `eligible`, with the listing the core freezes. Sticky
+        // joins only where it sits; a straddling sticky joins both.
+        let mut snap = two_monitor_windows();
+        let mut on_one = toplevel(3, &[], State::STICKY, 20);
+        on_one.outputs = HashSet::from([OutputId(1)]);
+        let mut on_both = toplevel(4, &[], State::STICKY, 10);
+        on_both.outputs = HashSet::from([OutputId(1), OutputId(2)]);
+        snap.toplevels.extend([on_one, on_both]);
+        let listing = Listing::from(Scope::CurrentWorkspace);
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            Some(OutputId(2)),
+            listing,
+        );
+        let frozen = Listing {
+            display: windows.display,
+            ..listing
+        };
+        let handles = switcher::eligible(
+            &snap.toplevels,
+            &snap.workspaces,
+            &windows.workspaces,
+            frozen,
+        );
+        // Monitor 2's window (40) and the straddling sticky (10); monitor
+        // 1's window and its own sticky stay out.
+        assert_eq!(handles, vec![Handle(2), Handle(4)]);
+    }
+
+    #[test]
+    fn a_frozen_domain_cannot_readmit_the_other_monitors_window() {
+        let snap = two_monitor_windows();
+        let listing = Listing::from(Scope::CurrentWorkspace);
+        let windows = window_domain(
+            &snap,
+            WorkspaceMode::OutputBound,
+            Some(OutputId(2)),
+            listing,
+        );
+        let frozen = Listing {
+            display: windows.display,
+            ..listing
+        };
+        let mut open = None;
+        ring_step(
+            &mut open,
+            &snap,
+            &windows.workspaces,
+            Direction::Next,
+            frozen,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        let mut open = open.expect("session opened");
+        assert_eq!(open.domain, vec![WorkspaceId(2)]);
+        // Monitor 1's window is not on the frozen card: the model, the
+        // pointer and the chords all address the frozen set.
+        assert_eq!(open.select_handle(Handle(1)), None);
+        assert_eq!(commit_target(&open, &snap), Some(Handle(2)));
+        // A switch on the other monitor neither voids the gesture nor
+        // re-admits its window.
+        let mut other_switched = snap.clone();
+        other_switched.visible = vec![WorkspaceId(3), WorkspaceId(2)];
+        assert!(session_holds(&open, &other_switched));
+        assert_eq!(commit_target(&open, &other_switched), Some(Handle(2)));
+        assert_eq!(open.select_handle(Handle(1)), None);
+    }
+
+    #[test]
+    fn quick_toggle_keeps_the_global_list_across_monitors() {
+        // Decision 4: quick toggle opens no card and names no monitor, so
+        // it keeps today's global list and first-visible rule.
+        let snap = two_monitor_windows();
+        assert_eq!(
+            quick_toggle_target(&snap, Scope::CurrentWorkspace),
+            Some(Handle(1)),
+            "monitor 1's window is the MRU second, so the toggle crosses displays as today"
+        );
+    }
+
+    #[test]
+    fn the_workspace_label_follows_the_invoking_monitor() {
+        let snap = two_monitor_snapshot();
+        let settings = crate::settings::Settings {
+            show_workspace: true,
+            ..crate::settings::Settings::default()
+        };
+        assert_eq!(workspace_label(&snap, &settings, Some(OutputId(1))), "code");
+        assert_eq!(workspace_label(&snap, &settings, Some(OutputId(2))), "web");
+        // No monitor: the first visible workspace, today's rule.
+        assert_eq!(workspace_label(&snap, &settings, None), "web");
+    }
+
+    #[test]
+    fn the_workspace_label_counts_within_the_invoking_monitors_list() {
+        // Monitor 2's workspace is unnamed and second globally, but first
+        // in its own monitor's list: the synthesized number is 1.
+        let mut snap = two_monitor_snapshot();
+        snap.workspaces[1].name = String::new();
+        let settings = crate::settings::Settings {
+            show_workspace: true,
+            ..crate::settings::Settings::default()
+        };
+        assert_eq!(
+            workspace_label(&snap, &settings, Some(OutputId(2))),
+            "# Workspace 1"
+        );
+    }
+
+    #[test]
+    fn a_session_holds_the_invoking_monitors_workspace() {
+        // Monitor 1 shows workspace 1, monitor 2 workspace 2; the session
+        // opened on monitor 2's workspace (the serve loop's open-time
+        // write). An All scope keeps the selection switchable throughout,
+        // so only the session's workspace can void it.
+        let mut snap = snapshot(
+            vec![
+                toplevel(1, &[1], State::ACTIVATED, 30),
+                toplevel(2, &[2], State::default(), 20),
+            ],
+            Some(1),
+        );
+        snap.visible = vec![WorkspaceId(1), WorkspaceId(2)];
+        let mut open = None;
+        ring_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::All,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        let mut open = open.expect("session opened");
+        open.workspace = WorkspaceId(2);
+        // The other monitor switches workspace: the gesture holds.
+        let mut other_switched = snap.clone();
+        other_switched.visible = vec![WorkspaceId(3), WorkspaceId(2)];
+        assert!(
+            session_holds(&open, &other_switched),
+            "a change on the other monitor keeps the session"
+        );
+        // The invoking monitor switches away: the gesture voids.
+        let mut own_switched = snap.clone();
+        own_switched.visible = vec![WorkspaceId(1), WorkspaceId(3)];
+        assert!(
+            !session_holds(&open, &own_switched),
+            "the invoking monitor's workspace leaving voids the session"
+        );
     }
 
     /// Unique disposable directory (no tempfile dependency).
@@ -5564,6 +6302,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5587,6 +6326,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5611,6 +6351,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5648,6 +6389,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5668,6 +6410,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5692,6 +6435,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5726,6 +6470,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5749,6 +6494,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5773,6 +6519,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5810,6 +6557,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5833,6 +6581,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5857,6 +6606,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5878,7 +6628,7 @@ mod tests {
 
     /// The tiles twin of the frozen-palette seam: the resolved budget
     /// is computed by the serve loop at open (the `columns` setting
-    /// against the invoking output's logical width) and frozen for the
+    /// against the card's monitor's logical width) and frozen for the
     /// session's life: an output change landing mid-gesture (here:
     /// the budget the next invocation would resolve) never re-windows
     /// the open band; the next press starts fresh against it.
@@ -5895,6 +6645,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5915,6 +6666,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -5939,6 +6691,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -6031,6 +6784,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -6051,6 +6805,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -6075,6 +6830,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -6112,6 +6868,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -6132,6 +6889,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -6155,6 +6913,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -6212,6 +6971,7 @@ mod tests {
         session_step(
             &mut open,
             snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -6236,6 +6996,7 @@ mod tests {
         session_step(
             &mut open,
             snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -6279,6 +7040,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -6496,6 +7258,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -6721,10 +7484,12 @@ mod tests {
         ring_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Listing {
                 scope: Scope::CurrentWorkspace,
                 minimized: true,
+                display: None,
             },
             Palette::dark(),
             StyleProfile::default(),
@@ -6875,6 +7640,7 @@ mod tests {
         let flat_target = session_step(
             &mut flat,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -7119,6 +7885,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -7225,6 +7992,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             true,
@@ -7334,6 +8102,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -7361,6 +8130,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -7388,6 +8158,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -7426,6 +8197,7 @@ mod tests {
         session_step(
             &mut open,
             snap,
+            &snap.visible,
             Direction::Next,
             listing,
             false,
@@ -7968,6 +8740,7 @@ mod tests {
         let selected = session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -8046,6 +8819,7 @@ mod tests {
         session_step(
             &mut open,
             &snap,
+            &snap.visible,
             Direction::Next,
             Scope::CurrentWorkspace,
             false,
@@ -8189,6 +8963,7 @@ mod tests {
             Listing {
                 scope: Scope::CurrentWorkspace,
                 minimized: true,
+                display: None,
             },
         );
         open.as_mut().expect("open").tree_sel = 1; // a's live child

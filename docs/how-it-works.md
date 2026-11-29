@@ -137,7 +137,11 @@ a generic window glyph. The card is a rounded rectangle with a
 hairline border, up to about 700 px wide at the largest text size, with
 the selected row highlighted. Text renders at the configured
 `font_size` (12 px by default) and stays sharp on HiDPI displays:
-the overlay renders at the output's scale. The `theme` setting picks
+the overlay renders at the output's scale, and it opens on the display
+the pointer is on, at that display's density and width. COSMIC places
+the card on the monitor you last moved the pointer to, and it stays
+there for the gesture: moving the pointer afterwards does not move the
+card. The `theme` setting picks
 the card; `auto`, the default, follows the desktop's dark/light
 preference. See [settings.md](settings.md#theme).
 
@@ -159,15 +163,30 @@ content-sized), `"100%"` for the whole output, or a pixel count. See
 
 ## Workspace scoping
 
-Only windows whose workspace set includes the current workspace are
-listed: sticky windows appear everywhere, minimized windows nowhere
+Only windows whose workspace set includes a workspace that is currently
+shown on a display are listed, and which workspaces count depends on
+COSMIC's monitor setting. Under **Workspaces span displays** one
+workspace spans both monitors, so the switcher lists every visible
+workspace's windows. Under **Displays have separate workspaces** each
+monitor has its own workspace, so the card lists the windows of the
+workspaces shown on the monitor it opened on: Alt+Tab on one display no
+longer offers the other display's apps. Sticky windows appear on every
+workspace of the monitor they sit on, minimized windows nowhere
 unless `show_minimized = true` lists them after the live ones
 ([settings](settings.md#show-minimized)), and a window parked on
 another workspace can never be focused through plain Alt+Tab. The
 isolation is per-workspace configurable: a workspace can opt into the
-global switcher through a config file, and the **Alt+Esc** family
-below reaches every window for one press whatever the rules say. See
+global switcher through a config file, and both that and the **Alt+Esc**
+family below list every window whatever the monitor setting says. See
 [settings.md](settings.md).
+
+The workspace *rules* and the label follow the monitor under the pointer
+instead: a `[[workspace]]` entry and `show_workspace` resolve against the
+workspace that monitor is showing, and both `index` positions and the
+label's synthesized number count within that monitor's own workspace
+list, so a second monitor's copies never shift them. The listed windows
+follow the same monitor, so the rules, the label and the numbers always
+describe the list you see.
 
 ## The extra keys
 

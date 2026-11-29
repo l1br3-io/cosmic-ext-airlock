@@ -53,7 +53,9 @@ use cctk::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_ke
 use cctk::workspace::{WorkspaceHandler, WorkspaceState};
 
 use crate::ipc::Direction;
-use crate::switcher::{Handle, Snapshot, Toplevel, Workspace, WorkspaceId};
+use crate::switcher::{
+    Handle, Output, OutputId, Snapshot, Toplevel, WindowScope, Workspace, WorkspaceId,
+};
 use crate::ui::{self, GestureInput, GestureKey, OverlayModel, PointerInput, RowKind};
 
 /// The release overlay's layer-shell namespace (dev-identity spec,
@@ -183,6 +185,160 @@ pub fn map_state(states: &HashSet<CosmicState>) -> crate::switcher::State {
     mapped
 }
 
+/// Constants the monitors line prints through: named, so the shape is
+/// one place to read.
+const UNREPORTED_SIZE: &str = "?x?";
+const UNKNOWN_OUTPUT: &str = "?";
+const UNNAMED_OUTPUT: &str = "output";
+
+/// What sctk reports as an output's scale before the compositor describes
+/// it, and the value every scale read before the snapshot carried monitors
+/// fell back to.
+const DEFAULT_OUTPUT_SCALE: i32 = 1;
+
+/// `DP-1` for a named monitor, `output 2` for an unnamed one, `?` for
+/// an id the snapshot does not carry.
+pub fn output_label(outputs: &[Output], id: OutputId) -> String {
+    let Some(output) = outputs.iter().find(|output| output.id == id) else {
+        return UNKNOWN_OUTPUT.to_owned();
+    };
+    match &output.name {
+        Some(name) => name.clone(),
+        None => format!("{UNNAMED_OUTPUT} {}", id.0),
+    }
+}
+
+/// The monitor the card opened on, and how that was learned: the one the
+/// compositor named for the surface (`wl_surface.enter`), else the first
+/// monitor in the snapshot, else none at all (the scale floor and the
+/// 1080p width then apply). One plain value carries the decision, so the
+/// open path, the daemon's frozen session and the log line all read the
+/// same answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayChoice {
+    /// The compositor named this monitor before anything was drawn.
+    Entered(OutputId),
+    /// No enter within [`ENTER_WAIT`]: the snapshot's first monitor.
+    First(OutputId),
+    /// No enter and no monitors: no output has been reported.
+    NoOutputs,
+}
+
+/// Picks the display from what the wait learned: an entered monitor wins
+/// even when the snapshot does not carry it (the surface is on it); the
+/// first monitor is the fallback; no monitors is its own answer.
+fn choose_display(entered: Option<OutputId>, first: Option<OutputId>) -> DisplayChoice {
+    match (entered, first) {
+        (Some(entered), _) => DisplayChoice::Entered(entered),
+        (None, Some(first)) => DisplayChoice::First(first),
+        (None, None) => DisplayChoice::NoOutputs,
+    }
+}
+
+impl DisplayChoice {
+    /// The monitor this choice names, if any: the monitor the card was
+    /// placed on, entered or fallback; `None` when no output has been
+    /// reported.
+    pub fn output(self) -> Option<OutputId> {
+        match self {
+            Self::Entered(id) | Self::First(id) => Some(id),
+            Self::NoOutputs => None,
+        }
+    }
+
+    /// The one line the open logs: `overlay on DP-1 (enter)`,
+    /// `overlay on output 1 (fallback: no enter within 50 ms)`, or
+    /// `overlay on unknown monitor (fallback: no outputs)`, each with
+    /// the resolved window scope appended: `, windows: this display` or
+    /// `, windows: all displays` (display-scope, 2026-11-29). The wait
+    /// figure comes from [`ENTER_WAIT`].
+    pub fn log_line(&self, outputs: &[Output], scope: WindowScope) -> String {
+        let form = match self {
+            Self::Entered(id) => format!("overlay on {} (enter)", output_label(outputs, *id)),
+            Self::First(id) => format!(
+                "overlay on {} (fallback: no enter within {} ms)",
+                output_label(outputs, *id),
+                ENTER_WAIT.as_millis()
+            ),
+            Self::NoOutputs => "overlay on unknown monitor (fallback: no outputs)".to_owned(),
+        };
+        format!("{form}, windows: {}", scope.log_word())
+    }
+}
+
+/// The render scale for a reported output scale: `max(2, scale)`, so
+/// HiDPI outputs get native pixels instead of an upscaled blur, and a
+/// compositor's placeholder scale of 1 never draws below the floor.
+fn render_scale_from(output_scale: i32) -> u32 {
+    u32::try_from(output_scale)
+        .unwrap_or(1)
+        .max(RENDER_SCALE_FLOOR)
+}
+
+/// The logical width a monitor reported, when it is usable for sizing:
+/// positive and representable. `None` leaves the caller on its own
+/// fallback.
+fn logical_width_from(logical_size: Option<(i32, i32)>) -> Option<u32> {
+    logical_size.and_then(|(width, _)| u32::try_from(width).ok().filter(|width| *width > 0))
+}
+
+/// The labels of `ids` in id order: the stable order every monitor list
+/// prints in, whatever order the compositor reported.
+fn output_labels(outputs: &[Output], ids: &HashSet<OutputId>) -> Vec<String> {
+    let mut ids: Vec<OutputId> = ids.iter().copied().collect();
+    ids.sort_unstable();
+    ids.iter().map(|id| output_label(outputs, *id)).collect()
+}
+
+/// The ` on <label>` suffix a workspace line carries: every monitor the
+/// workspace is on, joined with `+`, or nothing when it is on no known
+/// monitor.
+fn workspace_outputs_suffix(outputs: &[Output], ids: &HashSet<OutputId>) -> String {
+    let labels = output_labels(outputs, ids);
+    if labels.is_empty() {
+        return String::new();
+    }
+    format!(" on {}", labels.join("+"))
+}
+
+/// The ` outputs (<label>, ...)` suffix a toplevel line carries: every
+/// monitor the window is on, or nothing when the compositor attributes
+/// none.
+fn toplevel_outputs_suffix(outputs: &[Output], ids: &HashSet<OutputId>) -> String {
+    let labels = output_labels(outputs, ids);
+    if labels.is_empty() {
+        return String::new();
+    }
+    format!(" outputs ({})", labels.join(", "))
+}
+
+/// The toolkit's facts about one monitor, trimmed to what a snapshot
+/// carries. Built at the translation boundary only.
+struct OutputFacts {
+    name: Option<String>,
+    logical_size: Option<(i32, i32)>,
+    scale: i32,
+}
+
+/// One monitor as plain data. An undescribed monitor (`facts` is `None`:
+/// the compositor has not sent `info()` yet) keeps its id and takes the
+/// toolkit's defaults, no name and no logical size at scale 1.
+fn plain_output(id: OutputId, facts: Option<OutputFacts>) -> Output {
+    let Some(facts) = facts else {
+        return Output {
+            id,
+            scale: DEFAULT_OUTPUT_SCALE,
+            ..Output::default()
+        };
+    };
+    Output {
+        id,
+        name: facts.name,
+        logical_size: facts.logical_size,
+        scale: facts.scale,
+    }
+}
+
 /// Renders a snapshot as the stable, human-readable `airlock list` output.
 /// Workspaces are listed sorted by coordinates, toplevels by handle.
 pub fn format_snapshot(snapshot: &Snapshot) -> String {
@@ -196,21 +352,72 @@ pub fn format_snapshot(snapshot: &Snapshot) -> String {
     toplevels.sort_by_key(|toplevel| toplevel.handle);
 
     let mut out = String::new();
-    match snapshot.active {
-        Some(id) => {
-            let name = workspaces
-                .iter()
-                .find(|workspace| workspace.id == id)
+    match snapshot.visible.as_slice() {
+        [] => out.push_str("active workspace: none\n"),
+        [only] => {
+            let workspace = workspaces.iter().find(|workspace| workspace.id == *only);
+            let name = workspace
                 .map(|workspace| workspace.name.as_str())
                 .unwrap_or("?");
-            out.push_str(&format!("active workspace: {} ({name})\n", id.0));
+            let suffix = workspace
+                .map(|workspace| workspace_outputs_suffix(&snapshot.outputs, &workspace.outputs))
+                .unwrap_or_default();
+            out.push_str(&format!("active workspace: {} ({name}){suffix}\n", only.0));
         }
-        None => out.push_str("active workspace: none\n"),
+        // One workspace per output: name them all, so a multi-monitor
+        // listing can be read against the windows' workspace sets.
+        visible => {
+            out.push_str("active workspaces: ");
+            for (index, id) in visible.iter().enumerate() {
+                let workspace = workspaces.iter().find(|workspace| workspace.id == *id);
+                let name = workspace
+                    .map(|workspace| workspace.name.as_str())
+                    .unwrap_or("?");
+                let suffix = workspace
+                    .map(|workspace| {
+                        workspace_outputs_suffix(&snapshot.outputs, &workspace.outputs)
+                    })
+                    .unwrap_or_default();
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!("{} ({name}){suffix}", id.0));
+            }
+            out.push('\n');
+        }
+    }
+    // Every monitor once, in toolkit bind order: the same order the
+    // snapshot's `outputs` carries, so a listing can be read against the
+    // monitor sets below.
+    if snapshot.outputs.is_empty() {
+        out.push_str("outputs: none\n");
+    } else {
+        let monitors = snapshot
+            .outputs
+            .iter()
+            .map(|output| {
+                let size = output
+                    .logical_size
+                    .map(|(width, height)| format!("{width}x{height}"))
+                    .unwrap_or_else(|| UNREPORTED_SIZE.to_owned());
+                format!(
+                    "{} {} {} scale {}",
+                    output.id.0,
+                    output_label(&snapshot.outputs, output.id),
+                    size,
+                    output.scale
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("outputs: {monitors}\n"));
     }
     for workspace in &workspaces {
         out.push_str(&format!(
-            "workspace {}: {}\n",
-            workspace.id.0, workspace.name
+            "workspace {}: {}{}\n",
+            workspace.id.0,
+            workspace.name,
+            workspace_outputs_suffix(&snapshot.outputs, &workspace.outputs),
         ));
     }
     for toplevel in &toplevels {
@@ -222,12 +429,13 @@ pub fn format_snapshot(snapshot: &Snapshot) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!(
-            "toplevel {}: \"{}\" app_id \"{}\" state ({}) workspaces ({})\n",
+            "toplevel {}: \"{}\" app_id \"{}\" state ({}) workspaces ({}){}\n",
             toplevel.handle.0,
             toplevel.title,
             toplevel.app_id,
             state_names(toplevel.state).join(", "),
             ids,
+            toplevel_outputs_suffix(&snapshot.outputs, &toplevel.outputs),
         ));
     }
     out
@@ -248,6 +456,28 @@ fn state_names(state: crate::switcher::State) -> Vec<&'static str> {
         }
     }
     names
+}
+
+/// Assigns a protocol handle its stable plain id: first-seen order, the
+/// same id for a handle seen before, and a dead handle's id is never
+/// handed out again because the counter only moves forward.
+fn stable_id<H, I>(
+    ids: &mut HashMap<H, I>,
+    next: &mut u64,
+    handle: &H,
+    id: impl FnOnce(u64) -> I,
+) -> I
+where
+    H: Clone + Eq + std::hash::Hash,
+    I: Copy,
+{
+    if let Some(id) = ids.get(handle) {
+        return *id;
+    }
+    *next += 1;
+    let assigned = id(*next);
+    ids.insert(handle.clone(), assigned);
+    assigned
 }
 
 /// Event-loop state for the compositor connection, shared by the one-shot
@@ -285,8 +515,6 @@ pub(crate) struct App {
     /// Alt+W is the grouped mode's → twin, so the letter only counts
     /// while the gesture's own modifier is held.
     alt_held: bool,
-    /// First output seen; hosts the overlay surface.
-    first_output: Option<wl_output::WlOutput>,
     overlay: Option<Overlay>,
     /// The daemon's text system, installed right after connect (one
     /// font scan at startup, OQ 1; `airlock list` never pays it: the
@@ -314,29 +542,38 @@ pub(crate) struct App {
     next_workspace_id: u64,
     toplevel_ids: HashMap<ExtForeignToplevelHandleV1, Handle>,
     next_toplevel_id: u64,
+    output_ids: HashMap<wl_output::WlOutput, OutputId>,
+    next_output_id: u64,
     info_done: bool,
     workspace_done: bool,
 }
 
 impl App {
     fn workspace_id(&mut self, handle: &ExtWorkspaceHandleV1) -> WorkspaceId {
-        if let Some(id) = self.workspace_ids.get(handle) {
-            return *id;
-        }
-        self.next_workspace_id += 1;
-        let id = WorkspaceId(self.next_workspace_id);
-        self.workspace_ids.insert(handle.clone(), id);
-        id
+        stable_id(
+            &mut self.workspace_ids,
+            &mut self.next_workspace_id,
+            handle,
+            WorkspaceId,
+        )
     }
 
     fn toplevel_id(&mut self, handle: &ExtForeignToplevelHandleV1) -> Handle {
-        if let Some(id) = self.toplevel_ids.get(handle) {
-            return *id;
-        }
-        self.next_toplevel_id += 1;
-        let id = Handle(self.next_toplevel_id);
-        self.toplevel_ids.insert(handle.clone(), id);
-        id
+        stable_id(
+            &mut self.toplevel_ids,
+            &mut self.next_toplevel_id,
+            handle,
+            Handle,
+        )
+    }
+
+    fn output_id(&mut self, output: &wl_output::WlOutput) -> OutputId {
+        stable_id(
+            &mut self.output_ids,
+            &mut self.next_output_id,
+            output,
+            OutputId,
+        )
     }
 }
 
@@ -353,16 +590,15 @@ impl OutputHandler for App {
         &mut self.output_state
     }
 
-    // The first output hosts the overlay; others are ignored.
+    // Monitors are read from `OutputState` where they are needed: the
+    // first monitor is `outputs().next()`, one source with the
+    // snapshot's `outputs` list.
     fn new_output(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        output: wl_output::WlOutput,
+        _output: wl_output::WlOutput,
     ) {
-        if self.first_output.is_none() {
-            self.first_output = Some(output);
-        }
     }
 
     fn update_output(
@@ -377,11 +613,8 @@ impl OutputHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        output: wl_output::WlOutput,
+        _output: wl_output::WlOutput,
     ) {
-        if self.first_output.as_ref() == Some(&output) {
-            self.first_output = None;
-        }
     }
 }
 
@@ -565,56 +798,61 @@ impl KeyboardHandler for App {
         _serial: u32,
         event: KeyEvent,
     ) {
-        if self.overlay.is_some() {
-            // The key map rides the shown card: the overlay carries the
-            // mode it was painted under, so every key means what the
-            // visible list shows.
-            let mode = self
-                .overlay
-                .as_ref()
-                .map(|overlay| overlay.mode)
-                .unwrap_or(ui::KeyMode::Flat);
-            let input = ui::key_input(
-                event.keysym,
-                self.shift_held,
-                self.ctrl_held,
-                self.alt_held,
-                mode,
-            );
-            // The Select twins: `key_input` stays pure (a keysym →
-            // address translation), and every address resolves to its
-            // window here, at event receipt against the live model:
-            // the keyboard twin of the pointer boundary's capture. A
-            // row (flat Ctrl+N), a level-1 entry (vertical grouped
-            // Ctrl+N), or the Nth content tile in reading order
-            // (combined Ctrl+N: the card's rows interleave band 1's
-            // `…`, so the ordinal skips affordances exactly as the
-            // hints do); everything else queues unchanged.
-            let input = match input {
-                GestureInput::Press {
-                    key: GestureKey::Select(row),
-                    shift,
-                } => GestureInput::Press {
-                    key: GestureKey::SelectHandle(match mode {
-                        ui::KeyMode::GroupedHorizontal => self
-                            .overlay
-                            .as_ref()
-                            .and_then(|overlay| overlay.model().content_tile_handle(row)),
-                        _ => self.overlay_row_handle(row),
-                    }),
-                    shift,
-                },
-                GestureInput::Press {
-                    key: GestureKey::SelectApp(n),
-                    shift,
-                } => GestureInput::Press {
-                    key: GestureKey::SelectHandle(self.overlay_app_handle(n)),
-                    shift,
-                },
-                other => other,
-            };
-            self.gesture_inputs.push(input);
-        }
+        // The key map rides the shown card: the overlay carries the mode
+        // it was painted under, so every key means what the visible list
+        // shows. An overlay that has not taken its first update yet
+        // interprets nothing: no list is visible to address. Modifier
+        // reports and focus loss still queue below, so an Alt release in
+        // that window still commits the gesture.
+        let Some(mode) = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.card())
+            .map(|card| card.mode)
+        else {
+            return;
+        };
+        let input = ui::key_input(
+            event.keysym,
+            self.shift_held,
+            self.ctrl_held,
+            self.alt_held,
+            mode,
+        );
+        // The Select twins: `key_input` stays pure (a keysym →
+        // address translation), and every address resolves to its
+        // window here, at event receipt against the live model:
+        // the keyboard twin of the pointer boundary's capture. A
+        // row (flat Ctrl+N), a level-1 entry (vertical grouped
+        // Ctrl+N), or the Nth content tile in reading order
+        // (combined Ctrl+N: the card's rows interleave band 1's
+        // `…`, so the ordinal skips affordances exactly as the
+        // hints do); everything else queues unchanged.
+        let input = match input {
+            GestureInput::Press {
+                key: GestureKey::Select(row),
+                shift,
+            } => GestureInput::Press {
+                key: GestureKey::SelectHandle(match mode {
+                    ui::KeyMode::GroupedHorizontal => self
+                        .overlay
+                        .as_ref()
+                        .and_then(|overlay| overlay.card())
+                        .and_then(|card| card.model.content_tile_handle(row)),
+                    _ => self.overlay_row_handle(row),
+                }),
+                shift,
+            },
+            GestureInput::Press {
+                key: GestureKey::SelectApp(n),
+                shift,
+            } => GestureInput::Press {
+                key: GestureKey::SelectHandle(self.overlay_app_handle(n)),
+                shift,
+            },
+            other => other,
+        };
+        self.gesture_inputs.push(input);
     }
 
     fn release_key(
@@ -791,15 +1029,26 @@ impl CompositorHandler for App {
     ) {
     }
 
+    // The compositor names the monitor it placed the overlay's surface
+    // on (display-placement, 2026-11-29): the one fact the open path
+    // waits for before it draws, since scale and width resolve from that
+    // monitor. Only the overlay's own surface is recorded.
     fn surface_enter(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        if let Some(overlay) = self.overlay.as_mut()
+            && overlay.wl_surface() == surface
+        {
+            overlay.output = Some(output.clone());
+        }
     }
 
+    // A layer surface belongs to one monitor and the card stays on it
+    // for the gesture (decision 7): a leave changes nothing.
     fn surface_leave(
         &mut self,
         _conn: &Connection,
@@ -830,13 +1079,20 @@ impl LayerShellHandler for App {
         if let Some(overlay) = overlay.as_mut() {
             let (width, height) = configure.new_size;
             overlay.on_configure(width, height, text);
-            let model = overlay.model();
-            eprintln!(
-                "airlock daemon: overlay configured {}x{} ({} rows)",
-                width,
-                height,
-                model.rows.len()
-            );
+            match overlay.card() {
+                Some(card) => eprintln!(
+                    "airlock daemon: overlay configured {}x{} ({} rows)",
+                    width,
+                    height,
+                    card.model.rows.len()
+                ),
+                // The placeholder's configure: the first update has not
+                // arrived, so there is no card to size or draw yet.
+                None => eprintln!(
+                    "airlock daemon: overlay configured {}x{} (no card yet)",
+                    width, height
+                ),
+            }
         }
     }
 }
@@ -898,35 +1154,38 @@ impl App {
     /// at event receipt: the only place the live model is reachable, so
     /// the handle crossing the queue is the one the user saw, whatever a
     /// same-batch drain does to the model afterwards. `(None, None)` is
-    /// off-card, in a gap, or with no overlay mapped; a continuation row
-    /// yields `(Some(row), None)`: addressable for the crossing policy,
-    /// inert as a selection target. Positions are logical; hit-testing
-    /// takes device pixels (logical × scale).
+    /// off-card, in a gap, with no overlay mapped, or before the card's
+    /// first update; a continuation row yields `(Some(row), None)`:
+    /// addressable for the crossing policy, inert as a selection target.
+    /// Positions are logical; hit-testing takes device pixels
+    /// (logical × scale).
     fn overlay_row_handle_at(&self, position: (f64, f64)) -> (Option<usize>, Option<Handle>) {
-        let Some(overlay) = self.overlay.as_ref() else {
+        let Some(card) = self.overlay.as_ref().and_then(|overlay| overlay.card()) else {
             return (None, None);
         };
         let (x, y) = position;
-        let scale = overlay.scale as f64;
+        let scale = card.scale as f64;
         // The axis rides the shown model: a horizontal card addresses
         // cells, a vertical one rows: the geometry the user saw.
-        let cell = if overlay.model().horizontal {
-            overlay.model().cell_at(x * scale, y * scale, overlay.scale)
+        let cell = if card.model.horizontal {
+            card.model.cell_at(x * scale, y * scale, card.scale)
         } else {
-            overlay.model().row_at(x * scale, y * scale, overlay.scale)
+            card.model.row_at(x * scale, y * scale, card.scale)
         };
         (cell, cell.and_then(|row| self.overlay_row_handle(row)))
     }
 
     /// The window the live model's `row` shows (the event-time
     /// resolution a Ctrl+N digit press or a pointer press addresses),
-    /// or `None` when no overlay is mapped, `row` is past the model's
-    /// end, or the row is a continuation affordance. Rev 5: headers
-    /// resolve like every row: the divider rule is gone.
+    /// or `None` when no overlay is mapped, the card has not arrived,
+    /// `row` is past the model's end, or the row is a continuation
+    /// affordance. Rev 5: headers resolve like every row: the divider
+    /// rule is gone.
     fn overlay_row_handle(&self, row: usize) -> Option<Handle> {
         self.overlay
             .as_ref()
-            .and_then(|overlay| overlay.model().rows.get(row)?.handle)
+            .and_then(|overlay| overlay.card())
+            .and_then(|card| card.model.rows.get(row)?.handle)
     }
 
     /// The window a press at `position` closes (`close-window`): the
@@ -935,14 +1194,12 @@ impl App {
     /// zone is exactly what the user saw (a vertical row's hint band, a
     /// horizontal tile's top-right corner), resolved to the row's own
     /// handle. `None` off the zone, on a header or continuation row, or
-    /// with no overlay mapped: the press falls through to ordinary activation.
+    /// with no card shown: the press falls through to ordinary activation.
     fn overlay_close_target_at(&self, position: (f64, f64)) -> Option<Handle> {
-        let overlay = self.overlay.as_ref()?;
+        let card = self.overlay.as_ref()?.card()?;
         let (x, y) = position;
-        let scale = overlay.scale as f64;
-        let row = overlay
-            .model()
-            .close_zone_at(x * scale, y * scale, overlay.scale)?;
+        let scale = card.scale as f64;
+        let row = card.model.close_zone_at(x * scale, y * scale, card.scale)?;
         self.overlay_row_handle(row)
     }
 
@@ -950,11 +1207,10 @@ impl App {
     /// resolves to, the event-time resolution a grouped Ctrl+N digit
     /// press addresses: an app entry carries its implied window (the
     /// app's MRU-front), a leaf itself. `None` past the ninth entry or
-    /// with no overlay mapped.
+    /// with no card shown.
     fn overlay_app_handle(&self, n: usize) -> Option<Handle> {
-        self.overlay
-            .as_ref()?
-            .model()
+        let card = self.overlay.as_ref()?.card()?;
+        card.model
             .rows
             .iter()
             .filter(|row| row.kind != RowKind::Child)
@@ -979,6 +1235,31 @@ cctk::delegate_toplevel_manager!(App);
 /// session settles in a handful of dispatches.
 pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The size the overlay's surface is committed at before it has a card:
+/// 1x1, the smallest a layer surface can be. Nothing is drawn at it: the
+/// commit carries no buffer and exists to get the surface mapped, so the
+/// compositor can place it on a monitor and name that monitor
+/// (`wl_surface.enter`) before the first frame. The card's own size
+/// arrives with the first update.
+pub const PLACEHOLDER_SIZE: u32 = 1;
+
+/// How long a fresh open waits for the compositor to name the overlay's
+/// monitor (`wl_surface.enter`) before falling back to the first
+/// monitor. `enter` is one roundtrip behind the flush that maps the
+/// surface, so a healthy session never reaches the bound; a session that
+/// does is named in the open-time log line (`fallback: no enter within
+/// 50 ms`). Changing the value is a spec decision (SPEC-display-placement,
+/// open questions).
+pub const ENTER_WAIT: Duration = Duration::from_millis(50);
+
+/// The render scale floor: `max(RENDER_SCALE_FLOOR, output scale)`, so
+/// HiDPI outputs get native pixels instead of an upscaled blur. The floor
+/// comes from the 12-px era, when the 3/2 font scale needed scale ≥ 2 to
+/// keep every font pixel a whole number of device pixels; the re-pinned
+/// 1× font scale is whole-pixel exact at every scale, so nothing the font
+/// needs still pins it, kept unchanged pending the scale-1 hardware pass.
+pub const RENDER_SCALE_FLOOR: u32 = 2;
+
 /// A long-lived compositor connection with tracked toplevel/workspace state.
 ///
 /// All polling is non-blocking: [`Session::poll`] reads whatever is ready
@@ -999,37 +1280,48 @@ pub struct Session {
     activatable: HashMap<Handle, ZcosmicToplevelHandleV1>,
 }
 
-/// Why creating the overlay failed. The daemon logs this and carries on
-/// without a switcher surface rather than dying mid-press.
-#[derive(Debug)]
-pub struct OverlayError(pub String);
-
-impl std::fmt::Display for OverlayError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl std::error::Error for OverlayError {}
-
 /// The mapped switcher overlay: one layer-shell surface backed by a shared
-/// memory pool, showing one [`OverlayModel`].
+/// memory pool, showing at most one [`OverlayModel`].
 ///
-/// Creating the surface sends an initial empty commit; the compositor
-/// answers with a configure, and only then may buffers attach (attaching
-/// earlier is a protocol error). While mapped, a keyboard-shortcuts
-/// inhibitor keeps the compositor's own Alt+Tab from stealing the gesture;
-/// dropping the `LayerSurface` unmaps the overlay and dropping the
-/// inhibitor uninhibits.
+/// Opening the overlay creates the surface and commits it once with no
+/// buffer at [`PLACEHOLDER_SIZE`]; the compositor answers with a configure
+/// and only then may buffers attach (attaching earlier is a protocol
+/// error). The model, the card colors, the face, the key mode, the render
+/// scale and the shared-memory pool all arrive with the first [`update`],
+/// once the monitor and therefore the density are known. While mapped, a
+/// keyboard-shortcuts inhibitor keeps the compositor's own Alt+Tab from
+/// stealing the gesture; dropping the `LayerSurface` unmaps the overlay
+/// and dropping the inhibitor uninhibits.
 ///
 /// The model is logical pixels; buffers are `scale ×` that, with
-/// `set_buffer_scale` declared before the first commit, so HiDPI outputs
-/// get native pixels instead of an upscaled blur.
+/// `set_buffer_scale` declared before the first buffer attaches, so HiDPI
+/// outputs get native pixels instead of an upscaled blur.
+///
+/// [`update`]: Overlay::update
 pub struct Overlay {
     /// Declared before `layer` so the inhibit lifts before the unmap.
     inhibitor: ksi_inhibitor::ZwpKeyboardShortcutsInhibitorV1,
     layer: LayerSurface,
-    pool: SlotPool,
+    /// Created by the first update, sized for that card at its scale.
+    /// `None` until then.
+    pool: Option<SlotPool>,
+    /// What the overlay shows; `None` between the bufferless commit and
+    /// the first update, when there is nothing to draw or address.
+    card: Option<Card>,
+    /// The monitor the compositor named for this surface
+    /// (`wl_surface.enter`); `None` until it does, and after an open
+    /// created with an explicit output that has not been confirmed yet.
+    output: Option<WlOutput>,
+    /// Size granted by the compositor; `None` until the first configure.
+    size: Option<(u32, u32)>,
+    close_at: Instant,
+    hard_close_at: Instant,
+}
+
+/// Everything the overlay paints once its first update has arrived. The
+/// pieces travel together: one `Option<Card>` carries whether the overlay
+/// has anything to draw, so no reader can see a model without its scale.
+struct Card {
     model: OverlayModel,
     /// The card colors `model` renders with; swapped with the model so a
     /// redraw never mixes a new model with the previous palette.
@@ -1043,52 +1335,38 @@ pub struct Overlay {
     /// grouped-horizontal combination), swapped with the model so every
     /// key always means what the visible list shows.
     mode: ui::KeyMode,
-    /// Device pixels per logical pixel this overlay renders at.
+    /// Device pixels per logical pixel this card renders at.
     scale: u32,
-    /// Size granted by the compositor; `None` until the first configure.
-    size: Option<(u32, u32)>,
-    close_at: Instant,
-    hard_close_at: Instant,
 }
 
 /// Everything a new overlay borrows from the live session.
 pub struct OverlayEnv<'a> {
     pub compositor: &'a CompositorState,
     pub layer_shell: &'a LayerShell,
-    pub shm: &'a Shm,
     pub shortcuts: &'a ksi_manager::ZwpKeyboardShortcutsInhibitManagerV1,
     pub seat: &'a wl_seat::WlSeat,
     pub qh: &'a QueueHandle<App>,
     pub output: Option<&'a WlOutput>,
-    /// Render scale for this overlay: device pixels per logical pixel
-    /// (`max(2, output scale)` upstream).
-    pub scale: u32,
 }
 
 impl Overlay {
-    /// Creates the overlay surface for `model` in the card colors of
-    /// `palette` (centered on `env.output`, overlay layer, exclusive
-    /// keyboard interactivity) and requests its first configure.
+    /// Opens the overlay's surface (centered on `env.output`, overlay
+    /// layer, exclusive keyboard interactivity) at [`PLACEHOLDER_SIZE`]
+    /// with one bufferless commit, and takes the shortcuts inhibitor.
     ///
-    /// # Errors
+    /// The returned overlay holds no model, no scale and no pool: they
+    /// arrive with the first [`update`], once the monitor the compositor
+    /// placed the surface on is known and its density can be resolved.
     ///
-    /// Fails when the shared-memory pool cannot be created.
-    pub fn new(
-        model: OverlayModel,
-        palette: ui::Palette,
-        text: crate::text::TextDecision,
-        mode: ui::KeyMode,
-        env: OverlayEnv<'_>,
-    ) -> Result<Self, OverlayError> {
+    /// [`update`]: Overlay::update
+    pub fn open(env: OverlayEnv<'_>) -> Self {
         let OverlayEnv {
             compositor,
             layer_shell,
-            shm,
             shortcuts,
             seat,
             qh,
             output,
-            scale,
         } = env;
         let surface = compositor.create_surface(qh);
         let layer = layer_shell.create_layer_surface(
@@ -1101,10 +1379,9 @@ impl Overlay {
         // No anchor edges: the surface centers in its output.
         layer.set_anchor(Anchor::empty());
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-        // Declared before the first commit: buffers will arrive at
-        // scale × logical size.
-        layer.wl_surface().set_buffer_scale(scale as i32);
-        layer.set_size(model.width, model.height);
+        // A bufferless commit maps the surface; the compositor answers
+        // with its configure, and only then may a buffer attach.
+        layer.set_size(PLACEHOLDER_SIZE, PLACEHOLDER_SIZE);
         layer.commit();
 
         // With shortcuts inhibited, the compositor forwards Alt (and every
@@ -1113,59 +1390,90 @@ impl Overlay {
         // modifiers event.
         let inhibitor = shortcuts.inhibit_shortcuts(layer.wl_surface(), seat, qh, ());
 
-        let len =
-            model.width as usize * scale as usize * model.height as usize * scale as usize * 4;
-        let pool = SlotPool::new(len, shm)
-            .map_err(|err| OverlayError(format!("shared memory pool: {err}")))?;
-
-        Ok(Self {
+        let now = Instant::now();
+        Self {
             inhibitor,
             layer,
-            pool,
-            model,
-            palette,
-            text,
-            mode,
-            scale,
+            pool: None,
+            card: None,
+            output: None,
             size: None,
-            close_at: Instant::now() + ui::CLOSE_AFTER,
-            hard_close_at: Instant::now() + ui::HARD_CLOSE,
-        })
+            close_at: now + ui::CLOSE_AFTER,
+            hard_close_at: now + ui::HARD_CLOSE,
+        }
     }
 
-    /// Swaps in a fresh model and palette. Same-sized redraws happen
-    /// immediately; a size change goes through `set_size` + commit and
-    /// draws on the next configure.
+    /// Swaps in the card `model` in the colors of `palette` under the text
+    /// `decision`, at the render `scale`. The first update stores all of
+    /// it, declares the buffer scale before any buffer attaches, creates
+    /// the shared-memory pool at `scale ×` the model and requests the
+    /// card's size, which draws on the next configure. Same-sized redraws
+    /// happen immediately; a size change goes through `set_size` + commit
+    /// and draws on the next configure.
+    ///
+    /// Returns whether the overlay is still mapped: a pool that cannot be
+    /// created is logged, and the caller drops the overlay so the gesture
+    /// keeps cycling blind, the outcome a failed surface creation has.
+    // Seven inputs: the card's five frozen properties, the text system the
+    // first same-size redraw paints through, and the shm only the first
+    // update reads for the pool. A bundle would rename the seam without
+    // shrinking it.
+    #[expect(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         model: OverlayModel,
         palette: ui::Palette,
         text: crate::text::TextDecision,
         mode: ui::KeyMode,
+        scale: u32,
         system: &mut crate::text::TextSystem,
-    ) {
+        shm: &Shm,
+    ) -> bool {
+        let first = self.card.is_none();
+        if first {
+            let len =
+                model.width as usize * scale as usize * model.height as usize * scale as usize * 4;
+            let Ok(pool) = SlotPool::new(len, shm) else {
+                eprintln!("airlock daemon: overlay shared memory pool failed");
+                return false;
+            };
+            self.pool = Some(pool);
+            // Declared before the first buffer attaches: buffers arrive
+            // at scale × logical size. The bufferless placeholder commit
+            // is unaffected (buffer scale is double-buffered state).
+            self.layer.wl_surface().set_buffer_scale(scale as i32);
+        }
         let unchanged = self.size == Some((model.width, model.height));
         self.close_at = Instant::now() + ui::CLOSE_AFTER;
         let (width, height) = (model.width, model.height);
-        self.model = model;
-        self.palette = palette;
-        self.text = text;
-        self.mode = mode;
-        if unchanged {
+        self.card = Some(Card {
+            model,
+            palette,
+            text,
+            mode,
+            scale,
+        });
+        if !first && unchanged {
             self.draw(system);
         } else {
             self.layer.set_size(width, height);
             self.layer.commit();
         }
+        true
     }
 
     /// Applies a configure: remember the granted size and draw. A zero
     /// dimension means "pick your own", which for this surface is the model
-    /// size.
+    /// size. Before the first update there is no model to size or draw:
+    /// the placeholder's configure records nothing, whichever order it and
+    /// the first update arrive in.
     pub fn on_configure(&mut self, width: u32, height: u32, system: &mut crate::text::TextSystem) {
-        let width = if width == 0 { self.model.width } else { width };
+        let Some(card) = self.card.as_mut() else {
+            return;
+        };
+        let width = if width == 0 { card.model.width } else { width };
         let height = if height == 0 {
-            self.model.height
+            card.model.height
         } else {
             height
         };
@@ -1189,9 +1497,9 @@ impl Overlay {
         self.close_at = Instant::now() + ui::CLOSE_AFTER;
     }
 
-    /// The model being shown.
-    pub fn model(&self) -> &OverlayModel {
-        &self.model
+    /// The card being shown, or `None` before the first update.
+    fn card(&self) -> Option<&Card> {
+        self.card.as_ref()
     }
 
     /// The overlay's surface, for matching keyboard focus events.
@@ -1199,18 +1507,21 @@ impl Overlay {
         self.layer.wl_surface()
     }
 
-    /// Renders the model into a fresh buffer and commits it, text
-    /// through the decision frozen at open. A no-op before the first
-    /// configure; draw failures are logged and leave the surface as-is:
-    /// the next press retries with a fresh pool slot.
+    /// Renders the card into a fresh buffer and commits it, text through
+    /// the decision frozen at open. A no-op before the first configure;
+    /// draw failures are logged and leave the surface as-is: the next
+    /// press retries with a fresh pool slot.
     fn draw(&mut self, system: &mut crate::text::TextSystem) {
         let Some((width, height)) = self.size else {
             return;
         };
+        let (Some(card), Some(pool)) = (self.card.as_ref(), self.pool.as_mut()) else {
+            return;
+        };
         // Buffers carry device pixels: logical size × render scale.
-        let (bw, bh) = (width * self.scale, height * self.scale);
+        let (bw, bh) = (width * card.scale, height * card.scale);
         let stride = bw.saturating_mul(4);
-        let Ok((buffer, canvas)) = self.pool.create_buffer(
+        let Ok((buffer, canvas)) = pool.create_buffer(
             bw as i32,
             bh as i32,
             stride as i32,
@@ -1220,14 +1531,14 @@ impl Overlay {
             return;
         };
         ui::render(
-            &self.model,
+            &card.model,
             canvas,
             bw,
             bh,
             stride,
-            self.scale,
-            &self.palette,
-            ui::text_backend(&self.text, system),
+            card.scale,
+            &card.palette,
+            ui::text_backend(&card.text, system),
         );
         let surface = self.layer.wl_surface();
         surface.damage_buffer(0, 0, bw as i32, bh as i32);
@@ -1343,7 +1654,6 @@ impl Session {
             shift_held: false,
             ctrl_held: false,
             alt_held: false,
-            first_output: None,
             overlay: None,
             text: crate::text::TextSystem::empty(),
             gesture_inputs: Vec::new(),
@@ -1355,6 +1665,8 @@ impl Session {
             next_workspace_id: 0,
             toplevel_ids: HashMap::new(),
             next_toplevel_id: 0,
+            output_ids: HashMap::new(),
+            next_output_id: 0,
             info_done: false,
             workspace_done: false,
         };
@@ -1440,6 +1752,50 @@ impl Session {
     pub fn snapshot(&mut self) -> Snapshot {
         self.dirty = false;
 
+        // Monitors first: later modules resolve every monitor set against
+        // this list, and the toolkit's bind order is the fallback order
+        // placement uses. Ids are stable for the session, like every
+        // other plain id.
+        let output_state = &self.app.output_state;
+        let outputs: Vec<(wl_output::WlOutput, Option<OutputFacts>)> = output_state
+            .outputs()
+            .map(|output| {
+                let facts = output_state.info(&output).map(|info| OutputFacts {
+                    name: info.name,
+                    logical_size: info.logical_size,
+                    scale: info.scale_factor,
+                });
+                (output, facts)
+            })
+            .collect();
+        let live_outputs: HashSet<wl_output::WlOutput> =
+            outputs.iter().map(|(output, _)| output.clone()).collect();
+        self.app
+            .output_ids
+            .retain(|output, _| live_outputs.contains(output));
+        let mut plain_outputs = Vec::with_capacity(outputs.len());
+        for (output, facts) in outputs {
+            let id = self.app.output_id(&output);
+            plain_outputs.push(plain_output(id, facts));
+        }
+
+        // Monitor sets per workspace: a group names its outputs and its
+        // member workspaces, so a workspace's set is the union of every
+        // group that lists it. Under "workspaces span displays" each
+        // monitor's copy names its own monitor, the distinction workspace
+        // resolution counts by.
+        let groups: Vec<(Vec<wl_output::WlOutput>, Vec<ExtWorkspaceHandleV1>)> = self
+            .app
+            .workspace_state
+            .workspace_groups()
+            .map(|group| {
+                (
+                    group.outputs.clone(),
+                    group.workspaces.iter().cloned().collect(),
+                )
+            })
+            .collect();
+
         // Clone the protocol state first: the identity maps mutate while
         // translating, and both borrow `app`.
         let workspaces: Vec<_> = self
@@ -1463,17 +1819,32 @@ impl Session {
             .workspace_ids
             .retain(|handle, _| live_workspaces.contains(handle));
 
-        let mut active = None;
+        // Every workspace the compositor marks active is visible on some
+        // output: one per output under "workspaces per display", one per
+        // output set under "workspaces span displays" (which carries a
+        // copy of each workspace per output). A window is "here" when it
+        // sits on any of them, so dropping all but one (the old
+        // `active`) hid the other display's windows from the switcher.
+        let mut visible = Vec::new();
         let mut plain_workspaces = Vec::with_capacity(workspaces.len());
         for (handle, name, coordinates, state) in &workspaces {
             let id = self.app.workspace_id(handle);
             if state.contains(ExtWorkspaceState::Active) {
-                active = Some(id);
+                visible.push(id);
+            }
+            let mut outputs = HashSet::new();
+            for (group_outputs, members) in &groups {
+                if members.contains(handle) {
+                    for output in group_outputs {
+                        outputs.insert(self.app.output_id(output));
+                    }
+                }
             }
             plain_workspaces.push(Workspace {
                 id,
                 name: name.clone(),
                 coordinates: coordinates.clone(),
+                outputs,
             });
         }
 
@@ -1488,6 +1859,7 @@ impl Session {
                     info.app_id.clone(),
                     info.state.clone(),
                     info.workspace.clone(),
+                    info.output.clone(),
                     info.cosmic_toplevel.clone(),
                 )
             })
@@ -1502,12 +1874,16 @@ impl Session {
 
         self.activatable.clear();
         let mut plain_toplevels = Vec::with_capacity(toplevels.len());
-        for (foreign, title, app_id, state, workspaces, cosmic) in toplevels {
+        for (foreign, title, app_id, state, workspaces, window_outputs, cosmic) in toplevels {
             let Some(cosmic) = cosmic else { continue };
             let handle = self.app.toplevel_id(&foreign);
             let plain_workspaces = workspaces
                 .iter()
                 .map(|ws| self.app.workspace_id(ws))
+                .collect();
+            let window_outputs = window_outputs
+                .iter()
+                .map(|output| self.app.output_id(output))
                 .collect();
             self.activatable.insert(handle, cosmic);
             plain_toplevels.push(Toplevel {
@@ -1516,6 +1892,7 @@ impl Session {
                 app_id,
                 state: map_state(&state),
                 workspaces: plain_workspaces,
+                outputs: window_outputs,
                 // MRU ticks are daemon state, stamped on top later.
                 last_activated: 0,
             });
@@ -1524,7 +1901,8 @@ impl Session {
         Snapshot {
             toplevels: plain_toplevels,
             workspaces: plain_workspaces,
-            active,
+            outputs: plain_outputs,
+            visible,
         }
     }
 
@@ -1573,105 +1951,163 @@ impl Session {
         Ok(true)
     }
 
-    /// The render scale for overlays hosted on the first output:
-    /// `max(2, output scale)`, so HiDPI outputs get native pixels
-    /// instead of an upscaled blur. The floor comes from the 12-px
-    /// era, when the 3/2 font scale needed scale ≥ 2 to keep every
-    /// font pixel a whole number of device pixels; the re-pinned 1×
-    /// font scale is whole-pixel exact at every scale, so nothing the
-    /// font needs still pins it, kept unchanged pending the scale-1
-    /// hardware pass. Re-read on every overlay build, so a
-    /// display-scale change applies from the next gesture session.
-    /// The invoking output's logical width: what `columns = "auto"`
-    /// resolves its tile budget against (read once at open, frozen for
-    /// the session). A pure pass-through over the first output's
-    /// reported logical size; `None` when no output has reported one
-    /// (the caller falls back to a 1080p width).
-    pub fn output_logical_width(&self) -> Option<u32> {
-        self.app
-            .first_output
-            .as_ref()
-            .and_then(|output| output.data::<OutputData>())
-            .map(|data| data.with_output_info(|info| info.logical_size))
-            .and_then(|size| size)
-            .and_then(|(width, _)| u32::try_from(width).ok().filter(|width| *width > 0))
+    /// Opens the overlay's surface: bufferless, at [`PLACEHOLDER_SIZE`],
+    /// and created with `output` as the monitor. `None` lets the
+    /// compositor place it itself, which on COSMIC means the monitor the
+    /// pointer is on; the open path passes `None` and reads the monitor
+    /// back through [`Session::await_display`]. An already-mapped overlay
+    /// is left alone, so a late surface (a seat that arrived mid-gesture,
+    /// or one the compositor dropped) is the only thing this creates.
+    ///
+    /// Without a seat there is no gesture to protect and no inhibitor to
+    /// take: the press keeps cycling focus blind, as before.
+    pub fn overlay_open(&mut self, output: Option<&WlOutput>) {
+        if self.app.overlay.is_some() {
+            return;
+        }
+        let Some(seat) = self.app.seat.clone() else {
+            eprintln!("airlock daemon: overlay skipped: no seat yet");
+            return;
+        };
+        let qh = self.queue.handle();
+        let overlay = Overlay::open(OverlayEnv {
+            compositor: &self.app.compositor,
+            layer_shell: &self.app.layer_shell,
+            shortcuts: &self.app.shortcuts_inhibit,
+            seat: &seat,
+            qh: &qh,
+            output,
+        });
+        eprintln!("airlock daemon: overlay surface opened");
+        self.app.overlay = Some(overlay);
+        let _ = self.conn.flush();
     }
 
-    pub fn render_scale(&self) -> u32 {
-        let output_scale = self
+    /// Waits up to `wait` for the compositor to name the overlay's
+    /// monitor, and answers where the card opened.
+    ///
+    /// Returns the entered monitor as soon as it is recorded, and never
+    /// later than `wait`. Pays no wait at all when no surface is up (no
+    /// seat, or the open failed) or when the connection is gone: the
+    /// blind-cycling press and the dead socket both fall back at once.
+    pub fn await_display(&mut self, wait: Duration) -> DisplayChoice {
+        let entered = self.wait_for_enter(wait);
+        let first = self
             .app
-            .first_output
-            .as_ref()
-            .and_then(|output| output.data::<OutputData>())
-            .map(|data| data.scale_factor())
-            .unwrap_or(1);
-        u32::try_from(output_scale).unwrap_or(1).max(2)
+            .output_state
+            .outputs()
+            .next()
+            .map(|output| self.app.output_id(&output));
+        choose_display(entered, first)
     }
 
-    /// Maps the switcher overlay with `model` in the card colors of
-    /// `palette` under the text `decision`, or refreshes it if it is
-    /// already up. Creation failures are logged, not fatal: a press
-    /// that cannot draw still cycles focus.
+    /// The monitor `wl_surface.enter` recorded for the overlay, polling
+    /// like [`Session::wait_until_settled`] up to `wait`.
+    fn wait_for_enter(&mut self, wait: Duration) -> Option<OutputId> {
+        self.app.overlay.as_ref()?;
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(output) = self.overlay_output() {
+                return Some(self.app.output_id(&output));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            if self.poll().is_err() {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The monitor the mapped overlay's surface is on, as the
+    /// compositor named it; `None` when no surface is mapped or it has
+    /// not been named yet.
+    pub fn overlay_output(&self) -> Option<WlOutput> {
+        self.app.overlay.as_ref()?.output.clone()
+    }
+
+    /// The monitor a [`DisplayChoice`] names, as the protocol proxy the
+    /// scale and width readers take. An entered monitor resolves through
+    /// the identity map, so the choice survives the surface that named it
+    /// (a re-opened surface lands on the same monitor); no monitors
+    /// yields `None` and the callers' own fallbacks.
+    pub fn display_output(&self, choice: DisplayChoice) -> Option<WlOutput> {
+        match choice {
+            DisplayChoice::Entered(id) | DisplayChoice::First(id) => self
+                .app
+                .output_ids
+                .iter()
+                .find_map(|(output, mapped)| (*mapped == id).then(|| output.clone())),
+            DisplayChoice::NoOutputs => None,
+        }
+    }
+
+    /// The logical width a monitor reported: what `columns = "auto"`
+    /// resolves its tile budget against and what a pixel `width` past it
+    /// clamps to. `None` when the monitor has reported none (the caller
+    /// falls back to a 1080p width). Resolved once at open, from the
+    /// monitor the card opened on, and frozen for the gesture.
+    pub fn output_logical_width_for(&self, output: Option<&WlOutput>) -> Option<u32> {
+        output
+            .and_then(|output| {
+                output
+                    .data::<OutputData>()
+                    .and_then(|data| data.with_output_info(|info| info.logical_size))
+            })
+            .and_then(|size| logical_width_from(Some(size)))
+    }
+
+    /// The render scale for a monitor: `max(2, output scale)`, so HiDPI
+    /// outputs get native pixels instead of an upscaled blur, and the
+    /// floor for no monitor at all. Read once at open, from the monitor
+    /// the card opened on, and frozen for the gesture: the monitor is
+    /// named once and the card cannot move afterwards.
+    pub fn render_scale_for(&self, output: Option<&WlOutput>) -> u32 {
+        output
+            .and_then(|output| output.data::<OutputData>().map(|data| data.scale_factor()))
+            .map_or(RENDER_SCALE_FLOOR, render_scale_from)
+    }
+
+    /// Refreshes the mapped overlay with `model` in the card colors of
+    /// `palette` under the text `decision`, at the session's frozen
+    /// `scale`. Update-only: the surface is opened by
+    /// [`Session::overlay_open`] before anything is drawn, and a press
+    /// with no surface up draws nothing. A pool that cannot be created
+    /// drops the overlay, so the press keeps cycling focus.
     pub fn overlay_show(
         &mut self,
         model: OverlayModel,
         palette: ui::Palette,
         text: crate::text::TextDecision,
         mode: ui::KeyMode,
+        scale: u32,
     ) {
         // The overlay and its text system are sibling fields: borrow
         // them together so a refresh draws through the decision it
         // freezes.
-        let App {
-            overlay,
-            text: system,
-            ..
-        } = &mut self.app;
-        if let Some(overlay) = overlay.as_mut() {
-            overlay.update(model, palette, text, mode, system);
-            let rows = overlay.model().rows.len();
-            eprintln!("airlock daemon: overlay updated ({rows} rows)");
-            let _ = self.conn.flush();
-            return;
-        }
-        // The inhibitor needs a seat; without one there is no gesture to
-        // protect either, so skip mapping entirely and keep cycling blind.
-        let Some(seat) = self.app.seat.clone() else {
-            eprintln!("airlock daemon: overlay skipped: no seat yet");
-            return;
-        };
-        let qh = self.queue.handle();
-        let scale = self.render_scale();
-        let overlay = Overlay::new(
-            model,
-            palette,
-            text,
-            mode,
-            OverlayEnv {
-                compositor: &self.app.compositor,
-                layer_shell: &self.app.layer_shell,
-                shm: &self.app.shm,
-                shortcuts: &self.app.shortcuts_inhibit,
-                seat: &seat,
-                qh: &qh,
-                output: self.app.first_output.as_ref(),
-                scale,
-            },
-        );
-        match overlay {
-            Ok(overlay) => {
-                let model = overlay.model();
-                eprintln!(
-                    "airlock daemon: overlay mapped {}x{} ({} rows)",
-                    model.width,
-                    model.height,
-                    model.rows.len()
-                );
-                self.app.overlay = Some(overlay);
-                let _ = self.conn.flush();
+        let mut mapped = true;
+        {
+            let App {
+                overlay,
+                text: system,
+                shm,
+                ..
+            } = &mut self.app;
+            if let Some(overlay) = overlay.as_mut() {
+                mapped = overlay.update(model, palette, text, mode, scale, system, shm);
+                if mapped {
+                    let rows = overlay.card().map_or(0, |card| card.model.rows.len());
+                    eprintln!("airlock daemon: overlay updated ({rows} rows)");
+                }
             }
-            Err(err) => eprintln!("airlock daemon: overlay failed: {err}"),
         }
+        if !mapped {
+            // The gesture keeps cycling blind, as it would have if the
+            // surface had never been created.
+            self.app.overlay_hide("shared memory pool failed");
+        }
+        let _ = self.conn.flush();
     }
 
     /// Unmaps the overlay if one is up.
@@ -1814,6 +2250,152 @@ mod tests {
         assert!(!mapped.contains(crate::switcher::State::ACTIVATED));
     }
 
+    fn monitor(
+        id: u64,
+        name: Option<&str>,
+        size: Option<(i32, i32)>,
+        scale: i32,
+    ) -> crate::switcher::Output {
+        crate::switcher::Output {
+            id: OutputId(id),
+            name: name.map(str::to_owned),
+            logical_size: size,
+            scale,
+        }
+    }
+
+    #[test]
+    fn identity_assigns_ids_in_first_seen_order() {
+        let mut ids = HashMap::new();
+        let mut next = 0;
+        assert_eq!(
+            stable_id(&mut ids, &mut next, &7u64, WorkspaceId),
+            WorkspaceId(1)
+        );
+        assert_eq!(
+            stable_id(&mut ids, &mut next, &9u64, WorkspaceId),
+            WorkspaceId(2)
+        );
+    }
+
+    #[test]
+    fn identity_keeps_a_live_handles_id() {
+        let mut ids = HashMap::new();
+        let mut next = 0;
+        let first = stable_id(&mut ids, &mut next, &7u64, WorkspaceId);
+        assert_eq!(stable_id(&mut ids, &mut next, &7u64, WorkspaceId), first);
+    }
+
+    #[test]
+    fn identity_never_reuses_a_dead_handles_id() {
+        let mut ids = HashMap::new();
+        let mut next = 0;
+        let dead = stable_id(&mut ids, &mut next, &7u64, WorkspaceId);
+        ids.remove(&7u64);
+        let live = stable_id(&mut ids, &mut next, &9u64, WorkspaceId);
+        assert_ne!(dead, live);
+        assert_eq!(live, WorkspaceId(2));
+    }
+
+    #[test]
+    fn plain_output_carries_the_reported_facts() {
+        let output = plain_output(
+            OutputId(3),
+            Some(OutputFacts {
+                name: Some("DP-1".to_owned()),
+                logical_size: Some((2560, 1440)),
+                scale: 2,
+            }),
+        );
+        assert_eq!(output, monitor(3, Some("DP-1"), Some((2560, 1440)), 2));
+    }
+
+    #[test]
+    fn plain_output_defaults_an_undescribed_monitor() {
+        // sctk reports no info until the compositor describes the output;
+        // the monitor keeps its id as an unnamed, unreported-size, scale-1
+        // entry (the default every scale read fell back to).
+        assert_eq!(plain_output(OutputId(1), None), monitor(1, None, None, 1));
+    }
+
+    #[test]
+    fn output_label_names_a_named_monitor() {
+        let outputs = vec![monitor(1, Some("DP-1"), Some((2560, 1440)), 2)];
+        assert_eq!(output_label(&outputs, OutputId(1)), "DP-1");
+    }
+
+    #[test]
+    fn output_label_numbers_an_unnamed_monitor() {
+        let outputs = vec![monitor(2, None, None, 1)];
+        assert_eq!(output_label(&outputs, OutputId(2)), "output 2");
+    }
+
+    #[test]
+    fn output_label_marks_an_unknown_id() {
+        assert_eq!(output_label(&[], OutputId(4)), "?");
+    }
+
+    #[test]
+    fn format_names_every_monitor_once() {
+        let text = format_snapshot(&sample_snapshot());
+        assert!(
+            text.contains("outputs: 1 DP-1 2560x1440 scale 2, 2 HDMI-A-1 1920x1080 scale 1\n"),
+            "got {text:?}"
+        );
+    }
+
+    #[test]
+    fn format_marks_an_unreported_monitor_size() {
+        let mut snapshot = sample_snapshot();
+        snapshot.outputs = vec![monitor(2, Some("HDMI-A-1"), None, 1)];
+        let text = format_snapshot(&snapshot);
+        assert!(
+            text.contains("outputs: 2 HDMI-A-1 ?x? scale 1\n"),
+            "got {text:?}"
+        );
+    }
+
+    #[test]
+    fn format_reports_no_monitors() {
+        let text = format_snapshot(&Snapshot::default());
+        assert!(text.contains("outputs: none\n"), "got {text:?}");
+    }
+
+    #[test]
+    fn format_suffixes_a_toplevel_with_the_monitors_it_is_on() {
+        let text = format_snapshot(&sample_snapshot());
+        assert!(
+            text.contains(
+                "toplevel 1: \"First\" app_id \"org.example.a\" state (minimized, sticky) \
+                 workspaces (1, 2) outputs (DP-1, HDMI-A-1)\n"
+            ),
+            "got {text:?}"
+        );
+        assert!(
+            text.contains(
+                "toplevel 2: \"Second\" app_id \"org.example.b\" state (activated) \
+                 workspaces (2) outputs (HDMI-A-1)\n"
+            ),
+            "got {text:?}"
+        );
+    }
+
+    #[test]
+    fn format_omits_the_monitors_of_an_unattributed_toplevel() {
+        let mut snapshot = sample_snapshot();
+        snapshot.toplevels[0].outputs = HashSet::new();
+        snapshot.toplevels[1].outputs = HashSet::new();
+        let text = format_snapshot(&snapshot);
+        assert!(
+            !text.contains("outputs ()"),
+            "an empty monitor set prints no suffix: {text:?}"
+        );
+        assert!(
+            text.contains("workspaces (2)\n"),
+            "the workspaces set still ends the line: {text:?}"
+        );
+    }
+
     fn sample_snapshot() -> Snapshot {
         Snapshot {
             toplevels: vec![
@@ -1823,6 +2405,7 @@ mod tests {
                     app_id: "org.example.b".into(),
                     state: crate::switcher::State::ACTIVATED,
                     workspaces: HashSet::from([WorkspaceId(2)]),
+                    outputs: HashSet::from([OutputId(2)]),
                     last_activated: 0,
                 },
                 Toplevel {
@@ -1831,6 +2414,7 @@ mod tests {
                     app_id: "org.example.a".into(),
                     state: crate::switcher::State::MINIMIZED.union(crate::switcher::State::STICKY),
                     workspaces: HashSet::from([WorkspaceId(1), WorkspaceId(2)]),
+                    outputs: HashSet::from([OutputId(2), OutputId(1)]),
                     last_activated: 0,
                 },
             ],
@@ -1839,14 +2423,20 @@ mod tests {
                     id: WorkspaceId(2),
                     name: "Work".into(),
                     coordinates: vec![1, 0],
+                    outputs: HashSet::from([OutputId(2)]),
                 },
                 Workspace {
                     id: WorkspaceId(1),
                     name: "Home".into(),
                     coordinates: vec![0, 0],
+                    outputs: HashSet::from([OutputId(1), OutputId(2)]),
                 },
             ],
-            active: Some(WorkspaceId(2)),
+            visible: vec![WorkspaceId(2)],
+            outputs: vec![
+                monitor(1, Some("DP-1"), Some((2560, 1440)), 2),
+                monitor(2, Some("HDMI-A-1"), Some((1920, 1080)), 1),
+            ],
         }
     }
 
@@ -1856,18 +2446,178 @@ mod tests {
         assert_eq!(
             text,
             concat!(
-                "active workspace: 2 (Work)\n",
-                "workspace 1: Home\n",
-                "workspace 2: Work\n",
-                "toplevel 1: \"First\" app_id \"org.example.a\" state (minimized, sticky) workspaces (1, 2)\n",
-                "toplevel 2: \"Second\" app_id \"org.example.b\" state (activated) workspaces (2)\n",
+                "active workspace: 2 (Work) on HDMI-A-1\n",
+                "outputs: 1 DP-1 2560x1440 scale 2, 2 HDMI-A-1 1920x1080 scale 1\n",
+                "workspace 1: Home on DP-1+HDMI-A-1\n",
+                "workspace 2: Work on HDMI-A-1\n",
+                "toplevel 1: \"First\" app_id \"org.example.a\" state (minimized, sticky) workspaces (1, 2) outputs (DP-1, HDMI-A-1)\n",
+                "toplevel 2: \"Second\" app_id \"org.example.b\" state (activated) workspaces (2) outputs (HDMI-A-1)\n",
             )
         );
     }
 
     #[test]
+    fn format_names_every_visible_workspace() {
+        // One active workspace per output: both are named, in compositor
+        // order, so a multi-monitor listing shows what counts as "here".
+        let mut snapshot = sample_snapshot();
+        snapshot.visible = vec![WorkspaceId(2), WorkspaceId(1)];
+        let text = format_snapshot(&snapshot);
+        assert!(
+            text.starts_with(
+                "active workspaces: 2 (Work) on HDMI-A-1, 1 (Home) on DP-1+HDMI-A-1\n"
+            ),
+            "got {text:?}"
+        );
+    }
+
+    #[test]
+    fn format_leaves_an_unmonitored_active_workspace_unsuffixed() {
+        let mut snapshot = sample_snapshot();
+        snapshot.workspaces[0].outputs.clear();
+        let text = format_snapshot(&snapshot);
+        assert!(
+            text.starts_with("active workspace: 2 (Work)\n"),
+            "got {text:?}"
+        );
+    }
+
+    #[test]
+    fn format_leaves_an_unmonitored_workspace_line_unsuffixed() {
+        let mut snapshot = sample_snapshot();
+        snapshot.workspaces[1].outputs.clear();
+        let text = format_snapshot(&snapshot);
+        assert!(text.contains("\nworkspace 1: Home\n"), "got {text:?}");
+    }
+
+    #[test]
     fn format_reports_no_active_workspace() {
         let text = format_snapshot(&Snapshot::default());
-        assert_eq!(text, "active workspace: none\n");
+        assert_eq!(text, "active workspace: none\noutputs: none\n");
+    }
+
+    #[test]
+    fn display_choice_keeps_the_monitor_the_compositor_named() {
+        assert_eq!(
+            choose_display(Some(OutputId(2)), Some(OutputId(1))),
+            DisplayChoice::Entered(OutputId(2))
+        );
+    }
+
+    #[test]
+    fn display_choice_falls_back_to_the_first_monitor() {
+        assert_eq!(
+            choose_display(None, Some(OutputId(1))),
+            DisplayChoice::First(OutputId(1))
+        );
+    }
+
+    #[test]
+    fn display_choice_reports_no_monitors() {
+        assert_eq!(choose_display(None, None), DisplayChoice::NoOutputs);
+    }
+
+    #[test]
+    fn a_display_choice_names_its_monitor() {
+        // What the daemon resolves the workspace against (display-workspace,
+        // 2026-11-29): the monitor the choice carries, entered or fallback.
+        assert_eq!(
+            DisplayChoice::Entered(OutputId(2)).output(),
+            Some(OutputId(2))
+        );
+        assert_eq!(
+            DisplayChoice::First(OutputId(1)).output(),
+            Some(OutputId(1))
+        );
+        assert_eq!(DisplayChoice::NoOutputs.output(), None);
+    }
+
+    #[test]
+    fn display_choice_logs_the_entered_monitor() {
+        let outputs = vec![monitor(1, Some("DP-1"), Some((2560, 1440)), 2)];
+        assert_eq!(
+            DisplayChoice::Entered(OutputId(1)).log_line(&outputs, WindowScope::EveryDisplay),
+            "overlay on DP-1 (enter), windows: all displays"
+        );
+    }
+
+    #[test]
+    fn display_choice_logs_an_entered_monitor_the_snapshot_does_not_carry() {
+        // The surface is on a monitor the snapshot does not name: the
+        // enter still wins, and the label falls to `output_label`'s `?`.
+        assert_eq!(
+            DisplayChoice::Entered(OutputId(9)).log_line(&[], WindowScope::EveryDisplay),
+            "overlay on ? (enter), windows: all displays"
+        );
+    }
+
+    #[test]
+    fn display_choice_logs_the_first_monitor_when_enter_never_comes() {
+        let outputs = vec![monitor(1, None, None, 1)];
+        assert_eq!(
+            DisplayChoice::First(OutputId(1)).log_line(&outputs, WindowScope::EveryDisplay),
+            "overlay on output 1 (fallback: no enter within 50 ms), windows: all displays"
+        );
+    }
+
+    #[test]
+    fn display_choice_logs_this_display_on_every_form() {
+        // The narrowed word rides every form the same way: the open line
+        // names the scope a multi-monitor report turns on (display-scope,
+        // 2026-11-29).
+        let outputs = vec![monitor(1, Some("DP-1"), Some((2560, 1440)), 2)];
+        assert_eq!(
+            DisplayChoice::Entered(OutputId(1)).log_line(&outputs, WindowScope::ThisDisplay),
+            "overlay on DP-1 (enter), windows: this display"
+        );
+        assert_eq!(
+            DisplayChoice::First(OutputId(1)).log_line(&outputs, WindowScope::ThisDisplay),
+            "overlay on DP-1 (fallback: no enter within 50 ms), windows: this display"
+        );
+        assert_eq!(
+            DisplayChoice::NoOutputs.log_line(&[], WindowScope::ThisDisplay),
+            "overlay on unknown monitor (fallback: no outputs), windows: this display"
+        );
+    }
+
+    #[test]
+    fn display_choice_logs_no_monitors() {
+        assert_eq!(
+            DisplayChoice::NoOutputs.log_line(&[], WindowScope::EveryDisplay),
+            "overlay on unknown monitor (fallback: no outputs), windows: all displays"
+        );
+    }
+
+    #[test]
+    fn display_choice_waits_fifty_milliseconds_for_enter() {
+        // The line above pins the figure too; this names the bound the
+        // wait loop enforces (a spec decision, changed only by the owner).
+        assert_eq!(ENTER_WAIT, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn render_scale_floors_at_two() {
+        // The floor is `max(2, output scale)`: the 12-px era's whole-pixel
+        // requirement, kept unchanged pending the scale-1 hardware pass.
+        assert_eq!(render_scale_from(1), 2);
+        assert_eq!(render_scale_from(0), 2);
+        assert_eq!(render_scale_from(-1), 2);
+    }
+
+    #[test]
+    fn render_scale_keeps_a_hidpi_outputs_scale() {
+        assert_eq!(render_scale_from(3), 3);
+    }
+
+    #[test]
+    fn logical_width_takes_a_positive_reported_width() {
+        assert_eq!(logical_width_from(Some((2560, 1440))), Some(2560));
+    }
+
+    #[test]
+    fn logical_width_reports_none_without_a_usable_width() {
+        assert_eq!(logical_width_from(None), None);
+        assert_eq!(logical_width_from(Some((0, 1080))), None);
+        assert_eq!(logical_width_from(Some((-1920, 1080))), None);
     }
 }
