@@ -527,6 +527,12 @@ pub(crate) struct App {
     /// Pointer inputs queued by the pointer handler during dispatch;
     /// drained beside the gesture inputs.
     pointer_inputs: Vec<PointerInput>,
+    /// The scroll bar drag's carry while the left button is held on the
+    /// bar (list-scroll, 2026-11-29): the pointer's logical distance from
+    /// the grabbed thumb's top, captured at the press so the thumb never
+    /// jumps under the cursor. `None` while no drag stands; a release, a
+    /// leave, or a lost card forgets it.
+    drag: Option<f64>,
     /// Sub-notch wheel position in `value120` units, carried across
     /// pointer frames so a notch split over several deltas still steps
     /// exactly once (see [`ui::wheel_notches`]).
@@ -932,14 +938,41 @@ impl PointerHandler for App {
                         .push(PointerInput::Hover { row, handle });
                 }
                 PointerEventKind::Motion { .. } => {
-                    let (row, handle) = self.overlay_row_handle_at(event.position);
-                    self.pointer_inputs
-                        .push(PointerInput::Hover { row, handle });
+                    // A held bar drag owns the motion (list-scroll,
+                    // 2026-11-29): the pointer carries the thumb, the
+                    // live model maps its top onto whole rows, and no
+                    // hover runs underneath (the drag's own selection
+                    // rule would fight a crossing). A drag whose bar is
+                    // gone (the card left) is forgotten and the motion
+                    // reads as a hover again.
+                    if let Some(grab) = self.drag {
+                        match self.overlay_scroll_start_at(event.position, grab) {
+                            Some(start) => {
+                                self.pointer_inputs.push(PointerInput::Scroll { start });
+                                if let Some(overlay) = self.overlay.as_mut() {
+                                    overlay.touch();
+                                }
+                            }
+                            None => {
+                                self.drag = None;
+                                let (row, handle) = self.overlay_row_handle_at(event.position);
+                                self.pointer_inputs
+                                    .push(PointerInput::Hover { row, handle });
+                            }
+                        }
+                    } else {
+                        let (row, handle) = self.overlay_row_handle_at(event.position);
+                        self.pointer_inputs
+                            .push(PointerInput::Hover { row, handle });
+                    }
                 }
                 // A leave forgets the row without selecting: the next
                 // entry into a row is a crossing again, so returning to
-                // the row the pointer just left re-asserts intent.
+                // the row the pointer just left re-asserts intent. A held
+                // drag cannot outlive the pointer leaving the card: its
+                // carry goes with the row.
                 PointerEventKind::Leave { .. } => {
+                    self.drag = None;
                     self.pointer_inputs.push(PointerInput::Hover {
                         row: None,
                         handle: None,
@@ -947,17 +980,37 @@ impl PointerHandler for App {
                 }
                 // A press carries the seat's last-known position, so the
                 // click lands where the cursor is, addressing the handle
-                // captured at the press. The `close-window` split comes
-                // first: a press inside the hovered row's × zone closes
-                // that row's window; any other press on a content row
-                // activates. Non-left buttons, presses not on any row,
-                // and presses on continuation rows (no handle) mean
-                // nothing to the switcher.
+                // captured at the press. The bar's grab comes first
+                // (list-scroll, 2026-11-29): a press inside the thumb's
+                // zone begins a drag and is never a click or a close.
+                // Then the `close-window` split: a press inside the
+                // hovered row's × zone closes that row's window; any
+                // other press on a content row activates. Non-left
+                // buttons, presses not on any row, and presses on
+                // continuation rows (no handle) mean nothing to the
+                // switcher.
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                    if let Some(handle) = self.overlay_close_target_at(event.position) {
+                    if let Some(grab) = self.overlay_scrollbar_grab_at(event.position) {
+                        self.drag = Some(grab);
+                        self.pointer_inputs.push(PointerInput::DragStart);
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.touch();
+                        }
+                    } else if let Some(handle) = self.overlay_close_target_at(event.position) {
                         self.pointer_inputs.push(PointerInput::Close { handle });
                     } else if let (_, Some(handle)) = self.overlay_row_handle_at(event.position) {
                         self.pointer_inputs.push(PointerInput::Click { handle });
+                    }
+                }
+                // The release ends a bar drag (list-scroll, 2026-11-29):
+                // the session keeps the window the drag left, and the
+                // carry is forgotten so the next press starts fresh.
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    if self.drag.take().is_some() {
+                        self.pointer_inputs.push(PointerInput::DragEnd);
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.touch();
+                        }
                     }
                 }
                 PointerEventKind::Axis { time, vertical, .. } => {
@@ -992,8 +1045,8 @@ impl PointerHandler for App {
                         }
                     }
                 }
-                // Releases, non-left presses, and axis stops carry no
-                // switcher meaning.
+                // Releases of other buttons, non-left presses, and axis
+                // stops carry no switcher meaning.
                 _ => {}
             }
         }
@@ -1201,6 +1254,33 @@ impl App {
         let scale = card.scale as f64;
         let row = card.model.close_zone_at(x * scale, y * scale, card.scale)?;
         self.overlay_row_handle(row)
+    }
+
+    /// The scroll bar's grab at a press on `position` (list-scroll,
+    /// 2026-11-29): the pointer's logical distance into the thumb, when
+    /// the live model's bar answers the hit test. `None` with no bar,
+    /// off it, or before the card arrives: the press falls through to
+    /// the ordinary row targets.
+    fn overlay_scrollbar_grab_at(&self, position: (f64, f64)) -> Option<f64> {
+        let card = self.overlay.as_ref()?.card()?;
+        let (x, y) = position;
+        let scale = card.scale as f64;
+        if !card.model.scrollbar_at(x * scale, y * scale, card.scale) {
+            return None;
+        }
+        let thumb_top = card.model.scrollbar?.thumb.1 as f64;
+        Some((y - thumb_top).max(0.0))
+    }
+
+    /// The window start a held drag names at `position` (list-scroll,
+    /// 2026-11-29): the live model's bar maps the carried thumb top
+    /// (`y − grab offset`, the pointer's own carry) onto whole rows.
+    /// `None` when no bar stands, so a card that left mid-drag ends it.
+    fn overlay_scroll_start_at(&self, position: (f64, f64), grab: f64) -> Option<usize> {
+        let card = self.overlay.as_ref()?.card()?;
+        let bar = card.model.scrollbar?;
+        let thumb_top = (position.1 - grab).round().max(0.0) as u32;
+        Some(bar.start_at(thumb_top))
     }
 
     /// The window the live model's Nth *level-1* entry (0-based)
@@ -1658,6 +1738,7 @@ impl Session {
             text: crate::text::TextSystem::empty(),
             gesture_inputs: Vec::new(),
             pointer_inputs: Vec::new(),
+            drag: None,
             wheel_residual: 0,
             last_notch: None,
             registry_state,

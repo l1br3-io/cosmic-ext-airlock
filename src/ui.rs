@@ -1589,6 +1589,33 @@ impl OverlayModel {
     /// and a continuation row has no window to close. The boundary
     /// evaluates this at the press and closes the row's own event-time
     /// handle.
+    /// Whether the device-pixel point (`x`, `y`) grabs the card's scroll
+    /// bar (list-scroll, 2026-11-29): inside the thumb, or within
+    /// [`SCROLLBAR_FORGIVENESS`] of it on every side, and inside the
+    /// card. `false` everywhere on a card without a bar, so a press
+    /// falls through to the ordinary row targets. A press on the track
+    /// outside the thumb's forgiveness is not a grab: the bar is a drag
+    /// handle, not a page.
+    pub fn scrollbar_at(&self, x: f64, y: f64, scale: u32) -> bool {
+        let Some(bar) = self.scrollbar else {
+            return false;
+        };
+        let in_card = x >= 0.0
+            && y >= 0.0
+            && x < self.width as f64 * scale as f64
+            && y < self.height as f64 * scale as f64;
+        if !in_card {
+            return false;
+        }
+        let (logical_x, logical_y) = (x / scale as f64, y / scale as f64);
+        let (left, top, right, bottom) = bar.thumb;
+        logical_x >= (left.saturating_sub(SCROLLBAR_FORGIVENESS)) as f64
+            && logical_x < (right + SCROLLBAR_FORGIVENESS) as f64
+            && logical_y >= (top.saturating_sub(SCROLLBAR_FORGIVENESS)) as f64
+            && logical_y < (bottom + SCROLLBAR_FORGIVENESS) as f64
+    }
+
+    /// The ×'s click territory on a vertical row, the row's own band.
     pub fn close_zone_at(&self, x: f64, y: f64, scale: u32) -> Option<usize> {
         if self.horizontal {
             let tile = self.cell_at(x, y, scale)?;
@@ -1830,6 +1857,27 @@ pub struct Scrollbar {
     /// The last legal window start, `len − slots`: the drag mapping's
     /// upper end.
     pub max_start: usize,
+}
+
+impl Scrollbar {
+    /// The window start a thumb top names (list-scroll, 2026-11-29):
+    /// the drag mapping's inverse. The pointer's carry (`y − grab
+    /// offset`) rounds onto the nearest whole start and clamps to
+    /// `0..=max_start`, so a drag past either end parks the thumb at
+    /// that end. A thumb without travel (the floored thumb filling its
+    /// track) names the head.
+    pub fn start_at(&self, thumb_top: u32) -> usize {
+        let (track_top, track_bottom) = (self.track.1, self.track.3);
+        let travel = (track_bottom - track_top)
+            .saturating_sub(self.thumb.3.saturating_sub(self.thumb.1))
+            as usize;
+        if travel == 0 || self.max_start == 0 {
+            return 0;
+        }
+        let top = thumb_top.clamp(track_top, track_top + travel as u32);
+        let offset = (top - track_top) as usize;
+        ((offset * self.max_start + travel / 2) / travel).min(self.max_start)
+    }
 }
 
 /// The tall card's bar over a `len`-row list whose window holds `slots`
@@ -4419,6 +4467,24 @@ pub enum PointerInput {
     /// One discrete wheel notch, riding the existing [`Direction`]
     /// vocabulary.
     Wheel(Direction),
+    /// Left-button press on the tall card's scroll bar (list-scroll,
+    /// 2026-11-29): the drag begins. The boundary records the pointer's
+    /// carry into the thumb (its distance from the grabbed thumb's top)
+    /// and this input carries no data: the session changes nothing until
+    /// motion yields a [`PointerInput::Scroll`]. A press on the bar is
+    /// never a [`PointerInput::Click`] or a [`PointerInput::Close`].
+    DragStart,
+    /// Motion while the bar's drag is held (list-scroll, 2026-11-29):
+    /// the window start under the pointer, whole rows, clamped to
+    /// `0..=max_start` against the live model at event receipt. The
+    /// session moves the window there and keeps the selection on a
+    /// content row of it.
+    Scroll { start: usize },
+    /// The drag's button release (list-scroll, 2026-11-29): the gesture
+    /// ends and the boundary forgets the carry. The session keeps the
+    /// selection and window the drag left; nothing is committed and
+    /// nothing closes.
+    DragEnd,
 }
 
 /// Pure hover-selection policy: which [`PointerInput::Hover`]
@@ -13640,6 +13706,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_bar_hit_test_takes_the_thumb_and_its_forgiveness() {
+        // Criterion 6's zone: the thumb's own rect plus the forgiveness
+        // on every side, inside the card; the track outside it, a
+        // gap-less list and a card without a bar all miss.
+        let scale = 2;
+        let model = barred_model(20, 8, true).expect("model");
+        let bar = model.scrollbar.expect("bar");
+        let (left, top, right, bottom) = bar.thumb;
+        let mid_x = ((left + right) / 2) as f64 * scale as f64;
+        let mid_y = ((top + bottom) / 2) as f64 * scale as f64;
+        assert!(model.scrollbar_at(mid_x, mid_y, scale), "inside the thumb");
+        // Inside the forgiveness: one step left of the thumb's edge,
+        // still inside the card's padding.
+        let forgiven_x = (left - SCROLLBAR_FORGIVENESS) as f64 * scale as f64 + 0.5;
+        assert!(
+            model.scrollbar_at(forgiven_x, mid_y, scale),
+            "the forgiveness is grabbable"
+        );
+        let track_only_y = (bottom + SCROLLBAR_FORGIVENESS + 1) as f64 * scale as f64;
+        assert!(
+            !model.scrollbar_at(mid_x, track_only_y, scale),
+            "the track outside the thumb is inert"
+        );
+        assert!(
+            !model.scrollbar_at(-1.0, mid_y, scale),
+            "off the card is off the bar"
+        );
+        assert!(
+            !model.scrollbar_at((model.width as f64 + 2.0) * scale as f64, mid_y, scale),
+            "past the card's edge is off the bar"
+        );
+        // No bar: every point false, card or not.
+        let bare = barred_model(10, 8, true).expect("model");
+        assert!(bare.scrollbar.is_none());
+        assert!(!bare.scrollbar_at(mid_x, mid_y, scale));
+    }
+
+    #[test]
+    fn the_start_mapping_inverts_the_thumb_travel() {
+        // Criterion 6: a thumb top names a clamped whole start, the
+        // head and the tail exact, the middle at the half-travel.
+        let model = barred_model(20, 8, true).expect("model");
+        let bar = model.scrollbar.expect("bar");
+        let travel = (bar.track.3 - bar.track.1) - thumb_length(bar);
+        assert_eq!(bar.start_at(bar.track.1), 0, "the head");
+        assert_eq!(
+            bar.start_at(bar.track.1 + travel / 2),
+            bar.max_start / 2,
+            "the middle"
+        );
+        assert_eq!(
+            bar.start_at(bar.track.1 + travel),
+            bar.max_start,
+            "the tail"
+        );
+        assert_eq!(bar.start_at(0), 0, "above the track clamps to the head");
+        assert_eq!(
+            bar.start_at(u32::MAX),
+            bar.max_start,
+            "below the track clamps to the tail"
+        );
     }
 
     #[test]

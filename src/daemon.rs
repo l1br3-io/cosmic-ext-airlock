@@ -2020,6 +2020,13 @@ pub fn run() -> Result<(), RunError> {
             activity = true;
             session.overlay_touch();
             match input {
+                // The bar's drag (list-scroll, 2026-11-29): the
+                // boundary carries the grab offset, a `Scroll` names the
+                // window, and the press and release themselves change
+                // nothing. The session's follow moves in beside these
+                // arms next; until then a scroll repaints nothing.
+                PointerInput::DragStart | PointerInput::DragEnd => {}
+                PointerInput::Scroll { .. } => {}
                 PointerInput::Click { handle } => {
                     activate_row(&mut session, &mut gesture, &mut open, &snapshot, handle)?;
                 }
