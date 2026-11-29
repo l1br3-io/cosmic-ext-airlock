@@ -5,6 +5,14 @@ observe, not internal mechanics.
 
 ## [Unreleased]
 
+### Added
+
+- **The Ctrl+N numbers can be hidden.** `show_hint_numbers = false`
+  removes the digits from the tall card's right edge and from the
+  horizontal band's tiles. The Ctrl+1..9 chords keep switching to the
+  same windows, and the tall card gets a little narrower. The default,
+  `true`, leaves every card as it is.
+
 ### Changed
 
 - **`airlock list` names your monitors.** It prints an `outputs:` line

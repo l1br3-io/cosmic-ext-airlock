@@ -45,6 +45,9 @@
                         # the horizontal one
 # show_minimized = false # true: parked (minimized) windows join the card
                         # after the live ones, workspace by workspace
+# show_hint_numbers = true # false: hide the Ctrl+N digits on the tall card
+                         # and the band's tile badges; the chords keep
+                         # working and the tall card gets a little narrower
 
 # --- Type -------------------------------------------------------------
 

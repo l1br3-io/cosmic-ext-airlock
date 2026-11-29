@@ -194,6 +194,12 @@ the presses below exercise the installed binary.
       (2026-11-07); the icons still carry the row, the title confirms
 - [ ] A 48+-character title truncates with `…`; an untitled window shows
       `(untitled)`
+- [ ] `show_hint_numbers = false`
+      ([settings](settings.md)): the next Alt+Tab shows no Ctrl+N digits
+      on the tall card, flat and grouped, and no digit badges on the
+      horizontal band; the tall card is narrower beside a long title,
+      the band's tiles keep their size and spacing, and Ctrl+1 still
+      switches to the first entry
 
 ### Rows (list density)
 

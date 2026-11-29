@@ -63,7 +63,9 @@ reaches any window regardless of the rules.
 ### Choosing and closing
 
 - **Direct access** — **Ctrl+N** (1–9, keypad included) switches to
-  the Nth window at once, like a click; each row shows its digit
+  the Nth window at once, like a click; each row shows its digit, and
+  the chords still work with the digits hidden
+  (`show_hint_numbers = false`)
 - **App cycling** — **Alt+`** (the key above Tab) cycles the current
   application's windows; **Alt+Shift+`** steps backwards
 - **Quick-toggle** — `airlock quick-toggle` flips to the

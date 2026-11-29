@@ -81,8 +81,10 @@ card's axis and `columns` the horizontal band's width (see
 [Grouping](#grouping)); `show_workspace` labels the card with the
 workspace you pressed on (see [Show workspace](#show-workspace));
 `show_minimized` keeps parked windows on the list (see
-[Show minimized](#show-minimized)); `all_windows_key` names the key the
-all-windows binding holds (see [All windows key](#all-windows-key)).
+[Show minimized](#show-minimized)); `show_hint_numbers` picks whether
+the Ctrl+N digits paint (see [Show hint numbers](#show-hint-numbers));
+`all_windows_key` names the key the all-windows binding holds (see
+[All windows key](#all-windows-key)).
 
 ## Referencing workspaces
 
@@ -455,6 +457,27 @@ per press. A non-boolean value (`show_minimized = 1`,
 `show_minimized = "yes"`) is named in a diagnostic and the last-good
 settings apply.
 
+## Show hint numbers
+
+`show_hint_numbers = false` hides the Ctrl+N numbers. The tall card
+paints no digit at its right edge, flat rows and grouped tree alike, and
+the horizontal band paints no digit badge on its tiles.
+
+Hiding the numbers hides the labels only. **Ctrl+1..9** keeps addressing
+what it addresses today: the Nth row on the tall card, the Nth level-1
+entry in a grouped tree, the Nth tile on the band in reading order.
+
+The tall card also gives up the strip it reserved for the digits and
+gets narrower by its width. A long title still elides at the same
+column, and a card sitting at the [512 px minimum](#width) stays that
+wide. The band keeps its tile size and spacing, so nothing moves there.
+
+The default is `true`: the numbers paint and the card renders exactly
+as before. The flag is read when a gesture starts and freezes with the
+session. A non-boolean value (`show_hint_numbers = 1`,
+`show_hint_numbers = "yes"`) is named in a diagnostic and the last-good
+settings apply.
+
 ## All windows key
 
 `all_windows_key` names the key the all-windows binding holds under its
@@ -550,6 +573,10 @@ A bad config never breaks switching:
 - **A bad `grouping` value** — `grouping = 1`, `grouping = "yes"` —
   is named in a diagnostic ("`grouping` must be a boolean") and the
   last-good settings apply, like any malformed edit.
+- **A bad `show_hint_numbers` value** — `show_hint_numbers = 1`,
+  `show_hint_numbers = "yes"` — is named in a diagnostic
+  ("`show_hint_numbers` must be a boolean") and the last-good settings
+  apply, like any malformed edit.
 - **A bad `all_windows_key` value** — a wrong type
   (`all_windows_key = 1`, `[all_windows_key]`), an empty or
   whitespace-only string, or a string outside the keysym charset (a
@@ -572,6 +599,10 @@ A bad config never breaks switching:
   parked windows after its live ones (on an `isolated = false`
   workspace: each group's), Enter on one un-minimizes and focuses it,
   and the tiles carry no new marking
+- Set `show_hint_numbers = false`; the next Alt+Tab paints no Ctrl+N
+  digits, on the tall card in flat and grouped mode and as no badges on
+  the band, the tall card is narrower, and Ctrl+1 still switches to the
+  first entry
 - Set `theme = "light"` on a dark-mode desktop; the next Alt+Tab paints
   the light card (`"dark"` paints the dark card on a light-mode desktop)
 - With `theme = "auto"`, flip COSMIC's dark mode; the next Alt+Tab
