@@ -114,21 +114,38 @@ the Ctrl+N digits paint (see [Show hint numbers](#show-hint-numbers));
 ## Theme
 
 `theme` picks the card the switcher paints — the near-opaque panel the
-window list sits on. Three values:
+window list sits on — and by default the card takes the desktop theme's
+own two colors. Three values:
 
 - **`"auto"` (default)** — follow the COSMIC system dark/light
-  preference: a dark-mode desktop paints the dark card, a light-mode
-  desktop the light one. The preference is checked each time a gesture
-  starts, so flipping dark mode — in COSMIC Settings or on a schedule —
-  shows up on the next Alt+Tab. No daemon restart.
-- **`"dark"`** — always the dark card, whatever the desktop prefers.
-  The escape hatch for the previous always-dark behavior.
-- **`"light"`** — always the light card.
+  preference: a dark-mode desktop paints the Dark theme's card, a
+  light-mode desktop the Light theme's. The preference is checked each
+  time a gesture starts, so flipping dark mode — in COSMIC Settings or
+  on a schedule — shows up on the next Alt+Tab. No daemon restart.
+- **`"dark"`** — always the Dark theme's card, whatever the desktop
+  prefers.
+- **`"light"`** — always the Light theme's card.
 
-Theme can never break switching. An unreadable system preference paints
-the dark card (today's look) with one diagnostic in the daemon log; a
-malformed `theme` value rides the same last-good fallback as every
-other config error.
+**The colors follow the desktop theme.** The card's fill and its text
+are the theme's window background and text colors for that mode: change
+the window background in COSMIC Settings (Appearance) and the next
+Alt+Tab paints the card to match. The card's edge and the hint digits
+derive from those two colors by Airlock's own blends, and the selection
+band keeps blending over the card exactly as it does over Airlock's
+(`selection`: the desktop's accent, or the text color at 20 %).
+
+**The classic Airlock cards** are one pair away, and a pair always wins
+over the theme: `card = "#1E2126"` with `text = "#F2F4F8"` paints the
+dark card, `card = "#F7F4F0"` with `text = "#1E2126"` the light one,
+whatever the desktop's theme and mode.
+
+Theme can never break switching. A theme whose two colors contrast at
+less than 4.5:1 is not followed: the daemon log names the measured
+ratio, and the card falls back to Airlock's own for that mode so the
+list stays readable. A theme the daemon cannot read paints Airlock's
+card the same way, with one diagnostic in the daemon log; an unreadable
+system preference resolves to dark; and a malformed `theme` value rides
+the same last-good fallback as every other config error.
 
 And like every setting, `theme` is read when a gesture starts. An edit
 mid-gesture changes nothing until the next press — a session keeps the
@@ -589,6 +606,12 @@ A bad config never breaks switching:
 - **A bad `theme` value** — a wrong type (`theme = 3`) or an unknown
   string (`theme = "blue"`) — is named in a diagnostic and the
   last-good settings apply, like any malformed edit.
+- **A theme the daemon cannot follow** — one whose two colors contrast
+  at less than 4.5:1, or a theme store that cannot be read — is not an
+  error in your file: the daemon log names the measured ratio (or the
+  store paths it tried) and the card falls back to Airlock's own for
+  that mode, so the list stays readable. A `card`/`text` pair pins your
+  own colors regardless.
 - **A bad `rows` value** — a wrong type (`rows = 8.5`, `rows = "8"`)
   or a number outside 3–10 — is named in a diagnostic ("must be a
   whole number" / "must be between 3 and 10") and the last-good
@@ -660,6 +683,15 @@ A bad config never breaks switching:
   the light card (`"dark"` paints the dark card on a light-mode desktop)
 - With `theme = "auto"`, flip COSMIC's dark mode; the next Alt+Tab
   already matches
+- In COSMIC Settings (Appearance), change the window background color;
+  the next Alt+Tab paints the card in that theme's colors, and flipping
+  dark mode repaints it in the other theme's
+- Set `card` and `text` to a pair of your own (the classic dark card is
+  `#1E2126` and `#F2F4F8`); the next Alt+Tab paints that card whatever
+  the theme
+- Pick a theme whose background and text colors sit close together; the
+  daemon log names a ratio under 4.5:1 and the next Alt+Tab paints
+  Airlock's card
 - Set `rows = 10`, then `rows = 3`; the next Alt+Tab keeps that many
   windows in view, `…` rows riding on top — no restart
 - With 20 or more windows open, press Alt+Tab and drag the bar's thumb

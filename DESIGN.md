@@ -120,19 +120,28 @@ system. A custom `card`/`text` pair recomputes the three derived fills
 by the same blends and is rejected whole below WCAG 2.2 AA (4.5:1) for
 12-px text.
 
+Re-decided 2026-11-29: the card's two colors follow the desktop theme
+by default. The fill is the theme's `background.base` and the ink its
+`background.on`, for the polarity the `theme` key resolves, and the two
+anchors below are the fallback: what the card paints when no theme
+store is readable or the followed pair measures under the same 4.5:1
+floor, with one log line. The blend system is unchanged. A followed
+pair derives its band, hairline, and muted fills by the same blends as
+a picked one, and a custom pair still pins the card.
+
 ### Primary
 
 - **Lock-Chamber Charcoal** (#1E2126, alpha 0xFA): the dark card's
-  fill — the near-opaque chamber. Doubles as the light card's ink
-  (#1E2126, alpha 0xFF there): the two polarities are each other's
-  inverse.
+  fallback fill — the near-opaque chamber. Doubles as the light card's
+  fallback ink (#1E2126, alpha 0xFF there): the two polarities are each
+  other's inverse.
 
 ### Neutral
 
-- **Hatch White** (#F2F4F8): the dark card's ink — titles, glyphs,
-  hint digits, the close badge's ×.
-- **Warm Airlock Cream** (#F7F4F0, alpha 0xFA): the light card's fill,
-  a warm paper white.
+- **Hatch White** (#F2F4F8): the dark card's fallback ink — titles,
+  glyphs, hint digits, the close badge's ×.
+- **Warm Airlock Cream** (#F7F4F0, alpha 0xFA): the light card's
+  fallback fill, a warm paper white.
 - **Chamber Band** (#484B50): the dark card's selection fill — ink at
   20% over the fill, GNOME's `:selected` formula. A neutral lift that
   reads on both polarities without borrowing the user's accent.

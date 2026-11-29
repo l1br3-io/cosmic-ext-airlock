@@ -42,6 +42,15 @@ observe, not internal mechanics.
   with each monitor's name, logical size and scale, and every workspace
   and window line now carries the monitor it is on, so a multi-monitor
   report arrives with the evidence to read it.
+- **The card takes the desktop theme's colors.** Without a `card`/`text`
+  pair, the switcher paints its fill and text in the COSMIC theme's own
+  window colors for the desktop's mode, so a custom theme shows on the
+  card too. The card's edge and the hint digits derive from those two
+  colors as before, and the selection band keeps its rule. A theme
+  whose colors contrast at less than 4.5:1 is not followed: the daemon
+  log names the ratio and Airlock's card paints instead. The classic
+  cards are one pair away: `card = "#1E2126"` with `text = "#F2F4F8"`,
+  or `card = "#F7F4F0"` with `text = "#1E2126"`.
 
 ### Fixed
 

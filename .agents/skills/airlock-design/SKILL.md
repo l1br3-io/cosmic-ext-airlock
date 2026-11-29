@@ -60,6 +60,19 @@ color, Regular weight (no weight knob), one glyph vocabulary — the room
 stays unfurnished even though its tenant now owns the typeface and its
 scale.
 
+Re-decided 2026-11-29 (the owner's request that day: the card's colors
+should follow the desktop): the *two colors* are the desktop theme's by
+default — the fill is the theme's `background.base`, the ink its
+`background.on`, for the polarity the `theme` key resolves — and the two
+near-opaque fills above name the fallback: what the card paints when no
+theme store is readable or the followed pair measures under 4.5:1, with
+one log line. Airlock keeps the blend system (band 20 %, hairline 18 %
+or 22 % by polarity, muted 55 %) and the readability floor, so a
+followed card is still two chosen colors and three computed fills, and
+a custom `card`/`text` pair still pins the classic cards. What the line
+still pins, undented: one text color per card, the blends nobody picks
+by hand, and the near-opaque alpha of the solid card.
+
 ## Tokens before values
 
 - **The design system is the constants block in `src/ui.rs`.** Glyph and

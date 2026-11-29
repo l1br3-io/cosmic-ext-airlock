@@ -100,6 +100,8 @@ reaches any window regardless of the rules.
 - **Fonts** — titles render in the desktop's interface font, accents,
   CJK and emoji included, at 12 logical px by default; `font` and
   `font_size` override
+- **Colors** — the card's two colors follow the desktop theme, dark or
+  light as the desktop is; `card` and `text` pin a pair of your own
 
 Preview the card without a COSMIC session:
 
