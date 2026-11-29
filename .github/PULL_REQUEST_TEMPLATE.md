@@ -8,6 +8,12 @@ desktop. See docs/vm-development.md and CONTRIBUTING.md.
 
 <!-- What changed and why. Link the issue this resolves: Fixes #123 -->
 
+## LLM use
+
+<!-- rust-lang/rust's disclosure policy: LLM-assisted changes are not banned, but are held to a higher standard of review. -->
+
+If an LLM generated any part of this PR, including this description, disclose it here: what it produced and how you reviewed it.
+
 ## What "done" means
 
 <!-- The concrete outcomes a reviewer can verify against. If the change
@@ -21,6 +27,9 @@ cannot see any internal planning notes. -->
 - [ ] `just test` green
 - [ ] New behavior covered by tests (inline `#[cfg(test)]`) where headless-testable
 - [ ] Runtime behavior (if touched) exercised in the COSMIC VM — not on the host
+
+How did you test this PR?
+<!-- Describe how you tested the changes and your setup; paste command output, or VM notes for runtime behavior. -->
 
 ## Docs
 
