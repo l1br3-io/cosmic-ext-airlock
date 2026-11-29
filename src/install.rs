@@ -31,8 +31,10 @@
 //! rule as the assets.
 
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 
 /// COSMIC's action key for Alt+Tab.
 const SWITCHER_KEY: &str = "WindowSwitcher";
@@ -153,6 +155,15 @@ fn dev_desktop_entry(release: &[u8]) -> String {
 /// so the file as written parses to the same defaults as no file at all;
 /// it exists so a fresh install surfaces where settings live.
 const DEFAULT_CONFIG: &[u8] = include_bytes!("../res/config.toml");
+
+/// The desktop's launcher for a file's default application (config command,
+/// 2026-11-29): `airlock config` opens the settings file with it. GLib
+/// resolves COSMIC's MIME subclasses, so `application/toml` reaches the text
+/// editor the desktop already uses for `text/plain` (2026-11-30).
+const GIO: &str = "gio";
+
+/// The fallback launcher, used only when `gio` itself cannot be spawned.
+const XDG_OPEN: &str = "xdg-open";
 
 /// The files install works with.
 pub struct Locations {
@@ -459,6 +470,43 @@ fn manage_assets(uninstall: bool, locations: &Locations) -> Result<String, Strin
     ))
 }
 
+/// Whether the config exists, mapping an unreadable path to a diagnostic.
+///
+/// # Errors
+///
+/// Returns a human-readable diagnostic when the path exists but cannot be
+/// examined.
+fn config_present(locations: &Locations) -> Result<bool, String> {
+    match fs::metadata(&locations.config) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "cannot read {}: {error}",
+            locations.config.display()
+        )),
+    }
+}
+
+/// Ensures the starter config exists at [`Locations::config`]: a file that
+/// is there is the user's and is left alone, a missing one is created from
+/// [`DEFAULT_CONFIG`] with its directory. Both `airlock install` and
+/// `airlock config` share this step.
+///
+/// # Errors
+///
+/// Returns a human-readable diagnostic when the path can't be examined, its
+/// directory can't be created, or the starter can't be written.
+fn ensure_config(locations: &Locations) -> Result<(), String> {
+    if config_present(locations)? {
+        return Ok(());
+    }
+    if let Some(dir) = locations.config.parent() {
+        fs::create_dir_all(dir)
+            .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
+    write_atomic(&locations.config, DEFAULT_CONFIG)
+}
+
 /// Places or removes the starter config at [`Locations::config`].
 ///
 /// Unlike the assets, install never rewrites it: a config that exists is
@@ -496,31 +544,94 @@ fn manage_config(uninstall: bool, locations: &Locations) -> Result<String, Strin
             )),
         };
     }
-    match fs::metadata(&locations.config) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "cannot read {}: {error}",
-                locations.config.display()
-            ));
-        }
-        Ok(_) => {
-            return Ok(format!(
-                "starter config: {} left untouched (already present)",
-                locations.config.display()
-            ));
-        }
+    let present = config_present(locations)?;
+    ensure_config(locations)?;
+    Ok(if present {
+        format!(
+            "starter config: {} left untouched (already present)",
+            locations.config.display()
+        )
+    } else {
+        format!(
+            "starter config: wrote a commented {} — uncomment to customize; \
+             deleting it entirely also means defaults",
+            locations.config.display()
+        )
+    })
+}
+
+/// Opens the settings file in the desktop's default application, creating
+/// the starter first when the file is missing (`airlock config`).
+///
+/// # Errors
+///
+/// Returns a human-readable diagnostic when the locations can't be resolved,
+/// the starter can't be written, or no application opens the file.
+pub fn open_config() -> Result<(), String> {
+    let locations = default_locations()?;
+    ensure_config(&locations)?;
+    open_with(&locations.config, open_file)
+}
+
+/// Opens `path` through `run`, reporting a launcher that failed.
+///
+/// `run` receives the file's path and returns the launcher's exit status
+/// once it has spawned. Exit status 0 is success and silence: the
+/// application opening is the feedback. Anything else names the path, the
+/// way out for a desktop with no handler for the file's type.
+fn open_with(
+    path: &Path,
+    run: impl FnOnce(&OsStr) -> std::io::Result<ExitStatus>,
+) -> Result<(), String> {
+    match run(path.as_os_str()) {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err(format!(
+            "no application opens {}; open it with your text editor",
+            path.display()
+        )),
     }
-    if let Some(dir) = locations.config.parent() {
-        fs::create_dir_all(dir)
-            .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+}
+
+/// The real launcher: `gio open`, falling back to `xdg-open` only when
+/// `gio` is missing. A `gio` that runs and fails means the desktop has no
+/// handler, which stays an error: xdg-open's own fallback chain would open
+/// a first-guess handler and then `$BROWSER` for an unregistered type.
+fn open_file(path: &OsStr) -> std::io::Result<ExitStatus> {
+    match gio_open(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => xdg_open(path),
+        result => result,
     }
-    write_atomic(&locations.config, DEFAULT_CONFIG)?;
-    Ok(format!(
-        "starter config: wrote a commented {} — uncomment to customize; \
-         deleting it entirely also means defaults",
-        locations.config.display()
-    ))
+}
+
+/// Runs `gio open` and waits for its status.
+fn gio_open(path: &OsStr) -> std::io::Result<ExitStatus> {
+    gio_command(Path::new(path)).status()
+}
+
+/// Runs `xdg-open` and waits for its status.
+fn xdg_open(path: &OsStr) -> std::io::Result<ExitStatus> {
+    open_command(Path::new(path)).status()
+}
+
+/// The command line [`gio_open`] runs: `gio open` with the path as one
+/// argument, never through a shell. stdin and stdout are null; stderr is
+/// inherited so a desktop that refuses shows its own reason.
+fn gio_command(path: &Path) -> Command {
+    let mut command = Command::new(GIO);
+    command
+        .arg("open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
+
+/// The command line [`xdg_open`] runs: `xdg-open` with the path as one
+/// argument, never through a shell.
+fn open_command(path: &Path) -> Command {
+    let mut command = Command::new(XDG_OPEN);
+    command.arg(path).stdin(Stdio::null()).stdout(Stdio::null());
+    command
 }
 
 /// Resolves the real [`Locations`]: the XDG config and data base

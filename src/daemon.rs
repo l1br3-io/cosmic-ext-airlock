@@ -172,9 +172,47 @@ pub struct Switch {
     /// at open (a pixel count past the output clamps back to it, one
     /// diagnostic) and written onto the freshly built session right
     /// after `session_step` opens it; frozen with everything else.
-    /// `None` sizes the card from content. Both layouts read it, and it
-    /// only ever widens, never past the output, never below content.
+    /// Never below [`crate::ui::CARD_FLOOR_W`] and never past the
+    /// output, so a short title cannot shrink the card to its ink.
+    /// `None` only on the session as constructed, before that write.
     width_floor: Option<u32>,
+    /// The `max-width` setting resolved against the card's monitor at
+    /// open, `None` for `Auto`: the card never grows past it, titles
+    /// eliding to fit. A pixel count past the output clamps back to it,
+    /// and the effective floor above wins when the ceiling is below it.
+    /// Written by the serve loop beside the floor and frozen with it
+    /// (max-width, 2026-11-29); `None` until that write, exactly the
+    /// `width_floor` pattern.
+    width_ceil: Option<u32>,
+    /// Whether this session's card paints its Ctrl+N numbers
+    /// (hint-toggle, 2026-11-29), resolved once at open from the
+    /// `show_hint_numbers` setting and frozen like the width floor: a
+    /// config edit landing mid-gesture never repaints the open card.
+    /// Written by the serve loop the moment the session opens, exactly
+    /// the `width_floor` pattern: `ring_step` never sees the settings.
+    show_hint_numbers: bool,
+    /// Whether this session's tall card paints the draggable bar
+    /// (list-scroll, 2026-11-29), resolved once at open from the
+    /// `scrollbar` setting and frozen like the hint numbers: a config
+    /// edit landing mid-gesture never adds or removes the bar from the
+    /// open card. Written by the serve loop the moment the session
+    /// opens, exactly the `width_floor` pattern: `ring_step` never sees
+    /// the settings.
+    scrollbar: bool,
+    /// The `glass` setting (cosmic-glass, 2026-11-29), frozen at open
+    /// like the hint numbers: a config edit landing mid-gesture never
+    /// adds or removes the frost from the open card. Written by the
+    /// serve loop the moment the session opens, exactly the
+    /// `width_floor` pattern: `ring_step` never sees the settings.
+    glass: crate::ui::GlassSetting,
+    /// Whether this session's card is frosted: the glass decision
+    /// resolved once at open (cosmic-glass, 2026-11-29) and frozen like
+    /// the palette it already colored, so a desktop toggle or a config
+    /// edit landing mid-gesture never frosts or solids the open card.
+    /// The overlay reads it to ask the compositor for the blur. Written
+    /// by the serve loop the moment the session opens, exactly the
+    /// `width_floor` pattern: `ring_step` never sees the decision.
+    frosted: bool,
     /// The card's monitor's render scale, frozen at open with the
     /// width floor. The monitor is named once, at open, from the surface
     /// the compositor placed (or the first monitor when it names none);
@@ -232,7 +270,17 @@ pub struct Switch {
     /// state carried between rebuilds so the sticky rule can continue
     /// it, never persisted across gestures: sessions are built fresh
     /// with `None`, and every open starts top-aligned on the MRU head.
+    /// A scroll's window lands here too, and the next rebuild without a
+    /// scroll continues it by the sticky rule (list-scroll revision,
+    /// 2026-11-30).
     viewport: Option<crate::ui::Viewport>,
+    /// The window a scroll rolled to (list-scroll revision,
+    /// 2026-11-30): `None` until a drag or a wheel names one, and again
+    /// on the first rebuild after the selection it was made under
+    /// moves. Never persisted across gestures: every open starts
+    /// unrolled. Nothing clears it by hand; [`kept_roll`] decides
+    /// whether a rebuild still honors it.
+    scrolled: Option<Scrolled>,
 }
 
 impl Switch {
@@ -248,6 +296,15 @@ impl Switch {
             Some(tree) => tree.rows().get(self.tree_sel).map(|row| row.handle),
             None => self.ring.selected(),
         }
+    }
+
+    /// Whether the card already shows the window a scroll names
+    /// (list-scroll revision, 2026-11-30): the roll is carried, anchored
+    /// to the selection that still stands, at that start. The drain
+    /// repaints nothing for a scroll that names the window it shows.
+    fn shows_window(&self, start: usize) -> bool {
+        selection_anchor(self)
+            .is_some_and(|anchor| self.scrolled == Some(Scrolled { start, anchor }))
     }
 
     /// Selects `handle`'s row: the flow pointer clicks and number
@@ -498,6 +555,25 @@ pub fn ring_step(
             // (see the field's note); ring_step itself never sees the
             // monitor.
             width_floor: None,
+            // Filled in by the serve loop beside the floor the moment
+            // this session opens (see the field's note).
+            width_ceil: None,
+            // Filled in by the serve loop the moment this session opens
+            // (see the field's note); ring_step itself never sees the
+            // settings.
+            show_hint_numbers: true,
+            // Filled in by the serve loop the moment this session opens
+            // (see the field's note); ring_step itself never sees the
+            // settings.
+            scrollbar: true,
+            // Filled in by the serve loop the moment this session opens
+            // (see the field's note); ring_step itself never sees the
+            // settings.
+            glass: crate::ui::GlassSetting::Auto,
+            // Filled in by the serve loop the moment the session opens
+            // (see the field's note); ring_step itself never sees the
+            // decision.
+            frosted: false,
             // Filled in by the serve loop the moment this session opens
             // (see the field's note): the monitor is named by the
             // compositor, and ring_step never sees the surface.
@@ -513,6 +589,7 @@ pub fn ring_step(
             hovered: None,
             visible: Vec::new(),
             viewport: None,
+            scrolled: None,
         });
         if open.as_ref().is_some_and(|session| session.tree.is_some()) {
             let session = open.as_mut()?;
@@ -776,6 +853,117 @@ fn exit_group(session: &mut Switch, expanded: &mut std::collections::HashSet<Str
         }
         switcher::RowKind::Leaf => false,
     }
+}
+
+/// What a caret press changes in a grouped card (disclosure, 2026-11-30):
+/// the tree row it toggles, the app whose expansion set it writes, and,
+/// when it expands, the window start that reveals the first live child
+/// under the session's budget and carried window.
+#[derive(Debug)]
+struct Disclosure {
+    index: usize,
+    app: String,
+    expand: bool,
+    /// The window start a disclosure expand names, `None` when the
+    /// carried window already shows the first child (the sticky rule
+    /// then keeps it).
+    roll: Option<usize>,
+}
+
+/// The plan a caret press at card row `row` carries, or `None` when the
+/// row is not a caret: a leaf, a child, a continuation, a horizontal
+/// strip (`inplace-strip` derives its run from the selection; it never
+/// writes the tree's expansion state), or a querying card (the query
+/// flattens the tree, so no caret paints). The card row is exact where
+/// a handle is ambiguous: an entry and its front child share one.
+fn disclosure_for(
+    session: &Switch,
+    snapshot: &Snapshot,
+    expanded: &std::collections::HashSet<String>,
+    row: usize,
+) -> Option<Disclosure> {
+    if session.is_combined() || session.filtered.is_some() {
+        return None;
+    }
+    let tree = session.tree.as_ref()?;
+    let index = session.tree_row_at(row)?;
+    let entry = tree.rows().get(index)?;
+    if entry.kind != switcher::RowKind::Parent {
+        return None;
+    }
+    let app = entry.app_id.clone();
+    if expanded.contains(&app) {
+        // Collapsing always works, and the entry keeps the selection: a
+        // child that leaves the card can never hold it.
+        return Some(Disclosure {
+            index,
+            app,
+            expand: false,
+            roll: None,
+        });
+    }
+    // Opening needs one live child to show. A visible parent's own
+    // front window keeps this reachable only when it died between the
+    // card and the press.
+    let first = tree.children_of(index).into_iter().find(|&child| {
+        switcher::switchable(
+            snapshot,
+            tree.rows()[child].handle,
+            &session.domain,
+            session.listing,
+        )
+    })?;
+    // The window the child lands in: the smallest move from the carried
+    // window that keeps the entry and the child both on a content row.
+    // The child, not the entry, is the reveal's anchor; the selection
+    // stays on the entry.
+    let mut next = expanded.clone();
+    next.insert(app.clone());
+    let visible = grouped_visible(session, snapshot, &next);
+    let position = visible.iter().position(|&tree_row| tree_row == first)?;
+    let reveal =
+        crate::ui::visible_window(visible.len(), position, session.rows, session.viewport).start;
+    let roll = session
+        .viewport
+        .is_none_or(|viewport| viewport.start != reveal)
+        .then_some(reveal);
+    Some(Disclosure {
+        index,
+        app,
+        expand: true,
+        roll,
+    })
+}
+
+/// Applies a caret press: the pointer's twin of → and ← in a grouped
+/// card, without the keyboard's walk. The entry keeps the selection (the
+/// pointer stands on the caret, not on a row it walked into), and
+/// expanding rolls the card just enough to show the first child, so the
+/// click always has a visible result.
+fn disclose_row(
+    session: &mut wayland::Session,
+    gesture: &mut Gesture,
+    open: &mut Option<Switch>,
+    snapshot: &Snapshot,
+    expanded: &mut std::collections::HashSet<String>,
+    icons: &mut crate::icons::Cache,
+    row: usize,
+) {
+    let Some(plan) = open
+        .as_ref()
+        .and_then(|open| disclosure_for(open, snapshot, expanded, row))
+    else {
+        return;
+    };
+    if plan.expand {
+        expanded.insert(plan.app);
+    } else {
+        expanded.remove(&plan.app);
+    }
+    if let Some(open) = open.as_mut() {
+        open.tree_sel = plan.index;
+    }
+    show_selection_at(session, gesture, open, snapshot, expanded, icons, plan.roll);
 }
 
 /// Tab, ↓/↑, and the wheel: one row of the linear walk, everything
@@ -1238,28 +1426,89 @@ fn refilter(session: &mut Switch, snapshot: &Snapshot) {
     }
 }
 
+/// The set a close resolves to (`group-close`, 2026-11-29): a window
+/// row's press closes that one window; an app row's press closes every
+/// live window of the app, its liveness-filtered children in frozen
+/// MRU order (the rule [`strip_windows`] applies to the strip's runs).
+/// The parent row is looked up by kind and handle, since a parent and
+/// its front child share one handle and the press's flag is what says
+/// which row was hit; an `app` flag that resolves no parent row falls
+/// back to the one handle.
+fn doomed_handles(
+    tree: &switcher::Grouping,
+    snapshot: &Snapshot,
+    visible: &[WorkspaceId],
+    listing: impl Into<Listing>,
+    handle: Handle,
+    app: bool,
+) -> Vec<Handle> {
+    if !app {
+        return vec![handle];
+    }
+    let Some(parent) = tree
+        .rows()
+        .iter()
+        .position(|row| row.kind == switcher::RowKind::Parent && row.handle == handle)
+    else {
+        return vec![handle];
+    };
+    strip_windows(tree, snapshot, visible, listing, parent)
+        .into_iter()
+        .map(|index| tree.rows()[index].handle)
+        .collect()
+}
+
+/// The open card's doomed set for a press on `handle`: an app row's
+/// windows, or the one window every other row closes. A card with no
+/// tree (flat, or a querying session, whose rows are windows) has no
+/// app rows, so the flag never reaches [`doomed_handles`] there.
+fn doomed_for_open(
+    open: &Option<Switch>,
+    snapshot: &Snapshot,
+    handle: Handle,
+    app: bool,
+) -> Vec<Handle> {
+    let Some(session) = open.as_ref() else {
+        return vec![handle];
+    };
+    let Some(tree) = session.tree.as_ref() else {
+        return vec![handle];
+    };
+    doomed_handles(
+        tree,
+        snapshot,
+        &session.domain,
+        session.listing,
+        handle,
+        app,
+    )
+}
+
 /// Advance-then-close (`close-window`): move the selection off the
-/// doomed window *before* the compositor request: `session_holds`
+/// doomed rows *before* the compositor request: `session_holds`
 /// must never observe a dead selection, and the card recomposes around
-/// a selection already past the closing row. The next *live* row of
+/// a selection already past the closing rows. The next *live* row of
 /// the card's current sequence (the querying ring, the tree's visible
-/// rows, or the flat ring), wrapping, rows carrying the doomed window
-/// excluded (a group's header and its front child are one window).
-/// Returns whether the session holds anything left; the caller sends
-/// the close request only for a session that does, and dismisses one
-/// that does not.
+/// rows, or the flat ring), wrapping, rows carrying a doomed window
+/// excluded (a group's header and its front child are one window; an
+/// app row's close dooms the whole group). Returns whether the session
+/// holds anything left; the caller sends the close requests only for a
+/// session that does, and dismisses one that does not.
 fn advance_off_doomed(
     session: &mut Switch,
     snapshot: &Snapshot,
     expanded: &std::collections::HashSet<String>,
-    doomed: Handle,
+    doomed: &[Handle],
 ) -> bool {
     // A close that does not sit under the selection moves nothing: the
-    // pointer path (the ×) closes any hovered window while the
+    // pointer path (the ×) closes any hovered row while the
     // keyboard's selection stays on its own. The key path always
     // passes the selection's own handle, so the rule changes nothing
     // there.
-    if session.selected_handle() != Some(doomed) {
+    if !session
+        .selected_handle()
+        .is_some_and(|handle| doomed.contains(&handle))
+    {
         return true;
     }
     // The querying walk: the narrowed ring's handles.
@@ -1282,17 +1531,18 @@ fn advance_off_doomed(
     } else {
         session.ring.handles().to_vec()
     };
-    // The doomed row's own position: the scan starts one past it and
-    // wraps, so the selection moves to the walk's NEXT live row, not
-    // the list's first (repeated handles, a header and its front
-    // child, sit before or on the position and never resurface).
-    let Some(position) = sequence.iter().position(|&handle| handle == doomed) else {
+    // The doomed rows' own positions: the scan starts one past the
+    // first of them and wraps, so the selection moves to the walk's
+    // NEXT live row, not the list's first (repeated handles, a header
+    // and its front child, sit before or on the position and never
+    // resurface).
+    let Some(position) = sequence.iter().position(|handle| doomed.contains(handle)) else {
         return session.selected_handle().is_some();
     };
     let len = sequence.len();
     for step in 1..=len {
         let handle = sequence[(position + step) % len];
-        if handle != doomed
+        if !doomed.contains(&handle)
             && switcher::switchable(snapshot, handle, &session.domain, session.listing)
             && select_fresh(session, snapshot, expanded, handle)
         {
@@ -1341,35 +1591,193 @@ fn select_fresh(
     session.ring.select(handle).is_some()
 }
 
-/// The session-side half of a close (`close-window`), pure over the
-/// open session: forget the pointer's hovered row (the card
-/// recomposes; the × returns on the next motion), move the selection
-/// off the doomed window when it rests there, and report whether
-/// anything eligible remains: the caller dismisses a card that does
-/// not.
-fn prepare_close(
-    session: &mut Switch,
-    snapshot: &Snapshot,
-    expanded: &std::collections::HashSet<String>,
-    doomed: Handle,
-) -> bool {
-    session.hovered = None;
-    advance_off_doomed(session, snapshot, expanded, doomed)
+/// What a roll was made under (list-scroll revision, 2026-11-30): the
+/// selection itself, by the identity its session shape selects through.
+/// A list change that shifts positions (a window closing above the
+/// highlight) leaves it untouched, which is what lets a changed world
+/// keep the roll; any input that moves the selection changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    /// The selected window of a flat, same-app or querying session.
+    Handle(Handle),
+    /// The selected row of a grouped session: a parent and its front
+    /// child share a handle, so only the tree row is exact.
+    TreeRow(usize),
 }
 
-/// Closes one window of the open card (`close-window`'s shared path:
-/// the Alt+minus key and the pointer's ×): prepare the session
-/// (advance off the doomed selection, forget the hover), send the
-/// request, repaint what survives. The session survives for repeated
-/// closes; a card with nothing left dismisses.
-fn close_window(
+/// A roll's window (list-scroll revision, 2026-11-30): the start the
+/// scroll named, as the last rebuild clamped it, and the selection it
+/// was made under. The card keeps the window while that selection still
+/// stands; the next rebuild without one runs the sticky rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Scrolled {
+    start: usize,
+    anchor: Anchor,
+}
+
+/// The selection a roll belongs to, `None` with nothing selected. A
+/// standing query selects through its own ring on every session shape.
+fn selection_anchor(session: &Switch) -> Option<Anchor> {
+    if let Some(filtered) = &session.filtered {
+        return filtered.selected().map(Anchor::Handle);
+    }
+    if session.tree.is_some() {
+        return Some(Anchor::TreeRow(session.tree_sel));
+    }
+    session.ring.selected().map(Anchor::Handle)
+}
+
+/// The window a rebuild keeps (list-scroll revision, 2026-11-30): the
+/// start a scroll just named (`roll`), else the carried roll's while the
+/// selection it was made under still stands, else `None` (the sticky
+/// rule). A roll with no selection to belong to is dropped: a card whose
+/// selection left has nothing to roll.
+fn kept_roll(
+    carried: Option<Scrolled>,
+    anchor: Option<Anchor>,
+    roll: Option<usize>,
+) -> Option<usize> {
+    anchor?;
+    roll.or_else(|| {
+        carried
+            .filter(|scrolled| Some(scrolled.anchor) == anchor)
+            .map(|scrolled| scrolled.start)
+    })
+}
+
+/// The scroll inputs of one run of a pointer batch, folded into the one
+/// window they name (list-scroll revision, 2026-11-30). A touchpad flick
+/// arrives as many clicks per frame and a drag as many motion events;
+/// rebuilt once per input, the card would fall a step behind on each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingRoll {
+    /// The window the run names so far.
+    target: Option<usize>,
+    /// The window the card shows when the run is applied, where a
+    /// relative roll counts from while nothing has named a window yet.
+    live: Option<usize>,
+}
+
+impl PendingRoll {
+    /// A fold over a card showing the window at `live` (`None` with no
+    /// window drawn yet).
+    fn over(live: Option<usize>) -> Self {
+        Self { target: None, live }
+    }
+
+    /// Folds one scroll input into the target window. `true` when it was
+    /// one; anything else folds nothing, and the drain never passes it
+    /// here ([`cut_batch`] hands scroll inputs over on their own).
+    fn feed(&mut self, input: &PointerInput) -> bool {
+        match *input {
+            PointerInput::Scroll { start } => self.target = Some(start),
+            PointerInput::Roll { rows } => {
+                self.target = self
+                    .target
+                    .or(self.live)
+                    .map(|start| start.saturating_add_signed(rows));
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// One run of a pointer batch between two flush points (list-scroll
+/// revision, 2026-11-30): the scroll inputs that fold into one window,
+/// then what runs once that fold is applied, a non-scroll input or the
+/// batch's end.
+#[derive(Debug, PartialEq, Eq)]
+struct Cut {
+    scroll: Vec<PointerInput>,
+    then: Option<PointerInput>,
+}
+
+/// Cuts a pointer batch where the drain must apply a fold (list-scroll
+/// revision, 2026-11-30). Scroll inputs fold. Every other input runs only
+/// once the fold ahead of it is applied, so it ends a cut; and a run of
+/// scroll inputs that ends the batch is a cut of its own, so what it
+/// folded is applied rather than dropped with the batch. That last rule
+/// is the one the first build lacked: every wheel click and every drag
+/// motion ends its batch, so none of them ever rolled the card.
+fn cut_batch(inputs: &[PointerInput]) -> Vec<Cut> {
+    let mut cuts = Vec::new();
+    let mut scroll = Vec::new();
+    for &input in inputs {
+        if input.is_scroll() {
+            scroll.push(input);
+        } else {
+            cuts.push(Cut {
+                scroll: std::mem::take(&mut scroll),
+                then: Some(input),
+            });
+        }
+    }
+    if !scroll.is_empty() {
+        cuts.push(Cut { scroll, then: None });
+    }
+    cuts
+}
+
+/// The window the open card shows, `None` with no card up.
+fn shown_window(open: &Option<Switch>) -> Option<usize> {
+    open.as_ref()
+        .and_then(|current| current.viewport)
+        .map(|viewport| viewport.start)
+}
+
+/// Rolls the card to `named`, the window a run of scroll inputs folded
+/// into (list-scroll revision, 2026-11-30): one rebuild for the whole
+/// run, and none when it is the window already shown.
+fn roll_to(
     session: &mut wayland::Session,
     gesture: &mut Gesture,
     open: &mut Option<Switch>,
     snapshot: &Snapshot,
     expanded: &std::collections::HashSet<String>,
     icons: &mut crate::icons::Cache,
-    doomed: Handle,
+    named: Option<usize>,
+) {
+    if let Some(start) = named
+        && let Some(current) = open.as_ref()
+        && !current.shows_window(start)
+    {
+        show_scrolled(session, gesture, open, snapshot, expanded, icons, start);
+    }
+}
+
+/// The session-side half of a close (`close-window`), pure over the
+/// open session: forget the pointer's hovered row (the card
+/// recomposes; the × returns on the next motion), move the selection
+/// off the doomed rows when it rests there, and report whether
+/// anything eligible remains: the caller dismisses a card that does
+/// not.
+fn prepare_close(
+    session: &mut Switch,
+    snapshot: &Snapshot,
+    expanded: &std::collections::HashSet<String>,
+    doomed: &[Handle],
+) -> bool {
+    session.hovered = None;
+    advance_off_doomed(session, snapshot, expanded, doomed)
+}
+
+/// Closes a set of windows of the open card (`close-window`'s shared
+/// path: the Alt+minus key, the pointer's ×, and an app row's × with
+/// every window of the app): prepare the session (advance off the
+/// doomed selection, forget the hover), send one polite `close`
+/// request per window, repaint what survives. The session survives for
+/// repeated closes; a card with nothing left dismisses. A request the
+/// compositor refuses costs only that window: the card keeps its row
+/// and the walk continues.
+fn close_set(
+    session: &mut wayland::Session,
+    gesture: &mut Gesture,
+    open: &mut Option<Switch>,
+    snapshot: &Snapshot,
+    expanded: &std::collections::HashSet<String>,
+    icons: &mut crate::icons::Cache,
+    doomed: &[Handle],
 ) -> Result<(), RunError> {
     let holds = open
         .as_mut()
@@ -1379,14 +1787,29 @@ fn close_window(
         gesture.close();
         *open = None;
     }
-    // The request rides whatever the compositor does with it: honored,
-    // the closed event drops the row off the card on the next poll;
-    // refused, the card keeps the window and the walk continues.
-    session.close(doomed).map_err(RunError::Session)?;
+    // One request per doomed window, in the order the set was derived:
+    // a failed request returns at once, the ones already sent standing.
+    for &handle in doomed {
+        session.close(handle).map_err(RunError::Session)?;
+    }
     if holds {
         show_selection(session, gesture, open, snapshot, expanded, icons);
     }
     Ok(())
+}
+
+/// Closes one window of the open card: the one-handle form of
+/// [`close_set`], shared by the Alt+minus key and a window row's ×.
+fn close_window(
+    session: &mut wayland::Session,
+    gesture: &mut Gesture,
+    open: &mut Option<Switch>,
+    snapshot: &Snapshot,
+    expanded: &std::collections::HashSet<String>,
+    icons: &mut crate::icons::Cache,
+    doomed: Handle,
+) -> Result<(), RunError> {
+    close_set(session, gesture, open, snapshot, expanded, icons, &[doomed])
 }
 
 /// Closes the selected row's window (`close-window`'s key path):
@@ -1981,28 +2404,76 @@ pub fn run() -> Result<(), RunError> {
         if open.is_none() {
             hover.reset();
         }
-        for input in session.take_pointer_inputs() {
+        // The batch's scroll inputs fold into one window per run
+        // (list-scroll revision, 2026-11-30): the fold is made when its
+        // run is applied, so it counts from the window the card shows
+        // then, including a run a hover or a click left behind.
+        for cut in cut_batch(&session.take_pointer_inputs()) {
+            for _ in &cut.scroll {
+                activity = true;
+                session.overlay_touch();
+            }
+            if !cut.scroll.is_empty() {
+                let mut fold = PendingRoll::over(shown_window(&open));
+                for input in &cut.scroll {
+                    fold.feed(input);
+                }
+                roll_to(
+                    &mut session,
+                    &mut gesture,
+                    &mut open,
+                    &snapshot,
+                    &expanded,
+                    &mut icons,
+                    fold.target,
+                );
+            }
+            let Some(input) = cut.then else {
+                continue;
+            };
             activity = true;
             session.overlay_touch();
             match input {
+                // The bar's drag (list-scroll revision, 2026-11-30):
+                // the boundary carries the grab offset, the drag's motion
+                // is a scroll input that folds ahead of this, and the
+                // press and release themselves change nothing.
+                PointerInput::DragStart | PointerInput::DragEnd => {}
+                // Never reached: scroll inputs fold, and a cut never
+                // places one after a fold.
+                PointerInput::Scroll { .. } | PointerInput::Roll { .. } => {}
                 PointerInput::Click { handle } => {
                     activate_row(&mut session, &mut gesture, &mut open, &snapshot, handle)?;
                 }
-                PointerInput::Close { handle } => {
-                    // The × (`close-window`): the press-time capture
-                    // closes the hovered row's window through the
-                    // shared close path: the selection and query stay
-                    // wherever the gesture left them unless the doomed
+                PointerInput::Close { handle, app } => {
+                    // The × (`close-window`, `group-close`): the
+                    // press-time capture closes the pressed row's
+                    // windows through the shared close path: the one
+                    // window for a window row, every window of the app
+                    // for an app row. The selection and query stay
+                    // wherever the gesture left them unless a doomed
                     // window sits under the selection.
-                    close_window(
+                    let doomed = doomed_for_open(&open, &snapshot, handle, app);
+                    close_set(
                         &mut session,
                         &mut gesture,
                         &mut open,
                         &snapshot,
                         &expanded,
                         &mut icons,
-                        handle,
+                        &doomed,
                     )?;
+                }
+                PointerInput::Disclose { row } => {
+                    disclose_row(
+                        &mut session,
+                        &mut gesture,
+                        &mut open,
+                        &snapshot,
+                        &mut expanded,
+                        &mut icons,
+                        row,
+                    );
                 }
                 PointerInput::Hover { row, handle } => {
                     // Presence tracking (`close-window`): the pointer's
@@ -2265,8 +2736,27 @@ fn step_and_show(
     // scale and the monitor itself freeze by the same rule: the
     // compositor names the monitor once, at open, and the card cannot
     // move afterwards. The workspace label freezes the same way:
-    // replayed frozen, derived fresh only at open.
+    // replayed frozen, derived fresh only at open. So do the hint
+    // numbers (hint-toggle, 2026-11-29): read from the settings by the
+    // open that starts a session, replayed as the same value after.
     let mut width_floor = open.as_ref().and_then(|session| session.width_floor);
+    // The width ceiling replays and freezes by the floor's rule
+    // (max-width, 2026-11-29).
+    let mut width_ceil = open.as_ref().and_then(|session| session.width_ceil);
+    let mut hint_numbers = open
+        .as_ref()
+        .is_none_or(|session| session.show_hint_numbers);
+    // The bar's flag replays and freezes by the same rule (list-scroll,
+    // 2026-11-29).
+    let mut scrollbar = open.as_ref().is_none_or(|session| session.scrollbar);
+    // The glass setting replays and freezes by the same rule
+    // (cosmic-glass, 2026-11-29).
+    let mut glass = open
+        .as_ref()
+        .map_or(crate::ui::GlassSetting::Auto, |session| session.glass);
+    // The glass decision replays and freezes by the same rule
+    // (cosmic-glass, 2026-11-29).
+    let mut frosted = open.as_ref().is_none_or(|session| session.frosted);
     let mut scale = open
         .as_ref()
         .map_or(wayland::RENDER_SCALE_FLOOR, |session| session.scale);
@@ -2312,6 +2802,9 @@ fn step_and_show(
         }
         None => {
             settings.refresh();
+            hint_numbers = settings.settings.show_hint_numbers;
+            scrollbar = settings.settings.scrollbar;
+            glass = settings.settings.glass;
             // The surface comes first, bufferless, created with no output:
             // the compositor places it on the monitor the pointer is on and
             // names it on the first commit. Nothing draws until that name
@@ -2335,6 +2828,28 @@ fn step_and_show(
                 && settings.settings.pair.is_none())
             .then(crate::theme::system_prefers_dark)
             .flatten();
+            // The desktop's two colors for the card's polarity, read
+            // only when no pair pins the card (a present pair touches
+            // no store file): at or above the contrast floor they paint
+            // through the custom constructor, below it or on a miss the
+            // card is the polarity's own, with one diagnostic naming
+            // the measured ratio when a pair was rejected (a miss
+            // carries the reader's own line).
+            let followed = followed_pair(
+                settings.settings.theme,
+                system_prefers_dark,
+                settings.settings.pair,
+                crate::theme::container_base,
+            );
+            let (mut palette, rejected) = crate::ui::followed_palette(
+                settings.settings.theme,
+                system_prefers_dark,
+                settings.settings.pair,
+                followed,
+            );
+            if let Some(line) = rejected {
+                eprintln!("airlock daemon: {line}");
+            }
             // The card first, then its band: the accent side follows the
             // effective card's polarity (the resolved card's own
             // `is_dark`) through the store ladder, read only when the
@@ -2342,15 +2857,34 @@ fn step_and_show(
             // A ladder miss is the neutral lift (with the one aggregated
             // diagnostic the reader prints), and the whole answer
             // freezes onto the session with everything else.
-            let mut palette = crate::ui::Palette::resolve(
-                settings.settings.theme,
-                system_prefers_dark,
-                settings.settings.pair,
-            );
             let accent_base = (settings.settings.selection == crate::ui::SelectionSetting::Accent)
                 .then(|| crate::theme::accent_base(palette.is_dark))
                 .flatten();
             palette = palette.with_selection(settings.settings.selection, accent_base);
+            // The frost resolves once the palette is final, at open,
+            // and freezes with it (cosmic-glass, 2026-11-29): the
+            // setting, the desktop's toggle, a custom pair and the
+            // compositor's support decide it through one pure rule; the
+            // two store reads run only where they can matter, and a
+            // frosted card takes the desktop's own see-through level on
+            // every fill. One journal line names the outcome and its
+            // reason. Whatever the desktop says, no blur means solid.
+            let (frost, word) = glass_decision(
+                settings.settings.glass,
+                settings.settings.pair.is_some(),
+                palette.is_dark,
+                session.glass_support(),
+                crate::theme::frosted_system_interface,
+                crate::theme::frosted_alpha,
+            );
+            if let Some(alpha) = frost {
+                palette = palette.frosted(alpha);
+            }
+            frosted = frost.is_some();
+            eprintln!(
+                "airlock daemon: glass {}: {word}",
+                if frost.is_some() { "on" } else { "off" }
+            );
             // The shape follows, per open like the palette: the
             // desktop's style and density derive the card's radius and
             // rhythm (a store miss is the Round + Standard default,
@@ -2381,11 +2915,16 @@ fn step_and_show(
             scale = session.render_scale_for(chosen.as_ref());
             // The card's width floor resolves beside it, once (the pair
             // collapsing to one floor is `card_width_floor`'s, below).
-            width_floor = card_width_floor(
+            // The ceiling resolves against that effective floor, so a
+            // value below it is raised rather than squeezing the card
+            // under its minimum (max-width, 2026-11-29).
+            let floor = card_width_floor(
                 settings.settings.width,
                 settings.settings.min_width,
                 output_width,
             );
+            width_floor = Some(floor);
+            width_ceil = card_width_ceiling(settings.settings.max_width, floor, output_width);
             if rows < configured_rows {
                 eprintln!(
                     "airlock daemon: {density:?} density at {} px text: rows {configured_rows} clamps to {rows} to keep the card inside {} px; the setting keeps its value",
@@ -2464,10 +3003,16 @@ fn step_and_show(
     // loop (the one place that does) writes the resolved floor onto it
     // here. A mid-gesture step replays the frozen value above and this
     // write is a no-op. The monitor, the render scale, the workspace
-    // label and the session's workspace ride the same write (W4): named
-    // and frozen at open, replayed as the same value every step after.
+    // label and the session's workspace ride the same write (W4), and
+    // so do the hint numbers (hint-toggle, 2026-11-29): named and
+    // frozen at open, replayed as the same value every step after.
     if let Some(session) = open.as_mut() {
         session.width_floor = width_floor;
+        session.width_ceil = width_ceil;
+        session.show_hint_numbers = hint_numbers;
+        session.scrollbar = scrollbar;
+        session.glass = glass;
+        session.frosted = frosted;
         session.scale = scale;
         session.display = display;
         session.workspace_label = label;
@@ -2478,31 +3023,161 @@ fn step_and_show(
     show_selection(session, gesture, open, snapshot, expanded, icons);
 }
 
+/// One configured width key against the monitor: [`crate::ui::resolved_width`]'s
+/// answer, with a pixel count past the output clamped back to it and
+/// the key's own diagnostic. `None` is `Auto` (no configured width).
+/// The one clamp both the floor pair and the ceiling share.
+fn configured_width(key: &str, setting: crate::ui::WidthSetting, output_width: u32) -> Option<u32> {
+    crate::ui::resolved_width(setting, output_width).map(|px| {
+        if px > output_width {
+            eprintln!(
+                "airlock daemon: {key} {px} clamps to the card's monitor width {output_width}; the setting keeps its value"
+            );
+            output_width
+        } else {
+            px
+        }
+    })
+}
+
+/// The desktop's two colors for the card the keys do not pin, read
+/// once at open through `read` for the polarity `setting` resolves
+/// (today's rule: `auto` asks the desktop's mode and an unreadable
+/// answer is the dark card) and only when no pair is present: a
+/// `card`/`text` pair pins the card, polarity and all, and never
+/// touches the store. The caller passes the container read as a
+/// closure so it runs only on that path; tests inject their own
+/// answer.
+fn followed_pair(
+    setting: crate::ui::ThemeSetting,
+    system_prefers_dark: Option<bool>,
+    pair: Option<(u32, u32)>,
+    read: impl FnOnce(bool) -> Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    pair.is_none()
+        .then(|| read(crate::ui::Palette::resolve(setting, system_prefers_dark, None).is_dark))
+        .flatten()
+}
+
+/// Whether one open's card is frosted, and the journal's reason
+/// (cosmic-glass, 2026-11-29): one pure rule over the `glass` setting,
+/// the desktop's flag, the pair and the compositor's support.
+///
+/// - `Off` is solid and never consults the flag: "the setting".
+/// - A custom `card`/`text` pair is always solid: "a custom
+///   `card`/`text` pair".
+/// - `Auto` follows the flag, an unreadable one (`None`) being off:
+///   "the desktop". `On` skips the flag.
+/// - The support must be whole, each missing part named in turn: "no
+///   blur protocol", "no corner protocol", "no blur capability".
+///
+/// What is left is frosted: "the desktop's system interface is frosted"
+/// under `Auto`, "forced by `glass`" under `On`.
+fn resolve_glass(
+    glass: crate::ui::GlassSetting,
+    flag: Option<bool>,
+    pair_present: bool,
+    support: wayland::GlassSupport,
+) -> (bool, &'static str) {
+    use crate::ui::GlassSetting;
+    if glass == GlassSetting::Off {
+        return (false, "the setting");
+    }
+    if pair_present {
+        return (false, "a custom `card`/`text` pair");
+    }
+    let on_word = if glass == GlassSetting::On {
+        "forced by `glass`"
+    } else if flag == Some(true) {
+        "the desktop's system interface is frosted"
+    } else {
+        return (false, "the desktop");
+    };
+    if !support.blur {
+        return (false, "no blur protocol");
+    }
+    if !support.corners {
+        return (false, "no corner protocol");
+    }
+    if !support.capability {
+        return (false, "no blur capability");
+    }
+    (true, on_word)
+}
+
+/// The glass decision of one open over its two store reads, each
+/// through a closure so it runs only where it can matter: the flag is
+/// read under `Auto` without a pair, for the resolved card's polarity
+/// (`dark`); the alpha only once [`resolve_glass`] says frosted, a miss
+/// being the desktop's default level ([`crate::theme::FROSTED_ALPHA_DEFAULT`]).
+/// `Some(alpha)` is the byte the card frosts at, `None` the solid
+/// card; the second item is the journal's word. The caller passes the
+/// reads as closures; tests inject their own answer.
+fn glass_decision(
+    glass: crate::ui::GlassSetting,
+    pair_present: bool,
+    dark: bool,
+    support: wayland::GlassSupport,
+    read_flag: impl FnOnce(bool) -> Option<bool>,
+    read_alpha: impl FnOnce(bool) -> Option<u8>,
+) -> (Option<u8>, &'static str) {
+    let flag = (glass == crate::ui::GlassSetting::Auto && !pair_present)
+        .then(|| read_flag(dark))
+        .flatten();
+    let (frosted, word) = resolve_glass(glass, flag, pair_present, support);
+    let alpha = frosted
+        .then(|| read_alpha(dark))
+        .flatten()
+        .unwrap_or(crate::theme::FROSTED_ALPHA_DEFAULT);
+    (frosted.then_some(alpha), word)
+}
+
 /// The session's card width floor: the `width`/`min-width` pair
 /// resolved against the chosen monitor's logical width, a pixel count
-/// past the output clamped back to it, one diagnostic naming the key;
-/// a percentage is parser-guaranteed 100 at most, and the pair
-/// collapsing to the wider floor. `None` (both `auto`) sizes the card
-/// from content. The floor only ever widens: the builders keep their
-/// own content floors beneath it.
+/// past the output clamped back to it, one diagnostic naming the key,
+/// the pair collapsing to the wider floor, then the structural
+/// [`crate::ui::CARD_FLOOR_W`] folded in and clamped to the output.
+/// The floor only ever widens: the builders keep their own content
+/// widths above it.
 fn card_width_floor(
     width: crate::ui::WidthSetting,
     min_width: crate::ui::WidthSetting,
     output_width: u32,
+) -> u32 {
+    let configured = configured_width("width", width, output_width).max(configured_width(
+        "min-width",
+        min_width,
+        output_width,
+    ));
+    // A configured floor below the structural minimum is a no-op; the
+    // final clamp keeps the card whole on an output narrower than it.
+    configured
+        .unwrap_or(0)
+        .max(crate::ui::CARD_FLOOR_W)
+        .min(output_width)
+}
+
+/// The session's card width ceiling, the floor's mirror: the `max-width`
+/// setting resolved against the chosen monitor's logical width, a pixel
+/// count past the output clamped back to it with the same diagnostic
+/// (`None` for `Auto`). The minimum wins: a ceiling below the effective
+/// floor `card_width_floor` returned is raised to it with one line
+/// naming both, so nothing ever shrinks below what the card must show
+/// (max-width, 2026-11-29).
+fn card_width_ceiling(
+    setting: crate::ui::WidthSetting,
+    floor: u32,
+    output_width: u32,
 ) -> Option<u32> {
-    let resolve = |key: &str, setting: crate::ui::WidthSetting| {
-        crate::ui::resolved_width(setting, output_width).map(|px| {
-            if px > output_width {
-                eprintln!(
-                    "airlock daemon: {key} {px} clamps to the card's monitor width {output_width}; the setting keeps its value"
-                );
-                output_width
-            } else {
-                px
-            }
-        })
-    };
-    resolve("width", width).max(resolve("min-width", min_width))
+    let ceiling = configured_width("max-width", setting, output_width)?;
+    if ceiling < floor {
+        eprintln!(
+            "airlock daemon: `max-width` {ceiling} is below the card's floor {floor}; the floor wins"
+        );
+        Some(floor)
+    } else {
+        Some(ceiling)
+    }
 }
 
 /// The session's text decision, resolved once at open: the zero-fonts
@@ -2549,6 +3224,9 @@ fn resolve_text(
 /// flat one lists every eligible window, and a grouped one paints its
 /// frozen tree cut to the current expansion. Icons are already cached,
 /// so this is a rebuild-and-repaint, never new I/O.
+///
+/// A roll already made is kept while the selection it was made under
+/// still stands ([`kept_roll`]): this is every rebuild but a scroll's.
 fn show_selection(
     session: &mut wayland::Session,
     gesture: &mut Gesture,
@@ -2556,6 +3234,44 @@ fn show_selection(
     snapshot: &Snapshot,
     expanded: &std::collections::HashSet<String>,
     icons: &mut crate::icons::Cache,
+) {
+    show_selection_at(session, gesture, open, snapshot, expanded, icons, None);
+}
+
+/// [`show_selection`] for a scroll that names the window at `start`
+/// (list-scroll revision, 2026-11-30): the card is built on that window
+/// wherever the selection sits, and the selection is not touched.
+fn show_scrolled(
+    session: &mut wayland::Session,
+    gesture: &mut Gesture,
+    open: &mut Option<Switch>,
+    snapshot: &Snapshot,
+    expanded: &std::collections::HashSet<String>,
+    icons: &mut crate::icons::Cache,
+    start: usize,
+) {
+    show_selection_at(
+        session,
+        gesture,
+        open,
+        snapshot,
+        expanded,
+        icons,
+        Some(start),
+    );
+}
+
+/// The one funnel behind [`show_selection`] and [`show_scrolled`]:
+/// `roll` is the window start a scroll names, `None` for every other
+/// rebuild.
+fn show_selection_at(
+    session: &mut wayland::Session,
+    gesture: &mut Gesture,
+    open: &mut Option<Switch>,
+    snapshot: &Snapshot,
+    expanded: &std::collections::HashSet<String>,
+    icons: &mut crate::icons::Cache,
+    roll: Option<usize>,
 ) {
     // The card this session paints: the palette frozen at open. A closed
     // session has nothing to paint: dark is the never-drawn default the
@@ -2598,11 +3314,27 @@ fn show_selection(
     {
         current.visible = grouped_visible(current, snapshot, expanded);
     }
+    // The roll this rebuild keeps (list-scroll revision, 2026-11-30):
+    // the window a scroll just named, else the carried one while the
+    // selection it was made under still stands.
+    let anchor = open.as_ref().and_then(selection_anchor);
+    let scroll = kept_roll(
+        open.as_ref().and_then(|current| current.scrolled),
+        anchor,
+        roll,
+    );
     let model = open.as_mut().and_then(|current| {
+        // The window the last rebuild drew: the sticky rule continues
+        // it from `prev`, unless a scroll names another in `scroll`.
+        let prev = current.viewport;
         let windowing = crate::ui::Windowing {
             rows: current.rows,
             width_floor: current.width_floor,
-            prev: current.viewport,
+            width_ceil: current.width_ceil,
+            prev,
+            hint_numbers: current.show_hint_numbers,
+            scrollbar: current.scrollbar,
+            scroll,
         };
         // The frozen decision builds what the frozen decision paints:
         // compose and render share one backend for the session's life.
@@ -2618,6 +3350,7 @@ fn show_selection(
                     &current.query,
                     current.profile,
                     current.width_floor,
+                    current.width_ceil,
                 );
             }
             let matched = filtered.handles().to_vec();
@@ -2656,7 +3389,9 @@ fn show_selection(
                             crate::ui::Banding {
                                 tiles: current.tiles,
                                 width_floor: current.width_floor,
-                                prev: current.viewport,
+                                width_ceil: current.width_ceil,
+                                prev,
+                                hint_numbers: current.show_hint_numbers,
                             },
                             crate::ui::text_backend(&text, session.text_system()),
                         )
@@ -2704,7 +3439,9 @@ fn show_selection(
                 crate::ui::Banding {
                     tiles: current.tiles,
                     width_floor: current.width_floor,
-                    prev: current.viewport,
+                    width_ceil: current.width_ceil,
+                    prev,
+                    hint_numbers: current.show_hint_numbers,
                 },
                 crate::ui::text_backend(&text, session.text_system()),
             );
@@ -2751,7 +3488,9 @@ fn show_selection(
                             crate::ui::Banding {
                                 tiles: current.tiles,
                                 width_floor: current.width_floor,
-                                prev: current.viewport,
+                                width_ceil: current.width_ceil,
+                                prev,
+                                hint_numbers: current.show_hint_numbers,
                             },
                             crate::ui::text_backend(&text, session.text_system()),
                         )
@@ -2780,6 +3519,14 @@ fn show_selection(
             // continues the sticky rule for free.
             if let Some(session) = open.as_mut() {
                 session.viewport = Some(model.viewport);
+                // The roll this rebuild kept goes with it, at the start
+                // the model drew (a start past the last window has been
+                // clamped there) and anchored to the selection it stands
+                // under.
+                session.scrolled = anchor.zip(scroll).map(|(anchor, _)| Scrolled {
+                    start: model.viewport.start,
+                    anchor,
+                });
             }
             // The × reveal (`close-window`): the pointer's presence
             // paints the close glyph on the hovered row: the pair the
@@ -2823,7 +3570,14 @@ fn show_selection(
                 || crate::text::TextDecision::Bitmap,
                 |session| session.text.clone(),
             );
-            session.overlay_show(model, palette, text, mode, scale)
+            session.overlay_show(
+                model,
+                palette,
+                text,
+                mode,
+                scale,
+                open_session.is_some_and(|session| session.frosted),
+            )
         }
         None => {
             session.overlay_hide("nothing eligible");
@@ -5453,6 +6207,11 @@ mod tests {
             columns: crate::ui::ColumnsSetting::Auto,
             tiles: TILES,
             width_floor: None,
+            width_ceil: None,
+            show_hint_numbers: true,
+            scrollbar: true,
+            glass: crate::ui::GlassSetting::Auto,
+            frosted: false,
             scale: crate::wayland::RENDER_SCALE_FLOOR,
             display: None,
             tree: None,
@@ -5465,6 +6224,7 @@ mod tests {
             profile: StyleProfile::default(),
             text: crate::text::TextDecision::Bitmap,
             viewport: None,
+            scrolled: None,
         };
         assert_eq!(commit_target(&confined, &snap), None);
     }
@@ -5631,24 +6391,11 @@ mod tests {
             visible: vec![WorkspaceId(1)],
         };
         let not_isolated = crate::settings::Settings {
-            theme: crate::ui::ThemeSetting::Auto,
-            rows: DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: crate::ui::LayoutSetting::Vertical,
-            columns: crate::ui::ColumnsSetting::Auto,
-            width: crate::ui::WidthSetting::Auto,
-            min_width: crate::ui::WidthSetting::Auto,
-            pair: None,
-            selection: crate::ui::SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: crate::ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![crate::settings::WorkspaceRule {
                 reference: crate::settings::WorkspaceRef::Name("browse".to_owned()),
                 isolated: false,
             }],
+            ..crate::settings::Settings::default()
         };
         assert_eq!(resolve_scope(&snap, &not_isolated, None).scope, Scope::All);
         // No settings, no rule, or an unknown workspace: v1 default.
@@ -6284,6 +7031,31 @@ mod tests {
         assert!(live.settings.grouping, "a non-bool grouping must not apply");
     }
 
+    #[test]
+    fn refresh_adopts_a_show_hint_numbers_change() {
+        // Live apply, the show_hint_numbers twin: editing the key takes
+        // effect on the refresh a next invocation performs: no daemon
+        // restart. A non-bool edit keeps the last-good value, like every
+        // setting.
+        let dir = TempDir::new("hint-numbers-edit");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, b"show_hint_numbers = false\n").expect("write");
+        let mut live = live_at(path.clone());
+        live.refresh();
+        assert!(!live.settings.show_hint_numbers);
+
+        std::fs::write(&path, b"show_hint_numbers = true\n").expect("rewrite");
+        live.refresh();
+        assert!(live.settings.show_hint_numbers);
+
+        std::fs::write(&path, b"show_hint_numbers = \"yes\"\n").expect("rewrite bad");
+        live.refresh();
+        assert!(
+            live.settings.show_hint_numbers,
+            "a non-bool show_hint_numbers must not apply"
+        );
+    }
+
     /// The palette twin of the frozen-scope seam: the card is resolved
     /// once at session open and frozen for the session's life: a theme
     /// edit landing mid-gesture (here: the palette the next invocation
@@ -6369,6 +7141,160 @@ mod tests {
             open.as_ref().expect("fresh session opened").palette,
             crate::ui::Palette::light()
         );
+    }
+
+    /// The followed pair's read, hermetic: `read` stands in for the
+    /// container read and records the polarity it was asked for.
+    #[test]
+    fn the_followed_pair_is_read_for_the_polarity_the_theme_resolves() {
+        let seen = std::cell::Cell::new(None);
+        let read = |dark: bool| {
+            seen.set(Some(dark));
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        };
+        let followed = Some((0x2B_2E_34, 0xC8_D5_E8));
+        // `auto` asks the desktop's mode; an unreadable answer is the
+        // dark card, today's rule.
+        assert_eq!(
+            followed_pair(crate::ui::ThemeSetting::Auto, Some(false), None, read),
+            followed
+        );
+        assert_eq!(seen.get(), Some(false), "auto reads the light container");
+        assert_eq!(
+            followed_pair(crate::ui::ThemeSetting::Auto, None, None, read),
+            followed
+        );
+        assert_eq!(seen.get(), Some(true), "an unreadable mode reads dark");
+        // `dark` and `light` name their polarity whatever the mode says.
+        assert_eq!(
+            followed_pair(crate::ui::ThemeSetting::Dark, Some(false), None, read),
+            followed
+        );
+        assert_eq!(seen.get(), Some(true), "a pinned dark theme reads dark");
+        assert_eq!(
+            followed_pair(crate::ui::ThemeSetting::Light, Some(true), None, read),
+            followed
+        );
+        assert_eq!(seen.get(), Some(false), "a pinned light theme reads light");
+        // A miss passes straight through: the caller's fallback.
+        assert_eq!(
+            followed_pair(crate::ui::ThemeSetting::Dark, None, None, |_| None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_present_pair_performs_no_read() {
+        // The user's pair pins the card, polarity and all: the store is
+        // never asked, under every theme value.
+        let seen = std::cell::Cell::new(None);
+        let read = |dark: bool| {
+            seen.set(Some(dark));
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        };
+        for setting in [
+            crate::ui::ThemeSetting::Auto,
+            crate::ui::ThemeSetting::Dark,
+            crate::ui::ThemeSetting::Light,
+        ] {
+            assert_eq!(
+                followed_pair(setting, Some(true), Some((0x2A_1E_30, 0xE8_E6_E0)), read),
+                None
+            );
+        }
+        assert_eq!(seen.get(), None, "the reader never ran");
+    }
+
+    /// The followed pair's freeze: the desktop's colors are read once
+    /// at open and baked into the palette the session freezes, so a
+    /// theme edit landing mid-gesture (here: the pair the next press
+    /// would read) repaints nothing until the session closes.
+    #[test]
+    fn an_open_session_keeps_its_frozen_followed_palette_across_a_theme_edit() {
+        let snap = snapshot(
+            vec![
+                toplevel(1, &[1], State::ACTIVATED, 30),
+                toplevel(2, &[1], State::default(), 20),
+            ],
+            Some(1),
+        );
+        let (first, _) = crate::ui::followed_palette(
+            crate::ui::ThemeSetting::Dark,
+            None,
+            None,
+            Some((0x2B_2E_34, 0xC8_D5_E8)),
+        );
+        let (later, _) = crate::ui::followed_palette(
+            crate::ui::ThemeSetting::Light,
+            None,
+            None,
+            Some((0xD7_D7_D7, 0x06_06_06)),
+        );
+        let mut open = None;
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            first,
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        assert_eq!(open.as_ref().expect("session opened").palette, first);
+
+        // The desktop flips to light between presses; the open session
+        // still paints the card it was opened with.
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            later,
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        assert_eq!(
+            open.as_ref().expect("session still open").palette,
+            first,
+            "a mid-gesture theme edit must not repaint the open session"
+        );
+
+        // The next press after the session ends starts fresh.
+        open = None;
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            later,
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        assert_eq!(open.as_ref().expect("fresh session opened").palette, later);
     }
 
     /// The rows twin of the frozen-palette seam: the budget is resolved
@@ -7224,6 +8150,142 @@ mod tests {
         );
     }
 
+    /// Primes a grouped session's pointer map (`visible` + the window
+    /// the card shows) so `tree_row_at` resolves card rows the way the
+    /// live overlay does. `start` is the window's first slot; the
+    /// content fills to the list's end.
+    fn prime_caret(
+        open: &mut Option<Switch>,
+        snap: &Snapshot,
+        expanded: &HashSet<String>,
+        start: usize,
+    ) {
+        let session = open.as_mut().expect("open");
+        session.visible = grouped_visible(session, snap, expanded);
+        let len = session.visible.len();
+        let top = start > 0;
+        session.viewport = Some(crate::ui::Viewport {
+            start,
+            content: len.saturating_sub(start + top as usize),
+            top,
+            bottom: false,
+        });
+    }
+
+    #[test]
+    fn a_caret_press_toggles_the_group_with_the_entry_selected() {
+        // Disclosure (2026-11-30): the pointer's caret is the toggle
+        // →/← share, but the entry keeps the selection (the pointer
+        // stands on the caret, not on a row it walked into), and a
+        // second press collapses it.
+        let snap = grouped_two_apps();
+        let (mut open, mut expanded) = grouped_session(&snap);
+        prime_caret(&mut open, &snap, &expanded, 0);
+        // Card row 0 is a's entry; b's entry is row 1.
+        let plan = disclosure_for(open.as_ref().expect("open"), &snap, &expanded, 0)
+            .expect("a parent carries a caret");
+        assert_eq!(plan.index, 0);
+        assert_eq!(plan.app, "app.a");
+        assert!(plan.expand);
+        assert_eq!(plan.roll, None, "the card fits; nothing rolls");
+        expanded.insert(plan.app);
+        open.as_mut().expect("open").tree_sel = plan.index;
+        assert!(expanded.contains("app.a"), "the caret expands the group");
+        assert_eq!(
+            open.as_ref().expect("open").tree_sel,
+            0,
+            "the entry holds the selection"
+        );
+        // The next press on the same entry collapses it, selection
+        // holding.
+        prime_caret(&mut open, &snap, &expanded, 0);
+        let plan = disclosure_for(open.as_ref().expect("open"), &snap, &expanded, 0)
+            .expect("the expanded entry still carries a caret");
+        assert!(!plan.expand);
+        assert_eq!(plan.app, "app.a");
+        assert_eq!(plan.index, 0);
+    }
+
+    #[test]
+    fn a_caret_press_on_a_leaf_or_child_is_inert() {
+        // The W3C end-node rule, pointer-side: only a parent row has a
+        // caret, and the card row is exact where handles collide (an
+        // entry and its front child share one).
+        let snap = grouped_lone_parent();
+        let (mut open, mut expanded) = grouped_session(&snap);
+        prime_caret(&mut open, &snap, &expanded, 0);
+        // Collapsed rows: [P-a, L-c]; row 1 is the leaf.
+        assert!(
+            disclosure_for(open.as_ref().expect("open"), &snap, &expanded, 1).is_none(),
+            "a leaf carries no caret"
+        );
+        // Expanded rows: [P-a, C-a1, C-a2, L-c]; row 1 is a child.
+        expanded.insert("app.a".to_string());
+        prime_caret(&mut open, &snap, &expanded, 0);
+        assert!(
+            disclosure_for(open.as_ref().expect("open"), &snap, &expanded, 1).is_none(),
+            "a child carries no caret"
+        );
+        // A flat session has no tree, so no caret at all.
+        let (mut flat, flat_expanded) = flat_session(&snap);
+        prime_caret(&mut flat, &snap, &flat_expanded, 0);
+        assert!(
+            disclosure_for(flat.as_ref().expect("open"), &snap, &flat_expanded, 0).is_none(),
+            "a flat card carries no caret"
+        );
+    }
+
+    /// Nine single-window apps, then a three-window app at the MRU
+    /// tail: the long tail whose entry sits at the bottom of a small
+    /// window, the shape a disclosure expand must roll to reveal.
+    fn grouped_tail() -> Snapshot {
+        let mut windows = Vec::new();
+        for handle in 1..=9 {
+            windows.push(app_toplevel(
+                handle,
+                &format!("app.n{handle}"),
+                &[1],
+                State::default(),
+                100 - handle,
+            ));
+        }
+        for (handle, last) in [(10u64, 8u64), (11, 7), (12, 6)] {
+            windows.push(app_toplevel(handle, "app.z", &[1], State::default(), last));
+        }
+        snapshot(windows, Some(1))
+    }
+
+    #[test]
+    fn a_caret_press_rolls_the_card_to_reveal_the_first_child() {
+        // Disclosure (2026-11-30): expanding keeps the entry selected,
+        // so a tail group would open below the fold. The press names
+        // the smallest window that shows the first child and keeps the
+        // entry on a content row.
+        let snap = grouped_tail();
+        let (mut open, expanded) = grouped_session(&snap);
+        let session = open.as_mut().expect("open");
+        session.rows = 4;
+        prime_caret(&mut open, &snap, &expanded, 4);
+        let session = open.as_ref().expect("open");
+        assert_eq!(session.visible.len(), 10, "nine leaves plus z's entry");
+        assert_eq!(session.visible[9], 9, "z's entry is the tail");
+        // The window is [4..10): one top `…`, five content rows: the
+        // entry is card row 5.
+        let plan = disclosure_for(session, &snap, &expanded, 5).expect("z's entry carries a caret");
+        assert!(plan.expand);
+        let roll = plan.roll.expect("the child was below the fold");
+        let viewport = crate::ui::scrolled_window(13, 4, roll);
+        let first = viewport.start + viewport.top as usize;
+        assert!(
+            (first..first + viewport.content).contains(&9),
+            "the entry stays on a content row"
+        );
+        assert!(
+            (first..first + viewport.content).contains(&10),
+            "the first child shows"
+        );
+    }
+
     /// Like [`app_toplevel`], with the title under test's choosing.
     fn titled(handle: u64, title: &str, app: &str, last: u64) -> Toplevel {
         Toplevel {
@@ -7409,7 +8471,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(2)
+            &[Handle(2)]
         ));
         assert_eq!(
             open.as_ref().expect("open").selected_handle(),
@@ -7420,7 +8482,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(3)
+            &[Handle(3)]
         ));
         assert_eq!(
             open.as_ref().expect("open").selected_handle(),
@@ -7436,7 +8498,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(1)
+            &[Handle(1)]
         ));
     }
 
@@ -7454,13 +8516,173 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(1)
+            &[Handle(1)]
         ));
         assert_eq!(
             open.as_ref().expect("open").selected_handle(),
             Some(Handle(3)),
             "lands on b's entry — a's own child a2 is not next in sequence"
         );
+    }
+
+    /// Three windows of one app beside a single-window app: MRU a1,
+    /// a2, a3, b1. Tree: [P-a1, C-a1, C-a2, C-a3, L-b1].
+    fn grouped_three_windows() -> Snapshot {
+        snapshot(
+            vec![
+                app_toplevel(1, "app.a", &[1], State::ACTIVATED, 40),
+                app_toplevel(2, "app.a", &[1], State::default(), 30),
+                app_toplevel(3, "app.a", &[1], State::default(), 20),
+                app_toplevel(4, "app.b", &[1], State::default(), 10),
+            ],
+            Some(1),
+        )
+    }
+
+    #[test]
+    fn an_app_row_closes_every_live_window_in_mru_order() {
+        // The app row's × (group-close): its doomed set is the app's
+        // liveness-filtered children in frozen MRU order, the same
+        // reading order the strip's runs apply.
+        let snap = grouped_three_windows();
+        let (open, _) = grouped_session(&snap);
+        let session = open.as_ref().expect("open");
+        let tree = session.tree.as_ref().expect("tree");
+        assert_eq!(
+            doomed_handles(
+                tree,
+                &snap,
+                &session.domain,
+                session.listing,
+                Handle(1),
+                true
+            ),
+            vec![Handle(1), Handle(2), Handle(3)]
+        );
+    }
+
+    #[test]
+    fn an_app_row_leaves_out_parked_and_off_listing_windows() {
+        // The doomed set is re-validated against live state at the
+        // press: a parked window the minimized listing admits, and a
+        // window off the narrowed workspace domain, are not closed by
+        // the app row's ×.
+        let snap = snapshot(
+            vec![
+                app_toplevel(1, "app.a", &[1], State::ACTIVATED, 40),
+                app_toplevel(2, "app.a", &[2], State::default(), 30),
+                app_toplevel(3, "app.a", &[1], State::MINIMIZED, 20),
+            ],
+            Some(1),
+        );
+        let tree = switcher::Grouping::new(
+            &snap.toplevels,
+            &snap.workspaces,
+            &snap.visible,
+            Listing {
+                scope: Scope::All,
+                minimized: true,
+                display: None,
+            },
+        );
+        assert_eq!(tree.rows().len(), 4, "the parent and all three windows");
+        assert_eq!(
+            doomed_handles(
+                &tree,
+                &snap,
+                &snap.visible,
+                Scope::CurrentWorkspace,
+                Handle(1),
+                true
+            ),
+            vec![Handle(1)],
+            "the parked and the off-workspace windows are left open"
+        );
+    }
+
+    #[test]
+    fn a_one_window_press_gives_the_one_handle() {
+        // A window row's press (a leaf, a child, anything the app
+        // lookup does not resolve) closes that one window: the app
+        // flag alone picks the set.
+        let snap = grouped_two_apps();
+        let (open, _) = grouped_session(&snap);
+        let session = open.as_ref().expect("open");
+        let tree = session.tree.as_ref().expect("tree");
+        let one = |handle: Handle, app: bool| {
+            doomed_handles(tree, &snap, &session.domain, session.listing, handle, app)
+        };
+        assert_eq!(one(Handle(2), false), vec![Handle(2)], "a child row");
+        assert_eq!(
+            one(Handle(99), false),
+            vec![Handle(99)],
+            "an unknown handle"
+        );
+
+        let snap = grouped_lone_parent();
+        let (open, _) = grouped_session(&snap);
+        let session = open.as_ref().expect("open");
+        let tree = session.tree.as_ref().expect("tree");
+        assert_eq!(
+            doomed_handles(
+                tree,
+                &snap,
+                &session.domain,
+                session.listing,
+                Handle(3),
+                true
+            ),
+            vec![Handle(3)],
+            "a leaf, flagged app: no parent row resolves"
+        );
+        assert_eq!(
+            doomed_handles(
+                tree,
+                &snap,
+                &session.domain,
+                session.listing,
+                Handle(99),
+                true
+            ),
+            vec![Handle(99)],
+            "an app flag that resolves no parent row"
+        );
+    }
+
+    #[test]
+    fn closing_an_app_row_advances_past_the_whole_group() {
+        // The selection on the app row moves to the walk's next live
+        // row past the whole group, never onto a doomed child.
+        let snap = grouped_three_windows();
+        let (mut open, expanded) = grouped_session(&snap);
+        open.as_mut().expect("open").tree_sel = 0;
+        assert!(prepare_close(
+            open.as_mut().expect("open"),
+            &snap,
+            &expanded,
+            &[Handle(1), Handle(2), Handle(3)]
+        ));
+        let session = open.as_ref().expect("open");
+        assert_eq!(session.selected_handle(), Some(Handle(4)));
+        assert_eq!(session.tree_sel, 4, "b's leaf row, past a's children");
+    }
+
+    #[test]
+    fn a_group_close_leaves_a_selection_elsewhere_alone() {
+        // The pointer path's rule holds for a set: a close that does
+        // not sit under the selection moves nothing.
+        let snap = grouped_three_windows();
+        let (mut open, expanded) = grouped_session(&snap);
+        open.as_mut().expect("open").tree_sel = 4;
+        assert!(prepare_close(
+            open.as_mut().expect("open"),
+            &snap,
+            &expanded,
+            &[Handle(1), Handle(2), Handle(3)]
+        ));
+        let session = open.as_ref().expect("open");
+        assert_eq!(session.selected_handle(), Some(Handle(4)));
+        assert_eq!(session.tree_sel, 4);
     }
 
     #[test]
@@ -7533,7 +8755,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(1)
+            &[Handle(1)]
         ));
         assert_eq!(
             open.as_ref().expect("open").selected_handle(),
@@ -7561,7 +8783,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(1)
+            &[Handle(1)]
         ));
         assert_eq!(
             open.as_ref().expect("open").selected_handle(),
@@ -7585,7 +8807,7 @@ mod tests {
             open.as_mut().expect("open"),
             &snap,
             &expanded,
-            Handle(2)
+            &[Handle(2)]
         ));
         assert_eq!(
             open.as_ref().expect("open").hovered,
@@ -8798,13 +10020,37 @@ mod tests {
         let (mut open, expanded) = combined_session(&snap);
         let session = open.as_mut().expect("open");
         session.tree_sel = 1; // a's front child, the run open
-        assert!(prepare_close(session, &snap, &expanded, Handle(1)));
+        assert!(prepare_close(session, &snap, &expanded, &[Handle(1)]));
         assert_eq!(session.tree_sel, 2, "the run's own next: a's second window");
         // Closing a's second window instead advances onto b's tile.
         let session = open.as_mut().expect("open");
         session.tree_sel = 2; // a's second child
-        assert!(prepare_close(session, &snap, &expanded, Handle(2)));
+        assert!(prepare_close(session, &snap, &expanded, &[Handle(2)]));
         assert_eq!(session.tree_sel, 3, "b's tile, the sequence's next");
+    }
+
+    #[test]
+    fn the_strip_app_tile_closes_the_apps_live_windows() {
+        // `group-close` on the strip: an app tile's × dooms every live
+        // window of the app (the same derivation the tall tree uses),
+        // and the selection on the tile advances past the whole group
+        // to the next live tile. A window tile's × still dooms one.
+        let snap = grouped_two_apps();
+        let (mut open, expanded) = combined_session(&snap);
+        let session = open.as_mut().expect("open");
+        let doomed = doomed_handles(
+            session.tree.as_ref().expect("tree"),
+            &snap,
+            &session.domain,
+            session.listing,
+            Handle(1),
+            true,
+        );
+        assert_eq!(doomed, vec![Handle(1), Handle(2)], "a's two windows");
+        session.tree_sel = 0; // a's app tile
+        assert!(prepare_close(session, &snap, &expanded, &doomed));
+        assert_eq!(session.tree_sel, 3, "b's app tile, past a's windows");
+        assert_eq!(session.selected_handle(), Some(Handle(3)));
     }
 
     #[test]
@@ -9142,41 +10388,108 @@ mod tests {
     }
 
     #[test]
-    fn card_width_floor_resolves_the_pair_and_caps_at_the_output() {
-        use crate::ui::WidthSetting;
-        // Both auto: the content-sized card, no floor at all.
+    fn card_width_floor_resolves_the_pair_caps_at_the_output_and_holds_the_card_floor() {
+        use crate::ui::{CARD_FLOOR_W, WidthSetting};
+        // Both auto: the structural floor, not content sizing.
         assert_eq!(
             card_width_floor(WidthSetting::Auto, WidthSetting::Auto, 1920),
-            None
+            CARD_FLOOR_W
+        );
+        // A configured floor below the structural one is a no-op.
+        assert_eq!(
+            card_width_floor(
+                WidthSetting::Px(CARD_FLOOR_W - 100),
+                WidthSetting::Auto,
+                1920
+            ),
+            CARD_FLOOR_W
         );
         // A percentage is the output's share; a pixel count is verbatim.
         assert_eq!(
             card_width_floor(WidthSetting::Percent(100), WidthSetting::Auto, 1920),
-            Some(1920)
+            1920
         );
         assert_eq!(
             card_width_floor(WidthSetting::Auto, WidthSetting::Px(640), 1920),
-            Some(640)
+            640
         );
         // The pair collapses to the wider floor, whichever key carries it.
         assert_eq!(
             card_width_floor(WidthSetting::Percent(50), WidthSetting::Px(800), 1920),
-            Some(960)
+            960
         );
         assert_eq!(
             card_width_floor(WidthSetting::Px(800), WidthSetting::Percent(50), 1920),
-            Some(960)
+            960
         );
         // A pixel count past the output rides back down to it.
         assert_eq!(
             card_width_floor(WidthSetting::Px(9999), WidthSetting::Auto, 1366),
-            Some(1366)
+            1366
         );
         // A percentage is parser-guaranteed 100 at most, so never capped.
         assert_eq!(
             card_width_floor(WidthSetting::Percent(100), WidthSetting::Percent(100), 1366),
-            Some(1366)
+            1366
         );
+        // An output narrower than the structural floor keeps the card whole.
+        assert_eq!(
+            card_width_floor(WidthSetting::Auto, WidthSetting::Auto, 400),
+            400
+        );
+    }
+
+    #[test]
+    fn card_width_ceiling_is_the_floors_mirror() {
+        use crate::ui::{CARD_FLOOR_W, WidthSetting};
+        // Auto adds no ceiling.
+        assert_eq!(
+            card_width_ceiling(WidthSetting::Auto, CARD_FLOOR_W, 1920),
+            None
+        );
+        // A pixel count under the output is verbatim.
+        assert_eq!(
+            card_width_ceiling(WidthSetting::Px(640), CARD_FLOOR_W, 1920),
+            Some(640)
+        );
+        // A pixel count past the output rides back down to it.
+        assert_eq!(
+            card_width_ceiling(WidthSetting::Px(4000), CARD_FLOOR_W, 1920),
+            Some(1920)
+        );
+        // A ceiling below the effective floor is raised to it: the
+        // minimum wins, keeping the card legible.
+        assert_eq!(
+            card_width_ceiling(WidthSetting::Px(400), CARD_FLOOR_W, 1920),
+            Some(CARD_FLOOR_W)
+        );
+        // A percentage is the output's share.
+        assert_eq!(
+            card_width_ceiling(WidthSetting::Percent(50), CARD_FLOOR_W, 1920),
+            Some(960)
+        );
+    }
+
+    #[test]
+    fn the_width_ceiling_freezes_across_down_and_up() {
+        // The freeze seam beside the width floor twin: a fresh session
+        // starts unset and the serve loop writes the resolved ceiling
+        // onto it at open; it rides the session's life, ↓ and ↑ reflow
+        // the strip inside the same ceiling rather than re-deriving it.
+        let snap = combined_three_apps();
+        let (mut open, _expanded) = combined_session(&snap);
+        assert_eq!(
+            open.as_ref().expect("open").width_ceil,
+            None,
+            "a fresh session starts unset, like the floor"
+        );
+        open.as_mut().expect("open").width_ceil = Some(600);
+        let session = open.as_mut().expect("open");
+        session.tree_sel = 3; // b's parent tile
+        assert!(enter_band(session, &snap), "↓ opens the run");
+        assert_eq!(session.width_ceil, Some(600), "the ceiling survives ↓");
+        assert!(exit_band(session), "↑ closes the run");
+        assert_eq!(session.width_ceil, Some(600), "the ceiling survives ↑");
     }
 
     #[test]
@@ -9194,5 +10507,978 @@ mod tests {
         assert_eq!(session.width_floor, Some(900), "the floor survives ↓");
         assert!(exit_band(session), "↑ closes the run");
         assert_eq!(session.width_floor, Some(900), "the floor survives ↑");
+    }
+
+    #[test]
+    fn the_hint_numbers_freeze_across_down_and_up() {
+        // The freeze seam beside the width floor twin: the serve loop
+        // writes the setting the open read onto the freshly opened
+        // session and it rides the session's life: ↓ and ↑ reflow the
+        // strip without ever re-reading the setting.
+        let snap = combined_three_apps();
+        let (mut open, _expanded) = combined_session(&snap);
+        open.as_mut().expect("open").show_hint_numbers = false;
+        let session = open.as_mut().expect("open");
+        session.tree_sel = 3; // b's parent tile
+        assert!(enter_band(session, &snap), "↓ opens the run");
+        assert!(!session.show_hint_numbers, "hidden survives ↓");
+        assert!(exit_band(session), "↑ closes the run");
+        assert!(!session.show_hint_numbers, "hidden survives ↑");
+    }
+
+    #[test]
+    fn the_scrollbar_flag_freezes_across_steps() {
+        // The freeze seam beside the hint-numbers twin: a session is
+        // built with the placeholder and the serve loop writes the
+        // setting the open read onto it; every later step replays that
+        // value instead of re-reading the config.
+        let snap = snapshot(
+            (1..=20)
+                .map(|handle| toplevel(handle, &[1], State::default(), 21 - handle))
+                .collect(),
+            Some(1),
+        );
+        let (mut open, mut expanded) = flat_session(&snap);
+        assert!(
+            open.as_ref().expect("open").scrollbar,
+            "a fresh session opens with the placeholder"
+        );
+        open.as_mut().expect("open").scrollbar = false;
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut expanded,
+        );
+        assert!(
+            !open.as_ref().expect("open").scrollbar,
+            "the flag survives a step"
+        );
+    }
+
+    #[test]
+    fn the_glass_setting_freezes_across_steps() {
+        // The freeze seam beside the scrollbar twin: a session is built
+        // with the placeholder and the serve loop writes the setting the
+        // open read onto it; every later step replays that value instead
+        // of re-reading the config.
+        let snap = snapshot(
+            (1..=20)
+                .map(|handle| toplevel(handle, &[1], State::default(), 21 - handle))
+                .collect(),
+            Some(1),
+        );
+        let (mut open, mut expanded) = flat_session(&snap);
+        assert_eq!(
+            open.as_ref().expect("open").glass,
+            crate::ui::GlassSetting::Auto,
+            "a fresh session opens with the placeholder"
+        );
+        open.as_mut().expect("open").glass = crate::ui::GlassSetting::Off;
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut expanded,
+        );
+        assert_eq!(
+            open.as_ref().expect("open").glass,
+            crate::ui::GlassSetting::Off,
+            "the setting survives a step"
+        );
+    }
+
+    #[test]
+    fn the_glass_decision_freezes_across_steps() {
+        // The freeze seam beside the setting's twin: the serve loop
+        // writes the open's decision onto the fresh session and every
+        // later step replays it, so the overlay is told "frosted" or
+        // "solid" by the frozen session and never by a new read.
+        let snap = snapshot(
+            (1..=20)
+                .map(|handle| toplevel(handle, &[1], State::default(), 21 - handle))
+                .collect(),
+            Some(1),
+        );
+        let (mut open, mut expanded) = flat_session(&snap);
+        assert!(
+            !open.as_ref().expect("open").frosted,
+            "a fresh session opens with the placeholder"
+        );
+        open.as_mut().expect("open").frosted = true;
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut expanded,
+        );
+        assert!(
+            open.as_ref().expect("open").frosted,
+            "the decision survives a step"
+        );
+    }
+
+    // --- the glass decision (cosmic-glass G3) -----------------------------
+
+    /// Every part of the compositor's glass support.
+    fn full_glass_support() -> wayland::GlassSupport {
+        wayland::GlassSupport {
+            blur: true,
+            corners: true,
+            capability: true,
+        }
+    }
+
+    /// The words the journal prints for a solid card, one per reason.
+    const GLASS_OFF_WORDS: [&str; 6] = [
+        "the setting",
+        "the desktop",
+        "a custom `card`/`text` pair",
+        "no blur protocol",
+        "no corner protocol",
+        "no blur capability",
+    ];
+
+    /// The two words the journal prints for a frosted card.
+    const GLASS_ON_WORDS: [&str; 2] = [
+        "the desktop's system interface is frosted",
+        "forced by `glass`",
+    ];
+
+    /// `glass_decision` over recording reads: `flags` and `alphas`
+    /// remember the polarity each read was asked for, `None` when it
+    /// never ran. `flag` is what the flag read answers.
+    fn decide_glass(
+        glass: crate::ui::GlassSetting,
+        pair_present: bool,
+        dark: bool,
+        support: wayland::GlassSupport,
+        flag: Option<bool>,
+        flags: &std::cell::Cell<Option<bool>>,
+        alphas: &std::cell::Cell<Option<bool>>,
+    ) -> (Option<u8>, &'static str) {
+        glass_decision(
+            glass,
+            pair_present,
+            dark,
+            support,
+            |asked| {
+                flags.set(Some(asked));
+                flag
+            },
+            |asked| {
+                alphas.set(Some(asked));
+                Some(0xF0)
+            },
+        )
+    }
+
+    #[test]
+    fn resolve_glass_follows_the_setting_before_anything_else() {
+        use crate::ui::GlassSetting;
+        let full = full_glass_support();
+        // `off` never consults the flag: a frosted desktop changes
+        // nothing, and an unreadable one is not the reason.
+        for flag in [Some(true), Some(false), None] {
+            assert_eq!(
+                resolve_glass(GlassSetting::Off, flag, false, full),
+                (false, "the setting"),
+                "{flag:?}"
+            );
+        }
+        // `auto` follows the flag; `None` (no readable answer) is off.
+        assert_eq!(
+            resolve_glass(GlassSetting::Auto, Some(true), false, full),
+            (true, "the desktop's system interface is frosted")
+        );
+        assert_eq!(
+            resolve_glass(GlassSetting::Auto, Some(false), false, full),
+            (false, "the desktop")
+        );
+        assert_eq!(
+            resolve_glass(GlassSetting::Auto, None, false, full),
+            (false, "the desktop")
+        );
+        // `on` skips the flag.
+        for flag in [Some(false), None] {
+            assert_eq!(
+                resolve_glass(GlassSetting::On, flag, false, full),
+                (true, "forced by `glass`"),
+                "{flag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_glass_never_frosts_a_custom_pair() {
+        use crate::ui::GlassSetting;
+        // The user's own card is always solid, whatever else is true.
+        for glass in [GlassSetting::Auto, GlassSetting::On] {
+            assert_eq!(
+                resolve_glass(glass, Some(true), true, full_glass_support()),
+                (false, "a custom `card`/`text` pair"),
+                "{glass:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_glass_needs_every_part_of_the_compositor_support() {
+        use crate::ui::GlassSetting;
+        let full = full_glass_support();
+        // Each missing part is named, the others all present.
+        assert_eq!(
+            resolve_glass(
+                GlassSetting::On,
+                None,
+                false,
+                wayland::GlassSupport {
+                    blur: false,
+                    ..full
+                }
+            ),
+            (false, "no blur protocol")
+        );
+        assert_eq!(
+            resolve_glass(
+                GlassSetting::On,
+                None,
+                false,
+                wayland::GlassSupport {
+                    corners: false,
+                    ..full
+                }
+            ),
+            (false, "no corner protocol")
+        );
+        assert_eq!(
+            resolve_glass(
+                GlassSetting::On,
+                None,
+                false,
+                wayland::GlassSupport {
+                    capability: false,
+                    ..full
+                }
+            ),
+            (false, "no blur capability")
+        );
+        // Nothing offered: the first missing part is the word.
+        assert_eq!(
+            resolve_glass(
+                GlassSetting::On,
+                None,
+                false,
+                wayland::GlassSupport::default()
+            ),
+            (false, "no blur protocol")
+        );
+    }
+
+    #[test]
+    fn the_glass_matrix_is_on_only_when_every_condition_holds() {
+        use crate::ui::GlassSetting;
+        let mut frosted = 0;
+        for glass in [GlassSetting::Auto, GlassSetting::On, GlassSetting::Off] {
+            for flag in [Some(true), Some(false), None] {
+                for pair_present in [false, true] {
+                    for blur in [false, true] {
+                        for corners in [false, true] {
+                            for capability in [false, true] {
+                                let support = wayland::GlassSupport {
+                                    blur,
+                                    corners,
+                                    capability,
+                                };
+                                let (on, word) = resolve_glass(glass, flag, pair_present, support);
+                                let follows = match glass {
+                                    GlassSetting::Off => false,
+                                    GlassSetting::On => true,
+                                    GlassSetting::Auto => flag == Some(true),
+                                };
+                                assert_eq!(
+                                    on,
+                                    !pair_present && blur && corners && capability && follows,
+                                    "{glass:?} {flag:?} pair {pair_present} {support:?}"
+                                );
+                                assert!(
+                                    if on {
+                                        GLASS_ON_WORDS.contains(&word)
+                                    } else {
+                                        GLASS_OFF_WORDS.contains(&word)
+                                    },
+                                    "{glass:?} {flag:?} pair {pair_present} {support:?}: {word}"
+                                );
+                                frosted += usize::from(on);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Auto frosts one way (flag true, no pair, all support); `on`
+        // frosts under each of the three flag answers.
+        assert_eq!(frosted, 4);
+    }
+
+    #[test]
+    fn the_glass_reads_run_only_when_they_can_matter() {
+        use crate::ui::GlassSetting;
+        let full = full_glass_support();
+        let flags = std::cell::Cell::new(None);
+        let alphas = std::cell::Cell::new(None);
+
+        // `off` reads neither.
+        assert_eq!(
+            decide_glass(
+                GlassSetting::Off,
+                false,
+                true,
+                full,
+                Some(true),
+                &flags,
+                &alphas
+            ),
+            (None, "the setting")
+        );
+        assert_eq!(
+            (flags.get(), alphas.get()),
+            (None, None),
+            "`off` reads nothing"
+        );
+
+        // A present pair reads neither, under `auto` and under `on`.
+        for glass in [GlassSetting::Auto, GlassSetting::On] {
+            assert_eq!(
+                decide_glass(glass, true, true, full, Some(true), &flags, &alphas),
+                (None, "a custom `card`/`text` pair"),
+                "{glass:?}"
+            );
+            assert_eq!(
+                (flags.get(), alphas.get()),
+                (None, None),
+                "a pair reads nothing under {glass:?}"
+            );
+        }
+
+        // `on` skips the flag and reads the alpha.
+        assert_eq!(
+            decide_glass(
+                GlassSetting::On,
+                false,
+                true,
+                full,
+                Some(false),
+                &flags,
+                &alphas
+            ),
+            (Some(0xF0), "forced by `glass`")
+        );
+        assert_eq!((flags.get(), alphas.get()), (None, Some(true)));
+
+        // `auto` reads the flag; a desktop that is not frosted stops
+        // there, and the alpha is never asked for.
+        let flags = std::cell::Cell::new(None);
+        let alphas = std::cell::Cell::new(None);
+        assert_eq!(
+            decide_glass(
+                GlassSetting::Auto,
+                false,
+                false,
+                full,
+                Some(false),
+                &flags,
+                &alphas
+            ),
+            (None, "the desktop")
+        );
+        assert_eq!((flags.get(), alphas.get()), (Some(false), None));
+
+        // A frosted desktop reads the alpha too, for the same polarity.
+        assert_eq!(
+            decide_glass(
+                GlassSetting::Auto,
+                false,
+                false,
+                full,
+                Some(true),
+                &flags,
+                &alphas
+            ),
+            (Some(0xF0), "the desktop's system interface is frosted")
+        );
+        assert_eq!((flags.get(), alphas.get()), (Some(false), Some(false)));
+
+        // Without the compositor's support the flag is still read (the
+        // setting follows the desktop) but the alpha is not: it cannot
+        // matter on a solid card.
+        let flags = std::cell::Cell::new(None);
+        let alphas = std::cell::Cell::new(None);
+        assert_eq!(
+            decide_glass(
+                GlassSetting::Auto,
+                false,
+                true,
+                wayland::GlassSupport::default(),
+                Some(true),
+                &flags,
+                &alphas
+            ),
+            (None, "no blur protocol")
+        );
+        assert_eq!((flags.get(), alphas.get()), (Some(true), None));
+    }
+
+    #[test]
+    fn a_missed_alpha_read_frosts_at_the_desktops_default() {
+        use crate::ui::GlassSetting;
+        // No store rung answers (or one answered below the floor): the
+        // card frosts at cosmic-theme's own `Medium`, never solid, and
+        // never at an Airlock-chosen level.
+        assert_eq!(
+            glass_decision(
+                GlassSetting::On,
+                false,
+                true,
+                full_glass_support(),
+                |_| None,
+                |_| None
+            ),
+            (
+                Some(crate::theme::FROSTED_ALPHA_DEFAULT),
+                "forced by `glass`"
+            )
+        );
+        assert_eq!(crate::theme::FROSTED_ALPHA_DEFAULT, 0xC2);
+        // A read that answers is the answer, not the default.
+        assert_eq!(
+            glass_decision(
+                GlassSetting::On,
+                false,
+                true,
+                full_glass_support(),
+                |_| None,
+                |_| Some(0xF0)
+            )
+            .0,
+            Some(0xF0)
+        );
+    }
+
+    #[test]
+    fn a_solid_decision_leaves_the_palette_byte_identical() {
+        use crate::ui::GlassSetting;
+        let palette = Palette::custom(0x2B_2E_34, 0xC8_D5_E8)
+            .with_selection(crate::ui::SelectionSetting::Accent, Some(0x63_D0_DF));
+        let (frost, word) = decide_glass(
+            GlassSetting::Off,
+            false,
+            true,
+            full_glass_support(),
+            Some(true),
+            &std::cell::Cell::new(None),
+            &std::cell::Cell::new(None),
+        );
+        assert_eq!((frost, word), (None, "the setting"));
+        assert_eq!(
+            frost.map_or(palette, |alpha| palette.frosted(alpha)),
+            palette
+        );
+    }
+
+    #[test]
+    fn an_open_session_keeps_its_frozen_frosted_palette_across_a_glass_edit() {
+        // The freeze, the followed palette's twin: the frosted card is
+        // resolved once at open and baked into the palette the session
+        // freezes, so a desktop toggle landing mid-gesture (here: the
+        // solid card the next press would paint) changes nothing until
+        // the session closes.
+        let snap = snapshot(
+            vec![
+                toplevel(1, &[1], State::ACTIVATED, 30),
+                toplevel(2, &[1], State::default(), 20),
+            ],
+            Some(1),
+        );
+        let (frost, _) = decide_glass(
+            crate::ui::GlassSetting::Auto,
+            false,
+            true,
+            full_glass_support(),
+            Some(true),
+            &std::cell::Cell::new(None),
+            &std::cell::Cell::new(None),
+        );
+        let frosted = Palette::custom(0x2B_2E_34, 0xC8_D5_E8).frosted(frost.expect("frosted"));
+        let mut open = None;
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            frosted,
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        assert_eq!(open.as_ref().expect("session opened").palette, frosted);
+
+        // The desktop's toggle goes off between presses; the open
+        // session still paints the frosted card it was opened with.
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            Palette::custom(0x2B_2E_34, 0xC8_D5_E8),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut HashSet::new(),
+        );
+        assert_eq!(
+            open.as_ref().expect("session still open").palette,
+            frosted,
+            "a mid-gesture glass edit must not repaint the open session"
+        );
+    }
+
+    /// A flat 20-window list, MRU order handle 1..=20.
+    fn twenty_windows() -> Snapshot {
+        snapshot(
+            (1..=20)
+                .map(|handle| toplevel(handle, &[1], State::default(), 21 - handle))
+                .collect(),
+            Some(1),
+        )
+    }
+
+    #[test]
+    fn the_anchor_is_the_handle_a_flat_session_selects_through() {
+        let snap = twenty_windows();
+        let (open, _) = flat_session(&snap);
+        let session = open.as_ref().expect("open");
+        // The opening press leaves the selection on position 1.
+        assert_eq!(session.ring.selected(), Some(Handle(2)));
+        assert_eq!(selection_anchor(session), Some(Anchor::Handle(Handle(2))));
+    }
+
+    #[test]
+    fn the_anchor_is_the_tree_row_a_grouped_session_selects_through() {
+        // A parent and its front child share a handle, so a grouped
+        // session's anchor is the tree row it selects through.
+        let snap = snapshot(
+            (1..=12)
+                .map(|handle| {
+                    app_toplevel(
+                        handle,
+                        &format!("app.{handle}"),
+                        &[1],
+                        State::default(),
+                        13 - handle,
+                    )
+                })
+                .collect(),
+            Some(1),
+        );
+        let (open, _) = grouped_session(&snap);
+        let session = open.as_ref().expect("open");
+        assert_eq!(session.tree_sel, 1, "the opening press steps to app 2");
+        assert_eq!(selection_anchor(session), Some(Anchor::TreeRow(1)));
+    }
+
+    #[test]
+    fn the_anchor_is_the_query_rings_selection_while_a_query_stands() {
+        let snap = snapshot(
+            (1..=20)
+                .map(|handle| titled(handle, &format!("match {handle}"), "app", 21 - handle))
+                .collect(),
+            Some(1),
+        );
+        let (mut open, _) = flat_session(&snap);
+        assert!(type_into(&mut open, &snap, 'm'));
+        let session = open.as_ref().expect("open");
+        let selected = session
+            .filtered
+            .as_ref()
+            .expect("filtered")
+            .selected()
+            .expect("a match is selected");
+        assert_eq!(selection_anchor(session), Some(Anchor::Handle(selected)));
+    }
+
+    #[test]
+    fn a_kept_roll_is_the_one_just_named_or_the_one_still_anchored() {
+        // Criterion 8: a scroll just named wins over whatever was carried.
+        let carried = Some(Scrolled {
+            start: 4,
+            anchor: Anchor::Handle(Handle(2)),
+        });
+        assert_eq!(
+            kept_roll(carried, Some(Anchor::Handle(Handle(2))), Some(7)),
+            Some(7)
+        );
+        // With none named, the carried roll stands while its selection
+        // does, and drops the moment the selection moves.
+        assert_eq!(
+            kept_roll(carried, Some(Anchor::Handle(Handle(2))), None),
+            Some(4)
+        );
+        assert_eq!(
+            kept_roll(carried, Some(Anchor::Handle(Handle(3))), None),
+            None
+        );
+        // Nothing carried is the sticky rule, and a roll with no
+        // selection to belong to is dropped.
+        assert_eq!(kept_roll(None, Some(Anchor::Handle(Handle(2))), None), None);
+        assert_eq!(
+            kept_roll(None, Some(Anchor::Handle(Handle(2))), Some(7)),
+            Some(7)
+        );
+        assert_eq!(kept_roll(carried, None, Some(7)), None);
+        // A grouped session's roll hangs on its tree row the same way.
+        let grouped = Some(Scrolled {
+            start: 3,
+            anchor: Anchor::TreeRow(4),
+        });
+        assert_eq!(kept_roll(grouped, Some(Anchor::TreeRow(4)), None), Some(3));
+        assert_eq!(kept_roll(grouped, Some(Anchor::TreeRow(5)), None), None);
+    }
+
+    /// The model the daemon's funnel would draw for `session` over
+    /// `snap`, on the roll a rebuild keeps: the scroll input `roll`
+    /// names, else the carried one while its selection still stands.
+    fn rolled_card(
+        session: &mut Switch,
+        snap: &Snapshot,
+        roll: Option<usize>,
+    ) -> Option<OverlayModel> {
+        let anchor = selection_anchor(session);
+        let scroll = kept_roll(session.scrolled, anchor, roll);
+        let kept = session.viewport;
+        let model = crate::ui::overlay_model(
+            snap,
+            &snap.visible,
+            session.selected_handle()?,
+            session.listing,
+            &crate::icons::Cache::with_entries(Vec::new(), Box::new(|_name, _size| None)),
+            2,
+            &Palette::dark(),
+            session.profile,
+            crate::ui::Windowing {
+                rows: session.rows,
+                width_floor: session.width_floor,
+                width_ceil: session.width_ceil,
+                prev: kept,
+                hint_numbers: session.show_hint_numbers,
+                scrollbar: session.scrollbar,
+                scroll,
+            },
+            crate::ui::TextBackend::Bitmap,
+        )?;
+        // The funnel's own bookkeeping: the window it drew is carried
+        // on, and so is the roll it kept, at the start it was drawn at.
+        session.viewport = Some(model.viewport);
+        session.scrolled = scroll.map(|_| Scrolled {
+            start: model.viewport.start,
+            anchor: anchor.expect("a kept roll has a selection"),
+        });
+        Some(model)
+    }
+
+    #[test]
+    fn a_roll_leaves_the_selection_alone_and_ends_when_it_moves() {
+        // Criteria 8 and 9: a roll shows its window with nothing
+        // selected on the card and the session's selection untouched;
+        // the selection moving ends it and the sticky rule brings the
+        // highlight back.
+        let snap = twenty_windows();
+        let (mut open, _) = flat_session(&snap);
+        let session = open.as_mut().expect("open");
+        assert_eq!(session.selected_handle(), Some(Handle(2)));
+
+        let rolled = rolled_card(session, &snap, Some(10)).expect("card");
+        assert_eq!(
+            rolled.viewport,
+            crate::ui::scrolled_window(20, DEFAULT_ROWS, 10)
+        );
+        assert!(
+            rolled.rows.iter().all(|row| !row.selected),
+            "the highlight is off the card"
+        );
+        assert_eq!(session.selected_handle(), Some(Handle(2)));
+        assert_eq!(session.ring.selected(), Some(Handle(2)));
+        assert!(session.shows_window(10));
+        assert!(!session.shows_window(9));
+
+        // The next step moves the selection: the roll is gone and the
+        // window returns to the highlight.
+        assert!(session.ring.select(Handle(5)).is_some());
+        assert!(!session.shows_window(10));
+        let stepped = rolled_card(session, &snap, None).expect("card");
+        assert!(session.scrolled.is_none(), "the roll ended");
+        assert_eq!(
+            stepped.rows.iter().position(|row| row.selected),
+            Some(1),
+            "the highlight is back on the first content row"
+        );
+    }
+
+    #[test]
+    fn a_roll_outlives_a_window_leaving_the_list() {
+        // Criterion 8: the roll is anchored to the selection itself, so
+        // a window leaving elsewhere on the list keeps it, and the start
+        // is re-clamped to the shorter list.
+        let snap = twenty_windows();
+        let (mut open, _) = flat_session(&snap);
+        let session = open.as_mut().expect("open");
+        rolled_card(session, &snap, Some(10)).expect("card");
+        let lean = snapshot(
+            (2..=20)
+                .map(|handle| toplevel(handle, &[1], State::default(), 21 - handle))
+                .collect(),
+            Some(1),
+        );
+        let recomposed = rolled_card(session, &lean, None).expect("card");
+        assert_eq!(
+            recomposed.viewport,
+            crate::ui::scrolled_window(19, DEFAULT_ROWS, 10),
+            "the last window of the shorter list"
+        );
+        assert_eq!(
+            session.scrolled.map(|scrolled| scrolled.start),
+            Some(9),
+            "the carried start follows the clamp"
+        );
+    }
+
+    fn click(rows: isize) -> PointerInput {
+        PointerInput::Roll { rows }
+    }
+
+    fn drag_to(start: usize) -> PointerInput {
+        PointerInput::Scroll { start }
+    }
+
+    fn hover() -> PointerInput {
+        PointerInput::Hover {
+            row: None,
+            handle: None,
+        }
+    }
+
+    /// The window one run of scroll inputs folds into over a card showing
+    /// window 10.
+    fn folded(inputs: &[PointerInput]) -> Option<usize> {
+        let mut fold = PendingRoll::over(Some(10));
+        for input in inputs {
+            assert!(fold.feed(input), "a scroll input folds");
+        }
+        fold.target
+    }
+
+    /// The cuts of one batch as `(the scroll inputs it folds, the input
+    /// that runs after that flush)`.
+    fn cuts(inputs: &[PointerInput]) -> Vec<(Vec<PointerInput>, Option<PointerInput>)> {
+        cut_batch(inputs)
+            .into_iter()
+            .map(|cut| (cut.scroll, cut.then))
+            .collect()
+    }
+
+    #[test]
+    fn a_burst_of_rolls_names_one_window() {
+        // Criterion 11: twenty clicks of one flick count from the window
+        // the card shows and name one window, twenty rows on.
+        let clicks: Vec<PointerInput> = (0..20).map(|_| click(1)).collect();
+        assert_eq!(folded(&clicks), Some(30));
+        // And so does a drag's run of motion events: the last window
+        // under the thumb wins.
+        let drag: Vec<PointerInput> = (3..9).map(drag_to).collect();
+        assert_eq!(folded(&drag), Some(8));
+        // Nothing scrolled names nothing.
+        assert_eq!(folded(&[]), None);
+    }
+
+    #[test]
+    fn rolls_and_scrolls_fold_in_order() {
+        // A click after a drag counts from the drag's window; a drag
+        // after clicks replaces their count.
+        assert_eq!(folded(&[drag_to(4), click(3)]), Some(7));
+        assert_eq!(folded(&[click(3), drag_to(4)]), Some(4));
+        assert_eq!(folded(&[click(3), click(-5)]), Some(8));
+        // A roll past either end stops there.
+        assert_eq!(folded(&[click(-30)]), Some(0));
+        assert_eq!(folded(&[click(30)]), Some(40));
+        // With no window drawn a click names nothing and a drag still
+        // does: a drag needs nothing to count from.
+        let mut fold = PendingRoll::over(None);
+        assert!(fold.feed(&click(5)));
+        assert_eq!(fold.target, None, "no window to roll");
+        assert!(fold.feed(&drag_to(3)));
+        assert_eq!(fold.target, Some(3));
+    }
+
+    #[test]
+    fn a_scroll_run_that_ends_the_batch_is_still_a_cut() {
+        // The drain once flushed only ahead of the next non-scroll input,
+        // so a run of scroll inputs that ended a batch, which is every
+        // wheel click and every drag motion, was folded and then dropped
+        // (2026-11-30). A batch's last run is a cut of its own: what it
+        // folded is applied.
+        assert_eq!(
+            cuts(&[click(1), click(1), drag_to(4)]),
+            vec![(vec![click(1), click(1), drag_to(4)], None)]
+        );
+        assert_eq!(cuts(&[drag_to(2)]), vec![(vec![drag_to(2)], None)]);
+        assert_eq!(cuts(&[]), Vec::new());
+    }
+
+    #[test]
+    fn every_other_input_runs_after_the_fold_ahead_of_it() {
+        // Criterion 11: only scroll inputs fold. A click on the strip, a
+        // hover, a row click, a close, the drag's press or its release is
+        // the input after a cut, so the fold ahead of it is applied first.
+        let others = [
+            PointerInput::Wheel(Direction::Next),
+            hover(),
+            PointerInput::Click { handle: Handle(1) },
+            PointerInput::Close {
+                handle: Handle(1),
+                app: false,
+            },
+            PointerInput::DragStart,
+            PointerInput::DragEnd,
+        ];
+        for other in others {
+            assert_eq!(
+                cuts(&[click(2), other]),
+                vec![(vec![click(2)], Some(other))],
+                "{other:?}"
+            );
+            assert_eq!(
+                cuts(&[other]),
+                vec![(vec![], Some(other))],
+                "{other:?}: nothing folded ahead of it"
+            );
+        }
+        // A drag: its press, its motion folded as one run, its release.
+        assert_eq!(
+            cuts(&[
+                PointerInput::DragStart,
+                drag_to(1),
+                drag_to(2),
+                PointerInput::DragEnd
+            ]),
+            vec![
+                (vec![], Some(PointerInput::DragStart)),
+                (vec![drag_to(1), drag_to(2)], Some(PointerInput::DragEnd)),
+            ]
+        );
+        // Two runs in one batch: the input between them splits them.
+        assert_eq!(
+            cuts(&[click(1), hover(), click(1)]),
+            vec![(vec![click(1)], Some(hover())), (vec![click(1)], None)]
+        );
+    }
+
+    #[test]
+    fn every_input_belongs_to_exactly_one_cut_in_order() {
+        // Over every batch of up to five inputs from a small alphabet:
+        // the cuts replay the batch exactly, nothing is folded after an
+        // input that runs, only a batch's last cut may end the batch, and
+        // then only because something was folded.
+        let alphabet = [
+            click(1),
+            drag_to(2),
+            hover(),
+            PointerInput::DragStart,
+            PointerInput::DragEnd,
+            PointerInput::Wheel(Direction::Previous),
+        ];
+        fn replay(
+            batch: &mut Vec<PointerInput>,
+            alphabet: &[PointerInput],
+            check: &mut dyn FnMut(&[PointerInput]),
+        ) {
+            check(batch);
+            if batch.len() == 5 {
+                return;
+            }
+            for input in alphabet {
+                batch.push(*input);
+                replay(batch, alphabet, check);
+                batch.pop();
+            }
+        }
+        replay(&mut Vec::new(), &alphabet, &mut |batch| {
+            let cuts = cut_batch(batch);
+            let replayed: Vec<PointerInput> = cuts
+                .iter()
+                .flat_map(|cut| cut.scroll.iter().copied().chain(cut.then))
+                .collect();
+            assert_eq!(replayed, batch, "{batch:?}: every input, once, in order");
+            for (index, cut) in cuts.iter().enumerate() {
+                assert!(
+                    !cut.scroll.is_empty() || cut.then.is_some(),
+                    "{batch:?}: cut {index} is empty"
+                );
+                assert!(
+                    cut.then.is_none_or(|input| !input.is_scroll()),
+                    "{batch:?}: cut {index} runs a scroll input after the fold"
+                );
+                let last = index + 1 == cuts.len();
+                assert!(
+                    cut.then.is_some() || (last && !cut.scroll.is_empty()),
+                    "{batch:?}: cut {index} ends the batch with nothing folded"
+                );
+            }
+        });
     }
 }

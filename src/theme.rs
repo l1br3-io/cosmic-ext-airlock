@@ -195,38 +195,77 @@ pub(crate) fn ladder_at<T>(
     (None, missed)
 }
 
-/// The accent `base` from one `Component` file's text, whichever
+/// The accent `base` from one `Component` file's text: the one field
+/// the accent follow reads, through the shared color decode.
+fn parse_accent_base(text: &str) -> Option<u32> {
+    parse_color(text, "base")
+}
+
+/// The `field` color from one store file's text, whichever
 /// serialization it carries: v2 quotes a `#RRGGBBAA` hex string, v1
 /// writes a named f32 tuple. Alpha is parsed then discarded in both:
 /// followed colors are forced opaque, the store's translucency never
-/// reaches the card. Any miss (no `base` field, wrong shape, non-hex,
+/// reaches the card. Any miss (no such field, wrong shape, non-hex,
 /// non-finite) is `None`, never a panic.
-fn parse_accent_base(text: &str) -> Option<u32> {
-    let value = base_field(text)?;
-    if let Some(hex) = value
-        .strip_prefix('"')
-        .and_then(|inner| inner.strip_suffix('"'))
-    {
-        hex_accent(hex)
-    } else {
-        f32_accent(value)
-    }
+fn parse_color(text: &str, field: &str) -> Option<u32> {
+    hex_color(text, field).or_else(|| f32_color(text, field))
 }
 
-/// The `base` field's value text: the remainder of its line after
-/// `base:`, surrounding space and a trailing comma removed. The one
-/// field both serializations share; the other eleven are ignored.
-fn base_field(text: &str) -> Option<&str> {
-    text.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("base:")
-            .map(|rest| rest.trim().trim_end_matches(','))
+/// The `field`'s value text: what follows its colon on the line that
+/// names it no deeper than the file's own struct, surrounding space
+/// and a trailing comma removed. The struct's fields sit at depth 1 (a
+/// bare field line, depth 0, is the store record's way of quoting one
+/// field, and it answers too); a block nested in the struct (a
+/// `Container`'s `component`, which carries its own `base` and `on`)
+/// sits deeper and never answers. A tuple that opens on the naming
+/// line runs through the line that closes it, because the v1 printer
+/// writes one channel per line. `None` when no such line names the
+/// field or when its tuple never closes.
+fn top_level_field<'a>(text: &'a str, field: &str) -> Option<&'a str> {
+    let prefix = format!("{field}:");
+    let mut depth = 0usize;
+    let mut offset = 0usize;
+    let mut start = None;
+    for piece in text.split_inclusive('\n') {
+        let (opens, closes) = parens(piece);
+        if depth <= 1 && start.is_none() {
+            start = piece
+                .trim_start()
+                .strip_prefix(prefix.as_str())
+                .map(|rest| offset.saturating_add(piece.len() - rest.len()));
+        }
+        offset = offset.saturating_add(piece.len());
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+        if let Some(from) = start
+            && depth <= 1
+        {
+            return Some(text.get(from..offset)?.trim().trim_end_matches(','));
+        }
+    }
+    None
+}
+
+/// The `(` and `)` counts of one line outside its double quotes, so a
+/// quoted value can never move the depth.
+fn parens(line: &str) -> (usize, usize) {
+    let mut quoted = false;
+    line.chars().fold((0, 0), |(opens, closes), c| match c {
+        '"' => {
+            quoted = !quoted;
+            (opens, closes)
+        }
+        '(' if !quoted => (opens.saturating_add(1), closes),
+        ')' if !quoted => (opens, closes.saturating_add(1)),
+        _ => (opens, closes),
     })
 }
 
-/// Hex `#RRGGBBAA` (or `#RRGGBB`) to straight `0xRRGGBB`: the alpha
-/// byte parsed then dropped.
-fn hex_accent(hex: &str) -> Option<u32> {
+/// The `field`'s quoted `#RRGGBBAA` (or `#RRGGBB`) value to straight
+/// `0xRRGGBB`: the alpha byte parsed then dropped.
+fn hex_color(text: &str, field: &str) -> Option<u32> {
+    let hex = top_level_field(text, field)?
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
     let digits = hex.strip_prefix('#').unwrap_or(hex);
     match digits.len() {
         6 => u32::from_str_radix(digits, 16).ok(),
@@ -235,25 +274,236 @@ fn hex_accent(hex: &str) -> Option<u32> {
     }
 }
 
-/// The v1 tuple `(red: …, green: …, blue: …, alpha: …)` to straight
-/// `0xRRGGBB`: each channel f32-to-u8, clamped to `0..=1`, rounded to
-/// the nearest of 255, non-finite rejected; `alpha` ignored.
-fn f32_accent(group: &str) -> Option<u32> {
-    let group = group.strip_prefix('(')?;
-    let channel = |name: &str| -> Option<u8> {
-        let rest = group.split_once(&format!("{name}:"))?.1;
-        let end = rest.find([',', ')']).unwrap_or(rest.len());
-        let value = rest[..end].trim().parse::<f32>().ok()?;
-        if !value.is_finite() {
-            return None;
-        }
-        Some((value.clamp(0.0, 1.0) * 255.0).round() as u8)
-    };
+/// The `field`'s v1 tuple `(red: …, green: …, blue: …, alpha: …)` to
+/// straight `0xRRGGBB`: each channel through [`channel`]; `alpha`
+/// ignored.
+fn f32_color(text: &str, field: &str) -> Option<u32> {
+    let group = top_level_field(text, field)?.strip_prefix('(')?;
     Some(
-        (u32::from(channel("red")?)) << 16
-            | (u32::from(channel("green")?)) << 8
-            | u32::from(channel("blue")?),
+        (u32::from(channel(group, "red")?)) << 16
+            | (u32::from(channel(group, "green")?)) << 8
+            | u32::from(channel(group, "blue")?),
     )
+}
+
+/// One named channel of a v1 color tuple: f32-to-u8, clamped to `0..=1`,
+/// rounded to the nearest of 255, non-finite rejected.
+fn channel(group: &str, name: &str) -> Option<u8> {
+    let rest = group.split_once(&format!("{name}:"))?.1;
+    let end = rest.find([',', ')']).unwrap_or(rest.len());
+    let value = rest[..end].trim().parse::<f32>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    Some((value.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+// --- The container colors follow ------------------------------------------
+//
+// The default card's two colors' follow target: the `base` (the fill)
+// and `on` (the text) of the polarity's `background` container, read
+// through the accent's ladder and the shared color decode. A
+// `Container` nests a `component` block with its own `base` and `on`
+// (the widgets' colors, one depth deeper); the read takes the
+// container's top-level pair only. As everywhere here: read-only,
+// never fatal, a miss carries one aggregated diagnostic and the caller
+// paints Airlock's own card.
+
+/// The background container key, in the per-polarity theme store the
+/// accent also reads.
+const CONTAINER_KEY: &str = "background";
+
+/// The COSMIC theme's two window colors for one polarity (`true` =
+/// dark): `background.base` (the fill) and `background.on` (the text)
+/// as straight `0xRRGGBB`, the default card's follow target. Read
+/// through the full version ladder over the per-polarity store, both
+/// serializations decoded, alpha discarded (the solid card owns its
+/// alpha byte). `None` on any miss (never a broken switch) with one
+/// aggregated diagnostic naming every rung that missed; the caller
+/// falls back to Airlock's own card.
+pub fn container_base(dark: bool) -> Option<(u32, u32)> {
+    let (value, missed) = container_base_at(
+        user_cosmic_root().as_deref(),
+        Path::new(SYSTEM_COSMIC_ROOT),
+        dark,
+    );
+    if value.is_none() {
+        eprintln!(
+            "airlock daemon: no readable COSMIC theme colors ({}); the card keeps Airlock's own colors",
+            missed.join(", ")
+        );
+    }
+    value
+}
+
+/// The container answer over explicit store roots: the testable core
+/// of [`container_base`], the accent ladder's shape.
+fn container_base_at(
+    user_root: Option<&Path>,
+    system_root: &Path,
+    dark: bool,
+) -> (Option<(u32, u32)>, Vec<String>) {
+    ladder_at(
+        user_root,
+        system_root,
+        if dark { THEME_DARK_ID } else { THEME_LIGHT_ID },
+        ACCENT_VERSION,
+        CONTAINER_KEY,
+        parse_container,
+    )
+}
+
+/// The container's top-level `base` and `on` from one `Container`
+/// file's text, each whichever serialization it carries. Both must
+/// decode: a file with one of the two is a miss, never a half answer.
+fn parse_container(text: &str) -> Option<(u32, u32)> {
+    Some((parse_color(text, "base")?, parse_color(text, "on")?))
+}
+
+// --- The frosted follows ----------------------------------------------------
+//
+// The glass card's two follow targets (cosmic-glass, 2026-11-29): the
+// desktop's "Frosted system interface" toggle, the family flag COSMIC's
+// own launcher and app library gate their blur on (record §11.4), and
+// the see-through level the desktop couples to its blur strength:
+// `transparent_background` is the `background` container at frosted
+// alpha, a cache cosmic-settings writes on every theme change from
+// `alpha_map[frosted]` (record §4). Both live in the per-polarity theme
+// store every other theme read uses and ride the same ladder. As
+// everywhere here: read-only, never fatal, a miss carries one
+// aggregated diagnostic and the caller keeps the solid card.
+
+/// The two keys, in the per-polarity theme store the accent also reads.
+const FROSTED_SYSTEM_INTERFACE_KEY: &str = "frosted_system_interface";
+const TRANSPARENT_BACKGROUND_KEY: &str = "transparent_background";
+
+/// The validity floor on a followed frosted alpha (cosmic-glass,
+/// 2026-11-29): the level itself is the desktop's, but a store
+/// answering below this byte is treated as corrupt or unknown and never
+/// painted, because a card that see-through reads as missing rather
+/// than frosted.
+const FROSTED_ALPHA_FLOOR: u8 = 0x80;
+
+/// The frosted alpha when no store rung answers: `Medium` at 0.76154,
+/// cosmic-theme's default `frosted` strength through its default
+/// `alpha_map` (record §11.3), the byte the system store carries.
+pub const FROSTED_ALPHA_DEFAULT: u8 = 0xC2;
+
+/// Whether the desktop frosts its system interface for one polarity
+/// (`true` = dark): the "Frosted system interface" toggle, the family
+/// flag COSMIC's launcher and app library follow (record §11.4), read
+/// through the full version ladder over the per-polarity store as a
+/// bare RON bool. `None` on any miss (never a broken switch) with one
+/// aggregated diagnostic naming every rung that missed; the caller
+/// keeps the solid card.
+pub fn frosted_system_interface(dark: bool) -> Option<bool> {
+    let (value, missed) = frosted_system_interface_at(
+        user_cosmic_root().as_deref(),
+        Path::new(SYSTEM_COSMIC_ROOT),
+        dark,
+    );
+    if value.is_none() {
+        eprintln!(
+            "airlock daemon: no readable COSMIC frosted system interface ({}); the card stays solid",
+            missed.join(", ")
+        );
+    }
+    value
+}
+
+/// The frosted-flag answer over explicit store roots: the testable core
+/// of [`frosted_system_interface`], the accent ladder's shape.
+fn frosted_system_interface_at(
+    user_root: Option<&Path>,
+    system_root: &Path,
+    dark: bool,
+) -> (Option<bool>, Vec<String>) {
+    ladder_at(
+        user_root,
+        system_root,
+        if dark { THEME_DARK_ID } else { THEME_LIGHT_ID },
+        ACCENT_VERSION,
+        FROSTED_SYSTEM_INTERFACE_KEY,
+        |text| parse_preference(text.as_bytes()),
+    )
+}
+
+/// The desktop's own see-through level for a frosted card of one
+/// polarity (`true` = dark): the alpha byte of the `transparent_background`
+/// container's top-level `base`, the cache of `alpha_map[frosted]`
+/// (record §4), read through the same ladder with both serializations
+/// decoded. `None` on any miss and on a value below [`FROSTED_ALPHA_FLOOR`]
+/// (never an invisible card), with one aggregated diagnostic; the
+/// caller then uses [`FROSTED_ALPHA_DEFAULT`].
+pub fn frosted_alpha(dark: bool) -> Option<u8> {
+    let (value, missed) = frosted_alpha_at(
+        user_cosmic_root().as_deref(),
+        Path::new(SYSTEM_COSMIC_ROOT),
+        dark,
+    );
+    if value.is_none() {
+        eprintln!(
+            "airlock daemon: no usable COSMIC frosted alpha ({}); the frosted card uses the desktop's default, 0x{FROSTED_ALPHA_DEFAULT:02X}",
+            missed.join(", ")
+        );
+    }
+    value
+}
+
+/// The frosted-alpha answer over explicit store roots: the testable core
+/// of [`frosted_alpha`]. `None` when every rung missed, or when the rung
+/// that answered carries an alpha below [`FROSTED_ALPHA_FLOOR`]: the
+/// ladder stops there, because the store spoke and its answer is
+/// unusable, and `missed` then holds that one word in place of the
+/// rungs.
+fn frosted_alpha_at(
+    user_root: Option<&Path>,
+    system_root: &Path,
+    dark: bool,
+) -> (Option<u8>, Vec<String>) {
+    let (value, mut missed) = ladder_at(
+        user_root,
+        system_root,
+        if dark { THEME_DARK_ID } else { THEME_LIGHT_ID },
+        ACCENT_VERSION,
+        TRANSPARENT_BACKGROUND_KEY,
+        parse_frosted_alpha,
+    );
+    if let Some(alpha) = value
+        && alpha < FROSTED_ALPHA_FLOOR
+    {
+        missed.push(format!(
+            "an answered alpha {alpha:#04X} is below the {FROSTED_ALPHA_FLOOR:#04X} floor"
+        ));
+        return (None, missed);
+    }
+    (value, missed)
+}
+
+/// The top-level `base`'s alpha byte from one `Container` file's text,
+/// whichever serialization it carries: the v2 `#RRGGBBAA` hex's last
+/// pair, or the v1 tuple's `alpha` through the channel rule. The
+/// container's own `base` answers, never the nested `component`'s. Any
+/// miss (no such field, wrong shape, non-hex, non-finite) is `None`,
+/// never a panic.
+fn parse_frosted_alpha(text: &str) -> Option<u8> {
+    let base = top_level_field(text, "base")?;
+    hex_alpha(base).or_else(|| f32_alpha(base))
+}
+
+/// A quoted `#RRGGBBAA`'s alpha byte, its last pair.
+fn hex_alpha(value: &str) -> Option<u8> {
+    let hex = value.strip_prefix('"')?.strip_suffix('"')?;
+    let digits = hex.strip_prefix('#').unwrap_or(hex);
+    if digits.len() != 8 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u8::from_str_radix(digits.get(6..8)?, 16).ok()
+}
+
+/// A v1 `(red: …, green: …, blue: …, alpha: …)` tuple's `alpha`.
+fn f32_alpha(value: &str) -> Option<u8> {
+    channel(value.strip_prefix('(')?, "alpha")
 }
 
 // --- The style and density follows ----------------------------------------
@@ -765,6 +1015,688 @@ mod tests {
         let (light, _) = accent_base_at(Some(&user.0), &system.0, false);
         assert_eq!(dark, Some(0x63_D0_DF));
         assert_eq!(light, Some(0x00_52_5A));
+    }
+
+    // --- container decode (background.base / background.on) --------------
+
+    /// This machine's user Dark v2 `background` file, whole
+    /// (2026-11-29): a `Container`. Its nested `component` block carries
+    /// its own `base` and `on` one depth deeper, so the first `on:` in
+    /// the file is the nested one; only the top-level pair answers.
+    const V2_BACKGROUND_DARK: &str = r##"(
+    base: "#2B2E34FF",
+    component: (
+        base: "#40434AFF",
+        hover: "#53565CFF",
+        pressed: "#66696EFF",
+        selected: "#53565CFF",
+        selected_text: "#E79CFEFF",
+        focus: "#E79CFEFF",
+        divider: "#E4EFFF33",
+        on: "#E4EFFFFF",
+        disabled: "#40434A80",
+        on_disabled: "#E4EFFFA6",
+        border: "#BEBEBEFF",
+        disabled_border: "#BEBEBE80",
+    ),
+    divider: "#4A4F58FF",
+    on: "#C8D5E8FF",
+    small_widget: "#3B3B3B40",
+)"##;
+
+    /// The same pair in the v1 serialization on one line each, the
+    /// shape the store record quoted for the accent: every color a
+    /// named f32 tuple (`on` is 200, 213, 232 over 255).
+    const V1_BACKGROUND_ONE_LINE: &str = r#"(
+    base: (red: 0.16862746, green: 0.18039216, blue: 0.20392157, alpha: 1.0),
+    on: (red: 0.7843137, green: 0.8352941, blue: 0.9098039, alpha: 1.0),
+)"#;
+
+    /// This machine's user Dark v1 `background` file, whole: the same
+    /// container in the older serialization, where the printer puts
+    /// one channel per line and every tuple runs across five. The v1
+    /// `on` (181, 193, 212) is the theme before its text color was
+    /// raised; the v2 file above shadows it on the ladder.
+    const V1_BACKGROUND_DARK: &str = r#"(
+    base: (
+        red: 0.16862746,
+        green: 0.18039216,
+        blue: 0.20392157,
+        alpha: 1.0,
+    ),
+    component: (
+        base: (
+            red: 0.2518316,
+            green: 0.2643822,
+            blue: 0.28942513,
+            alpha: 1.0,
+        ),
+        hover: (
+            red: 0.3266484,
+            green: 0.33794397,
+            blue: 0.36048257,
+            alpha: 1.0,
+        ),
+        pressed: (
+            red: 0.40146527,
+            green: 0.41150576,
+            blue: 0.43154007,
+            alpha: 1.0,
+        ),
+        selected: (
+            red: 0.3266484,
+            green: 0.33794397,
+            blue: 0.36048257,
+            alpha: 1.0,
+        ),
+        selected_text: (
+            red: 0.9058823,
+            green: 0.6117647,
+            blue: 0.99607843,
+            alpha: 1.0,
+        ),
+        focus: (
+            red: 0.9058823,
+            green: 0.6117647,
+            blue: 0.99607843,
+            alpha: 1.0,
+        ),
+        divider: (
+            red: 0.80921215,
+            green: 0.86076474,
+            blue: 0.93611616,
+            alpha: 0.2,
+        ),
+        on: (
+            red: 0.80921215,
+            green: 0.86076474,
+            blue: 0.93611616,
+            alpha: 1.0,
+        ),
+        disabled: (
+            red: 0.2518316,
+            green: 0.2643822,
+            blue: 0.28942513,
+            alpha: 0.5,
+        ),
+        on_disabled: (
+            red: 0.80921215,
+            green: 0.86076474,
+            blue: 0.93611616,
+            alpha: 0.65,
+        ),
+        border: (
+            red: 0.7432059,
+            green: 0.7432059,
+            blue: 0.7432057,
+            alpha: 1.0,
+        ),
+        disabled_border: (
+            red: 0.7432059,
+            green: 0.7432059,
+            blue: 0.7432057,
+            alpha: 0.5,
+        ),
+    ),
+    divider: (
+        red: 0.2764941,
+        green: 0.29597104,
+        blue: 0.32950383,
+        alpha: 1.0,
+    ),
+    on: (
+        red: 0.70796055,
+        green: 0.7582865,
+        blue: 0.8318329,
+        alpha: 1.0,
+    ),
+    small_widget: (
+        red: 0.23260304,
+        green: 0.2326031,
+        blue: 0.23260301,
+        alpha: 0.25,
+    ),
+)"#;
+
+    /// A v2 `Container` from its two colors, the nested block left out:
+    /// the ladder pins read the rung, not the shape.
+    fn v2_container(base: &str, on: &str) -> String {
+        format!("(\n    base: \"{base}\",\n    on: \"{on}\",\n)\n")
+    }
+
+    #[test]
+    fn container_decode_reads_the_real_v2_file() {
+        // The first `base:` is the right one and the first `on:` is
+        // not (it sits inside `component`): the top-level pair answers.
+        assert_eq!(
+            parse_container(V2_BACKGROUND_DARK),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+    }
+
+    #[test]
+    fn container_decode_reads_the_one_line_v1_tuples() {
+        assert_eq!(
+            parse_container(V1_BACKGROUND_ONE_LINE),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+    }
+
+    #[test]
+    fn container_decode_reads_the_real_v1_file() {
+        // The older printer's shape: every tuple opens on its field's
+        // line and closes four lines later, the nested ones included.
+        assert_eq!(
+            parse_container(V1_BACKGROUND_DARK),
+            Some((0x2B_2E_34, 0xB5_C1_D4))
+        );
+    }
+
+    #[test]
+    fn container_decode_never_leaks_the_nested_component() {
+        // The nested pair is the widgets' colors, never the window's: a
+        // container missing either top-level field is a miss even
+        // though `component` carries one.
+        for text in [
+            "(\n    component: (\n        base: \"#40434AFF\",\n        on: \"#E4EFFFFF\",\n    ),\n    on: \"#C8D5E8FF\",\n)\n",
+            "(\n    base: \"#2B2E34FF\",\n    component: (\n        base: \"#40434AFF\",\n        on: \"#E4EFFFFF\",\n    ),\n)\n",
+        ] {
+            assert_eq!(
+                parse_container(text),
+                None,
+                "the nested pair never answers: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_decode_is_lenient_about_case_and_the_hash_only() {
+        assert_eq!(
+            parse_container("(\n    base: \"2b2e34\",\n    on: \"#c8d5e8ff\",\n)\n"),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+    }
+
+    #[test]
+    fn container_decode_discards_alpha_in_both_encodings() {
+        // Followed colors are forced opaque: the solid card owns its
+        // alpha byte, whichever serialization the store carries.
+        assert_eq!(
+            parse_container("(\n    base: \"#2B2E3480\",\n    on: \"#C8D5E800\",\n)\n"),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+        assert_eq!(
+            parse_container(&V1_BACKGROUND_ONE_LINE.replace("alpha: 1.0", "alpha: 0.5")),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+    }
+
+    #[test]
+    fn container_decode_ignores_parens_inside_quotes() {
+        // Only structure moves the depth: a paren inside a quoted value
+        // is text, so an unbalanced one cannot push the top-level pair
+        // out of reach or pull a nested field up to depth 1.
+        assert_eq!(
+            parse_container(
+                "(\n    name: \"Pop (dark\",\n    component: (\n        on: \"#E4EFFFFF\",\n    ),\n    base: \"#2B2E34FF\",\n    on: \"#C8D5E8FF\",\n)\n",
+            ),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+    }
+
+    #[test]
+    fn container_garbage_is_a_miss_never_a_panic() {
+        for text in [
+            "",                                                                  // empty file
+            "(\n    base: \"#2B2E34FF\",\n)\n",                                  // no on
+            "(\n    on: \"#C8D5E8FF\",\n)\n",                                    // no base
+            "(\n    base: \"#2B2E3\",\n    on: \"#C8D5E8FF\",\n)\n",             // 5 digits
+            "(\n    base: \"#2B2E34F\",\n    on: \"#C8D5E8FF\",\n)\n",           // 7 digits
+            "(\n    base: \"#2B2E34GG\",\n    on: \"#C8D5E8FF\",\n)\n",          // not hex
+            "(\n    base: \"#2B2E34FF,\n    on: \"#C8D5E8FF\",\n)\n", // unterminated quote
+            "(\n    base: \"\",\n    on: \"#C8D5E8FF\",\n)\n",        // empty string
+            "(\n    base: 0.5,\n    on: \"#C8D5E8FF\",\n)\n",         // neither encoding
+            "(\n    base: (red: 0.5, green: 0.5),\n    on: \"#C8D5E8FF\",\n)\n", // missing blue
+            "(\n    base: (red: banana, green: 0.5, blue: 0.5),\n    on: \"#C8D5E8FF\",\n)\n",
+            "(\n    base: (red: NaN, green: 0.5, blue: 0.5),\n    on: \"#C8D5E8FF\",\n)\n", // non-finite
+            "(\n    base: (red: inf, green: 0.5, blue: 0.5),\n    on: \"#C8D5E8FF\",\n)\n", // non-finite
+            "(\n    base: (\n        red: 0.5,\n        green: 0.5,\n        blue: 0.5,\n", // tuple never closes
+        ] {
+            assert_eq!(
+                parse_container(text),
+                None,
+                "garbage must be a miss, never a panic: {text:?}"
+            );
+        }
+    }
+
+    // --- container ladder --------------------------------------------------
+
+    #[test]
+    fn the_container_ladder_prefers_user_v2_then_v1_then_system() {
+        // The accent's ladder, unchanged: user v2, then user v1, then
+        // system v2.
+        let user = TempDir::new("container-u2");
+        let system = TempDir::new("container-u2-system");
+        user.rung(
+            THEME_DARK_ID,
+            2,
+            CONTAINER_KEY,
+            &v2_container("#010203FF", "#040506FF"),
+        );
+        user.rung(THEME_DARK_ID, 1, CONTAINER_KEY, V1_BACKGROUND_ONE_LINE);
+        system.rung(THEME_DARK_ID, 2, CONTAINER_KEY, V2_BACKGROUND_DARK);
+        let (value, _) = container_base_at(Some(&user.0), &system.0, true);
+        assert_eq!(
+            value,
+            Some((0x01_02_03, 0x04_05_06)),
+            "user v2 is the first rung"
+        );
+
+        let user = TempDir::new("container-u1");
+        let system = TempDir::new("container-u1-system");
+        user.rung(THEME_DARK_ID, 1, CONTAINER_KEY, V1_BACKGROUND_DARK);
+        system.rung(
+            THEME_DARK_ID,
+            2,
+            CONTAINER_KEY,
+            &v2_container("#010203FF", "#040506FF"),
+        );
+        let (value, _) = container_base_at(Some(&user.0), &system.0, true);
+        assert_eq!(
+            value,
+            Some((0x2B_2E_34, 0xB5_C1_D4)),
+            "user v1 outranks system v2"
+        );
+
+        let user = TempDir::new("container-garbage");
+        let system = TempDir::new("container-garbage-system");
+        user.rung(
+            THEME_DARK_ID,
+            2,
+            CONTAINER_KEY,
+            "(\n    base: \"#2B2E34FF\",\n)\n",
+        );
+        user.rung(THEME_DARK_ID, 1, CONTAINER_KEY, V1_BACKGROUND_ONE_LINE);
+        let (value, _) = container_base_at(Some(&user.0), &system.0, true);
+        assert_eq!(
+            value,
+            Some((0x2B_2E_34, 0xC8_D5_E8)),
+            "a user v2 rung that does not parse is a miss, and v1 serves"
+        );
+
+        let user = TempDir::new("container-sys");
+        let system = TempDir::new("container-sys-system");
+        system.rung(THEME_DARK_ID, 2, CONTAINER_KEY, V2_BACKGROUND_DARK);
+        let (value, _) = container_base_at(Some(&user.0), &system.0, true);
+        assert_eq!(
+            value,
+            Some((0x2B_2E_34, 0xC8_D5_E8)),
+            "an absent user store falls to system"
+        );
+        let (value, _) = container_base_at(None, &system.0, true);
+        assert_eq!(value, Some((0x2B_2E_34, 0xC8_D5_E8)), "no user root at all");
+    }
+
+    #[test]
+    fn a_total_container_miss_names_every_rung() {
+        let user = TempDir::new("container-miss");
+        let system = TempDir::new("container-miss-system");
+        let (value, missed) = container_base_at(Some(&user.0), &system.0, true);
+        assert_eq!(value, None);
+        assert_eq!(
+            missed,
+            vec![
+                format!("user {THEME_DARK_ID}/v2/{CONTAINER_KEY}"),
+                format!("user {THEME_DARK_ID}/v1/{CONTAINER_KEY}"),
+                format!("system {THEME_DARK_ID}/v2/{CONTAINER_KEY}"),
+            ],
+            "the one aggregated diagnostic names every rung it tried"
+        );
+    }
+
+    #[test]
+    fn each_polarity_reads_its_own_container_store() {
+        // Per-polarity containers are as real as the accents: this
+        // machine's Light v2 pair (215, 215, 215 over 6, 6, 6) beside
+        // its Dark one.
+        let user = TempDir::new("container-polarity");
+        let system = TempDir::new("container-polarity-system");
+        user.rung(THEME_DARK_ID, 2, CONTAINER_KEY, V2_BACKGROUND_DARK);
+        user.rung(
+            THEME_LIGHT_ID,
+            2,
+            CONTAINER_KEY,
+            &v2_container("#D7D7D7FF", "#060606FF"),
+        );
+        let (dark, _) = container_base_at(Some(&user.0), &system.0, true);
+        let (light, _) = container_base_at(Some(&user.0), &system.0, false);
+        assert_eq!(dark, Some((0x2B_2E_34, 0xC8_D5_E8)));
+        assert_eq!(light, Some((0xD7_D7_D7, 0x06_06_06)));
+    }
+
+    #[test]
+    fn container_reads_never_create_directories() {
+        // The accent ladder's read-only rule, pinned for this read too:
+        // Airlock observes the stores and never creates them.
+        let base = TempDir::new("container-readonly");
+        let user = base.0.join("user-cosmic");
+        let system = base.0.join("system-cosmic");
+        let (value, missed) = container_base_at(Some(&user), &system, true);
+        assert_eq!(value, None);
+        assert_eq!(missed.len(), 3, "three rungs tried, three misses");
+        assert!(!user.exists(), "no user store directory was created");
+        assert!(!system.exists(), "no system store directory was created");
+    }
+
+    // --- frosted follows (cosmic-glass G2) --------------------------------
+
+    /// This machine's user Dark v2 `transparent_background` (2026-11-29):
+    /// the `background` container's shape, the top-level `base` at the
+    /// frosted alpha `F0` (0.94 through the byte rule). The nested
+    /// `component.base` keeps its own opaque alpha.
+    fn v2_transparent_background_dark() -> String {
+        V2_BACKGROUND_DARK.replacen("#2B2E34FF", "#2B2E34F0", 1)
+    }
+
+    /// The same container in the v1 printer's shape, the top-level
+    /// `base` at `alpha: 0.94` across five lines.
+    const V1_TRANSPARENT_BACKGROUND_DARK: &str = r#"(
+    base: (
+        red: 0.16862746,
+        green: 0.18039216,
+        blue: 0.20392157,
+        alpha: 0.94,
+    ),
+    component: (
+        base: (
+            red: 0.2518316,
+            green: 0.2643822,
+            blue: 0.28942513,
+            alpha: 1.0,
+        ),
+    ),
+    on: (
+        red: 0.7843137,
+        green: 0.8352941,
+        blue: 0.9098039,
+        alpha: 1.0,
+    ),
+)"#;
+
+    #[test]
+    fn frosted_alpha_decode_reads_the_real_v2_file() {
+        // The top-level `base` answers (F0); the nested `component.base`
+        // is opaque (FF), so the pin also proves the nested one never
+        // leaks.
+        assert_eq!(
+            parse_frosted_alpha(&v2_transparent_background_dark()),
+            Some(0xF0)
+        );
+    }
+
+    #[test]
+    fn frosted_alpha_decode_reads_the_system_v2_base() {
+        // The system dark store's `transparent_background.base`
+        // (2026-11-29): the factory default, `Medium` at 0.76154.
+        assert_eq!(
+            parse_frosted_alpha("(\n    base: \"#1B1B1BC2\",\n    on: \"#EAEAEAFF\",\n)\n"),
+            Some(0xC2)
+        );
+    }
+
+    #[test]
+    fn frosted_alpha_decode_reads_the_v1_tuple_in_both_printer_shapes() {
+        assert_eq!(
+            parse_frosted_alpha(V1_TRANSPARENT_BACKGROUND_DARK),
+            Some(0xF0)
+        );
+        assert_eq!(
+            parse_frosted_alpha(
+                "base: (red: 0.16862746, green: 0.18039216, blue: 0.20392157, alpha: 0.94),"
+            ),
+            Some(0xF0)
+        );
+    }
+
+    #[test]
+    fn frosted_alpha_decode_is_a_miss_on_garbage_never_a_panic() {
+        for text in [
+            "",                                                               // empty file
+            "on: \"#C8D5E8FF\",\n",                                           // no base
+            "(\n    component: (\n        base: \"#40434AFF\",\n    ),\n)\n", // nested only
+            "(\n    base: \"#2B2E34\",\n)\n", // 6 digits: no alpha pair
+            "(\n    base: \"#2B2E34F\",\n)\n", // 7 digits
+            "(\n    base: \"#2B2E34GG\",\n)\n", // not hex
+            "(\n    base: \"#2B2E34F0,\n)\n", // unterminated quote
+            "(\n    base: 0.94,\n)\n",        // neither encoding
+            "base: (red: 0.5, green: 0.5, blue: 0.5),\n", // no alpha
+            "base: (red: 0.5, green: 0.5, blue: 0.5, alpha: banana),\n",
+            "base: (red: 0.5, green: 0.5, blue: 0.5, alpha: NaN),\n", // non-finite
+            "base: (red: 0.5, green: 0.5, blue: 0.5, alpha: inf),\n", // non-finite
+        ] {
+            assert_eq!(
+                parse_frosted_alpha(text),
+                None,
+                "garbage must be a miss, never a panic: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_frosted_flag_reads_true_and_false_over_the_ladder() {
+        let user = TempDir::new("frosted-flag-ladder");
+        let system = TempDir::new("frosted-flag-ladder-system");
+        user.rung(THEME_DARK_ID, 2, FROSTED_SYSTEM_INTERFACE_KEY, "true\n");
+        system.rung(THEME_DARK_ID, 2, FROSTED_SYSTEM_INTERFACE_KEY, "false\n");
+        let (value, missed) = frosted_system_interface_at(Some(&user.0), &system.0, true);
+        assert_eq!(
+            (value, missed),
+            (Some(true), Vec::new()),
+            "user v2 is the first rung"
+        );
+
+        // The real file is the three bytes `tru` + `e`, no newline.
+        user.rung(THEME_DARK_ID, 2, FROSTED_SYSTEM_INTERFACE_KEY, "false");
+        let (value, _) = frosted_system_interface_at(Some(&user.0), &system.0, true);
+        assert_eq!(value, Some(false), "the unpadded bool parses");
+
+        // A rung that exists but does not parse is a miss; v1 serves.
+        user.rung(THEME_DARK_ID, 2, FROSTED_SYSTEM_INTERFACE_KEY, "yes");
+        user.rung(THEME_DARK_ID, 1, FROSTED_SYSTEM_INTERFACE_KEY, "false\n");
+        let (value, _) = frosted_system_interface_at(Some(&user.0), &system.0, true);
+        assert_eq!(value, Some(false), "garbage falls through to user v1");
+
+        let absent = TempDir::new("frosted-flag-absent");
+        let (value, _) = frosted_system_interface_at(Some(&absent.0), &system.0, true);
+        assert_eq!(value, Some(false), "an absent user store falls to system");
+        let (value, _) = frosted_system_interface_at(None, &system.0, true);
+        assert_eq!(value, Some(false), "no user root at all");
+    }
+
+    #[test]
+    fn a_total_frosted_flag_miss_is_none_and_names_every_rung() {
+        let user = TempDir::new("frosted-flag-miss");
+        let system = TempDir::new("frosted-flag-miss-system");
+        let (value, missed) = frosted_system_interface_at(Some(&user.0), &system.0, true);
+        assert_eq!(value, None);
+        assert_eq!(
+            missed,
+            vec![
+                format!("user {THEME_DARK_ID}/v2/{FROSTED_SYSTEM_INTERFACE_KEY}"),
+                format!("user {THEME_DARK_ID}/v1/{FROSTED_SYSTEM_INTERFACE_KEY}"),
+                format!("system {THEME_DARK_ID}/v2/{FROSTED_SYSTEM_INTERFACE_KEY}"),
+            ],
+            "the one aggregated diagnostic names every rung it tried"
+        );
+    }
+
+    #[test]
+    fn the_frosted_alpha_reads_the_ladder_user_v2_then_v1_then_system() {
+        let user = TempDir::new("frosted-alpha-ladder");
+        let system = TempDir::new("frosted-alpha-ladder-system");
+        user.rung(
+            THEME_DARK_ID,
+            2,
+            TRANSPARENT_BACKGROUND_KEY,
+            &v2_transparent_background_dark(),
+        );
+        system.rung(
+            THEME_DARK_ID,
+            2,
+            TRANSPARENT_BACKGROUND_KEY,
+            "(\n    base: \"#1B1B1BC2\",\n)\n",
+        );
+        let (value, missed) = frosted_alpha_at(Some(&user.0), &system.0, true);
+        assert_eq!(
+            (value, missed),
+            (Some(0xF0), Vec::new()),
+            "user v2 is the first rung"
+        );
+
+        let user = TempDir::new("frosted-alpha-v1");
+        user.rung(
+            THEME_DARK_ID,
+            1,
+            TRANSPARENT_BACKGROUND_KEY,
+            V1_TRANSPARENT_BACKGROUND_DARK,
+        );
+        let (value, _) = frosted_alpha_at(Some(&user.0), &system.0, true);
+        assert_eq!(value, Some(0xF0), "user v1 outranks system v2");
+
+        let user = TempDir::new("frosted-alpha-garbage");
+        user.rung(
+            THEME_DARK_ID,
+            2,
+            TRANSPARENT_BACKGROUND_KEY,
+            "base: 0.94,\n",
+        );
+        user.rung(
+            THEME_DARK_ID,
+            1,
+            TRANSPARENT_BACKGROUND_KEY,
+            V1_TRANSPARENT_BACKGROUND_DARK,
+        );
+        let (value, _) = frosted_alpha_at(Some(&user.0), &system.0, true);
+        assert_eq!(
+            value,
+            Some(0xF0),
+            "a rung that does not parse is a miss, and v1 serves"
+        );
+
+        let (value, _) = frosted_alpha_at(None, &system.0, true);
+        assert_eq!(value, Some(0xC2), "no user root at all");
+    }
+
+    #[test]
+    fn each_polarity_reads_its_own_frosted_keys() {
+        let user = TempDir::new("frosted-polarity");
+        let system = TempDir::new("frosted-polarity-system");
+        user.rung(THEME_DARK_ID, 2, FROSTED_SYSTEM_INTERFACE_KEY, "true");
+        user.rung(THEME_LIGHT_ID, 2, FROSTED_SYSTEM_INTERFACE_KEY, "false");
+        user.rung(
+            THEME_DARK_ID,
+            2,
+            TRANSPARENT_BACKGROUND_KEY,
+            &v2_transparent_background_dark(),
+        );
+        user.rung(
+            THEME_LIGHT_ID,
+            2,
+            TRANSPARENT_BACKGROUND_KEY,
+            "(\n    base: \"#F5F5F5A3\",\n)\n",
+        );
+        let (dark, _) = frosted_system_interface_at(Some(&user.0), &system.0, true);
+        let (light, _) = frosted_system_interface_at(Some(&user.0), &system.0, false);
+        assert_eq!(dark, Some(true));
+        assert_eq!(light, Some(false));
+        let (dark, _) = frosted_alpha_at(Some(&user.0), &system.0, true);
+        let (light, _) = frosted_alpha_at(Some(&user.0), &system.0, false);
+        assert_eq!(dark, Some(0xF0));
+        assert_eq!(light, Some(0xA3));
+    }
+
+    #[test]
+    fn a_frosted_alpha_below_the_floor_is_a_miss_with_its_own_word() {
+        // 0x40 is a card more see-through than any desktop answer: the
+        // read is a miss (never an invisible card), and the diagnostic
+        // says so in its own words beside the rungs that missed.
+        let user = TempDir::new("frosted-alpha-floor");
+        let system = TempDir::new("frosted-alpha-floor-system");
+        user.rung(
+            THEME_DARK_ID,
+            2,
+            TRANSPARENT_BACKGROUND_KEY,
+            "(\n    base: \"#2B2E3440\",\n)\n",
+        );
+        let (value, missed) = frosted_alpha_at(Some(&user.0), &system.0, true);
+        assert_eq!(value, None);
+        assert_eq!(
+            missed,
+            vec!["an answered alpha 0x40 is below the 0x80 floor".to_owned()]
+        );
+
+        // The floor itself is usable: 0x80 is not below it.
+        user.rung(
+            THEME_DARK_ID,
+            2,
+            TRANSPARENT_BACKGROUND_KEY,
+            "(\n    base: \"#2B2E3480\",\n)\n",
+        );
+        assert_eq!(
+            frosted_alpha_at(Some(&user.0), &system.0, true).0,
+            Some(0x80)
+        );
+
+        // A below-floor v1 tuple is a miss by the same word: a hit
+        // returns no skipped rungs (the ladder's contract), so the
+        // diagnostic carries the floor's word alone.
+        let user = TempDir::new("frosted-alpha-floor-v1");
+        user.rung(
+            THEME_DARK_ID,
+            1,
+            TRANSPARENT_BACKGROUND_KEY,
+            "base: (red: 0.5, green: 0.5, blue: 0.5, alpha: 0.25),\n",
+        );
+        let (value, missed) = frosted_alpha_at(Some(&user.0), &system.0, true);
+        assert_eq!(value, None);
+        assert_eq!(
+            missed,
+            vec!["an answered alpha 0x40 is below the 0x80 floor".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_total_frosted_alpha_miss_is_none_and_names_every_rung() {
+        let user = TempDir::new("frosted-alpha-miss");
+        let system = TempDir::new("frosted-alpha-miss-system");
+        let (value, missed) = frosted_alpha_at(Some(&user.0), &system.0, true);
+        assert_eq!(value, None);
+        assert_eq!(
+            missed,
+            vec![
+                format!("user {THEME_DARK_ID}/v2/{TRANSPARENT_BACKGROUND_KEY}"),
+                format!("user {THEME_DARK_ID}/v1/{TRANSPARENT_BACKGROUND_KEY}"),
+                format!("system {THEME_DARK_ID}/v2/{TRANSPARENT_BACKGROUND_KEY}"),
+            ],
+            "the one aggregated diagnostic names every rung it tried"
+        );
+    }
+
+    #[test]
+    fn frosted_reads_never_create_directories() {
+        // The ladder's read-only rule, pinned for both reads: Airlock
+        // observes the stores and never creates them.
+        let base = TempDir::new("frosted-readonly");
+        let user = base.0.join("user-cosmic");
+        let system = base.0.join("system-cosmic");
+        assert_eq!(
+            frosted_system_interface_at(Some(&user), &system, true).0,
+            None
+        );
+        assert_eq!(frosted_alpha_at(Some(&user), &system, true).0, None);
+        assert!(!user.exists(), "no user store directory was created");
+        assert!(!system.exists(), "no system store directory was created");
     }
 
     // --- style read (corner_radii) ----------------------------------------

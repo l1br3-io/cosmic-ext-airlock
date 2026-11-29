@@ -1011,7 +1011,11 @@ mod tests {
             ui::Windowing {
                 rows: ui::DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             ui::TextBackend::Bitmap,
         )
@@ -1035,7 +1039,11 @@ mod tests {
             ui::Windowing {
                 rows: ui::DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             ui::TextBackend::Bitmap,
         )

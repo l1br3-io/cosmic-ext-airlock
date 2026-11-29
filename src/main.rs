@@ -65,6 +65,12 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Command::Config => {
+            if let Err(error) = install::open_config() {
+                eprintln!("airlock config: {error}");
+                std::process::exit(1);
+            }
+        }
         Command::Version => println!("{}", cli::version()),
     }
 }

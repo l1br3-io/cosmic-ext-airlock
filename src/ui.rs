@@ -186,6 +186,51 @@ pub const HINT_GAP: u32 = 16;
 /// 6 → 1 column and the card narrowed with it.
 pub const HINT_COLS: u32 = 1; // len("9")
 
+/// The scroll bar thumb's thickness, logical px (list-scroll,
+/// 2026-11-29): one 4-grid step, thin enough to read as an instrument
+/// beside the rows rather than a second border. Centered in the bar's
+/// own column ([`SCROLLBAR_GUTTER`]) on the card's right edge, so it
+/// never touches the selection band, a title, or the hint digits
+/// (list-scroll revision, 2026-11-30).
+pub const SCROLLBAR_THICK: u32 = 4;
+
+/// The scroll bar's own column, logical px (list-scroll revision,
+/// 2026-11-30): a truncating vertical card widens by this much on its
+/// right edge while the bar paints, so the thumb never sits on the
+/// selection band or a title's edge. It holds the 4-px thumb with
+/// `SCROLLBAR_FORGIVENESS` of clear air on both sides, the same 8 px the
+/// thumb used to keep inside the right padding; five 4-grid steps. The
+/// content column keeps today's offsets from the left edge, and the
+/// gutter addresses no row.
+pub const SCROLLBAR_GUTTER: u32 = 20;
+
+/// The thumb's minimum length, logical px: two 4-grid steps. A long
+/// list's share of the track can fall to a sliver; the floor keeps the
+/// thumb a target, at the cost of the mapping's precision near the
+/// head and tail (the position follows the floored thumb's travel).
+pub const SCROLLBAR_MIN_LEN: u32 = 16;
+
+/// The hit zone's forgiveness around the thumb, logical px, on every
+/// side: two 4-grid steps, the [`CLOSE_BADGE_HIT`] pattern one shape
+/// over, so a 4-px thumb is grabbable without widening the paint.
+/// Track clicks outside it do nothing: the bar is a drag handle, not a
+/// page.
+pub const SCROLLBAR_FORGIVENESS: u32 = 8;
+
+/// The thumb's corner radius, logical px: half its thickness, so the
+/// 4-px bar ends in pill arcs like every shape in the vocabulary
+/// (drawn by [`shape_cov`], never blurred). The 2-px value is the one
+/// deliberate off-grid exception beside [`STRIP_CARET_W`]: a radius
+/// past half the width would fold the coverage sampler's corner
+/// quadrants across the whole shape.
+pub const SCROLLBAR_RADIUS: u32 = 2;
+
+/// The rows one wheel click rolls a tall card that truncates by
+/// (list-scroll revision, 2026-11-30): one, the renderer's whole-row
+/// vocabulary. The strip's wheel is a step, not a roll, and reads
+/// nothing here.
+pub const WHEEL_ROWS_PER_NOTCH: isize = 1;
+
 /// The query strip's breathing above its text, logical px
 /// (`type-filter`). One 4-grid step, the HINT_GAP family; the strip's
 /// own top zone, separate from the card's row padding, so the query
@@ -237,6 +282,16 @@ pub const CHEVRON_GAP: u32 = 8;
 /// a two-pixel stroke, so 8 px still holds its weight where the old
 /// muted `>`/`v` text glyphs failed.
 pub const CHEVRON_SCALE: u32 = 1;
+
+/// The caret's pointer target width, logical px (disclosure,
+/// 2026-11-30): the clearing on each side of the glyph, so the target
+/// spans the title's ink end through one clearing past the mark. The
+/// target is the row's full height by construction (the row
+/// [`OverlayModel::row_at`] resolves) and clamps at the title edge on
+/// the right, so it never reaches the hint band. 24 px keeps the mark
+/// at WCAG 2.5.8's minimum target; the title's own ink ends where the
+/// target begins, so no title glyph is inside it.
+pub const CHEVRON_ZONE_W: u32 = CHEVRON_GAP + GLYPH_W * CHEVRON_SCALE + CHEVRON_GAP;
 
 /// Windows the card keeps in view on a long list when the config sets
 /// no `rows`: the setting's default. The budget counts *windows*, not
@@ -391,14 +446,38 @@ pub const fn band_width(slots: u32) -> u32 {
         CAPTION_FLOOR_W
     }
 }
+/// The horizontal card's width: its tile shape, never below the
+/// session's floor. The ceiling is accepted and ignored (max-width,
+/// 2026-11-29): [`CAPTION_FLOOR_W`] is [`CARD_FLOOR_W`] by the
+/// compile-time pin below, and the minimum wins, so a ceiling is never
+/// below the strip's own floor; its tiles are content above that, and a
+/// ceiling never removes or clips one. Bounding `columns` is the honest
+/// knob for a narrower strip.
+fn strip_width(shape: u32, floor: Option<u32>, _ceiling: Option<u32>) -> u32 {
+    let floor = floor.unwrap_or(0);
+    if shape > floor { shape } else { floor }
+}
+/// The width floor both card presentations carry, logical px: below it
+/// the card reads as a strip rather than a card. Re-decided 2026-11-29
+/// (the owner's eye on the installed default): the vertical card had
+/// been content-sized since 2026-11-09, so a short title shrank it to
+/// about 200 px; the floor is structural now and always on, and
+/// `width`/`min-width` only raise it. The number is the band's caption
+/// floor adopted as the one shared minimum: at the default 12-px cell
+/// the title band holds 33 columns, enough for the realistic titles,
+/// and a long title still widens the card to the [`MAX_COLS`] band
+/// past it. The daemon resolves the floor against the invoking output
+/// and clamps it there, so a narrow output keeps the card whole.
+pub const CARD_FLOOR_W: u32 = 512;
 /// The width floor every horizontal card carries, logical px, the
 /// caption's guarantee: the spec's ≥ 40-bitmap-column sizing target at
 /// the ~512 working estimate, on the 8-grid (glance-tiles G1,
 /// 2026-11-09). At the floor the caption's ink budget (width minus
 /// the card's horizontal padding) is 464 px ≈ 38 bitmap columns; the
 /// 528 that buys the full 40 is the G4 sheet's call, judged beside a
-/// floored three-tile card's air.
-pub const CAPTION_FLOOR_W: u32 = 512;
+/// floored three-tile card's air. It is [`CARD_FLOOR_W`] by decision
+/// since 2026-11-29, so the two presentations share one minimum.
+pub const CAPTION_FLOOR_W: u32 = CARD_FLOOR_W;
 /// The workspace label's size step below the resolved text cell
 /// (workspace-label W2, 2026-11-09; 2 → 4 by the owner's −20 % call,
 /// 2026-11-10, 10 → 8 at the default 12-px text): the name reads
@@ -904,6 +983,27 @@ impl Palette {
         self
     }
 
+    /// The glass card (cosmic-glass, 2026-11-29): the same colors with
+    /// the card's alpha byte replaced by the desktop's own see-through
+    /// level. The text stays opaque. The three derived fills take the
+    /// byte too, which is exactly what recomputing them over the
+    /// frosted card gives, because [`blend_over`] keeps the card's
+    /// alpha and blends the channels alone. The near-opaque pin governs
+    /// the solid card; this is the one place a palette leaves it, and
+    /// the daemon calls it only behind a blur the compositor offers.
+    pub fn frosted(mut self, alpha: u8) -> Palette {
+        let byte = u32::from(alpha) << 24;
+        for fill in [
+            &mut self.background,
+            &mut self.selected_bg,
+            &mut self.border,
+            &mut self.muted,
+        ] {
+            *fill = byte | (*fill & 0x00FF_FFFF);
+        }
+        self
+    }
+
     /// The custom card from the paired `card`/`text` keys: the two
     /// chosen colors as given, the three computed colors by the same
     /// blend system as the built-ins (band 20 %, muted 55 %, the border
@@ -956,6 +1056,38 @@ impl Palette {
             Palette::light()
         }
     }
+}
+
+/// The card the keys and the desktop paint together, resolved once at
+/// open. A present `card`/`text` pair pins the card and `followed` is
+/// never consulted: the user's own colors, as [`Palette::resolve`]
+/// paints them. Without a pair, `followed` is the desktop theme's two
+/// colors for the polarity `setting` resolves, and a pair measuring
+/// [`CONTRAST_FLOOR`]:1 or better paints through [`Palette::custom`]
+/// exactly as a configured one: two chosen colors, three blends, the
+/// polarity by the card's own luminance. Below the floor the card is
+/// [`Palette::resolve`]'s for that polarity (Airlock's own) and the
+/// second item names the measured ratio. No pair read is the same card
+/// with nothing to say: the reader prints its own diagnostic.
+pub fn followed_palette(
+    setting: ThemeSetting,
+    system_prefers_dark: Option<bool>,
+    pair: Option<(u32, u32)>,
+    followed: Option<(u32, u32)>,
+) -> (Palette, Option<String>) {
+    let Some(followed) = followed.filter(|_| pair.is_none()) else {
+        return (Palette::resolve(setting, system_prefers_dark, pair), None);
+    };
+    let ratio = contrast_ratio(followed.0, followed.1);
+    if ratio < CONTRAST_FLOOR {
+        return (
+            Palette::resolve(setting, system_prefers_dark, None),
+            Some(format!(
+                "the desktop theme's colors contrast at {ratio:.2}:1, below the {CONTRAST_FLOOR}:1 floor; the card keeps Airlock's own colors"
+            )),
+        );
+    }
+    (Palette::custom(followed.0, followed.1), None)
 }
 
 /// Which card the overlay paints. `Auto` defers to the COSMIC system
@@ -1022,9 +1154,10 @@ pub enum ColumnsSetting {
     Pinned(usize),
 }
 
-/// One card-width key's answer. `Auto` (the default) keeps the
-/// content-sized card: the widest title row on the vertical card, the
-/// tile shape on the band; `Px(n)` floors the card at n logical px;
+/// One card-width key's answer. `Auto` (the default) adds no floor:
+/// the card still sizes from content (the widest title row on the
+/// vertical card, the tile shape on the band) above the structural
+/// [`CARD_FLOOR_W`]; `Px(n)` floors the card at n logical px;
 /// `Percent(n)` at n % of the invoking output's logical width (`"100%"`
 /// the whole output), the percentage parser-guaranteed ≤ 100. Parsed by
 /// `settings` from the `width`/`min-width` keys; both layouts read them,
@@ -1032,13 +1165,34 @@ pub enum ColumnsSetting {
 /// widens, so nothing clips mid-gesture.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WidthSetting {
-    /// The content-sized card (default).
+    /// No configured floor (default): content sizing above
+    /// [`CARD_FLOOR_W`].
     #[default]
     Auto,
     /// A fixed width floor, logical px.
     Px(u32),
     /// A share of the invoking output's logical width, 1..=100.
     Percent(u32),
+}
+
+/// Whether the card goes frosted (cosmic-glass, 2026-11-29). `Auto`
+/// (the default) follows the desktop's "Frosted system interface"
+/// toggle: frosted when the desktop is, solid when it is not. `On`
+/// forces the frosted card whatever the toggle says and `Off` keeps the
+/// solid card; neither reads the toggle. A frosted card still needs the
+/// compositor's blur and a followed pair of colors: a custom
+/// `card`/`text` pair is always solid. Parsed by `settings` from the
+/// `glass` key, resolved once at open and frozen like the palette (the
+/// `ThemeSetting` arrangement).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GlassSetting {
+    /// Follow the desktop's frosted toggle (default).
+    #[default]
+    Auto,
+    /// Frosted whatever the desktop's toggle says.
+    On,
+    /// The solid card whatever the desktop's toggle says.
+    Off,
 }
 
 /// The text backend one card paints through, chosen once at session
@@ -1105,6 +1259,8 @@ const _: () = {
     assert!(TILE_CELL_H == tile_cell_h_at(TEXT_H));
     assert!(TILE_CELL_H == TEXT_H + TILE_PARENT_GAP + TILE_ICON + PIP_GAP + PIP_SIDE);
     assert!(band_card_height() == 168);
+    // Both presentations carry the one width floor (2026-11-29).
+    assert!(CAPTION_FLOOR_W == CARD_FLOOR_W);
     assert!(band_strip_top() == TILE_PAD_Y + TEXT_H + CAPTION_GAP);
     assert!(band_icon_top() == band_strip_top() + TEXT_H + TILE_PARENT_GAP);
     assert!(TEXT_H == GLYPH_H * FONT_SCALE_NUM / FONT_SCALE_DEN);
@@ -1138,6 +1294,19 @@ const _: () = {
     assert!(STRIP_PAD_Y.is_multiple_of(4));
     assert!(STRIP_CARET_GAP.is_multiple_of(4));
     assert!(STRIP_CARET_W == 2);
+    // The bar's tokens (list-scroll, 2026-11-29): the thickness, the
+    // minimum length and the forgiveness ride the 4-grid; the radius
+    // caps at half the thickness so the pill never folds.
+    assert!(SCROLLBAR_THICK.is_multiple_of(4));
+    assert!(SCROLLBAR_MIN_LEN.is_multiple_of(4));
+    assert!(SCROLLBAR_FORGIVENESS.is_multiple_of(4));
+    assert!(SCROLLBAR_RADIUS <= SCROLLBAR_THICK / 2);
+    assert!(SCROLLBAR_MIN_LEN >= 2 * SCROLLBAR_RADIUS);
+    assert!(SCROLLBAR_GUTTER.is_multiple_of(4));
+    // The column holds the whole grab zone: the thumb plus the
+    // forgiveness on both sides stays clear of the content column.
+    assert!(SCROLLBAR_GUTTER >= SCROLLBAR_THICK + 2 * SCROLLBAR_FORGIVENESS);
+    assert!(PAD_X >= SCROLLBAR_THICK);
     assert!(PAD_X.is_multiple_of(4));
     assert!(BORDER == 1);
     assert!(SELECT_INSET.is_multiple_of(4));
@@ -1338,7 +1507,7 @@ pub struct RowModel {
 /// What the overlay should draw: the window's rows plus the logical
 /// pixel size the surface should have (the renderer multiplies by the
 /// render scale for device pixels).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayModel {
     pub rows: Vec<RowModel>,
     pub width: u32,
@@ -1358,6 +1527,13 @@ pub struct OverlayModel {
     /// it back; hit-testing always addresses the geometry the user
     /// saw (the `profile` contract, one axis over).
     pub horizontal: bool,
+    /// Whether this card paints its Ctrl+N numbers (hint-toggle,
+    /// 2026-11-29): the tall card's right-edge digits and the strip's
+    /// tile badges. `false` drops the tall card's reserved band and
+    /// skips the digit paints; the rows keep their [`RowHint`]s, so
+    /// every chord still addresses the entry it addresses. The builders
+    /// write the session's frozen value here.
+    pub hint_numbers: bool,
     /// The type-to-filter query this card is narrowed by (`type-filter`):
     /// `None` on every unfiltered card, so the strip and its height
     /// exist exactly while a query stands and zero-query cards stay
@@ -1368,8 +1544,8 @@ pub struct OverlayModel {
     /// observations, validated against the rows this model just built,
     /// and the renderer paints the close badge on the row's icon (
     /// both cards share the badge, on the icon's top-right corner)
-    /// when the row is a window row (leaves, children, query rows,
-    /// never headers or continuations). `None` on every pointerless
+    /// when the row has a window to close (leaves, children, app rows,
+    /// query rows, never continuations). `None` on every pointerless
     /// card, so nothing paints without pointer presence.
     pub hovered: Option<usize>,
     /// The one caption (glance-tiles G3, 2026-11-09): the commit
@@ -1390,19 +1566,69 @@ pub struct OverlayModel {
     /// tiles on the horizontal ones. Written once at open, through
     /// [`with_workspace`], and frozen with the session.
     pub workspace: String,
+    /// The tall card's scroll bar (list-scroll, 2026-11-29): present
+    /// exactly when the session's `scrollbar` flag is on and the
+    /// viewport truncates, never on the horizontal band. The renderer
+    /// paints its thumb; the pointer hit-tests it and a drag reads its
+    /// mapping. `None` on every pointerless card and every card that
+    /// fits, so the default card's paint is unchanged.
+    pub scrollbar: Option<Scrollbar>,
+}
+
+impl Default for OverlayModel {
+    /// The default card shows its numbers. Written by hand rather than
+    /// derived: a derived `Default` would give the flag `false` and turn
+    /// every `..Default::default()` literal into a hidden card.
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            width: 0,
+            height: 0,
+            viewport: Viewport::default(),
+            profile: StyleProfile::default(),
+            horizontal: false,
+            hint_numbers: true,
+            query: None,
+            hovered: None,
+            caption: String::new(),
+            workspace: String::new(),
+            scrollbar: None,
+        }
+    }
 }
 
 impl OverlayModel {
+    /// The card's content column, logical px (list-scroll revision,
+    /// 2026-11-30): the whole width except the scroll bar's own column
+    /// while one paints. Every row, title, hint and continuation element
+    /// reads it, and a press or hover in the gutter addresses nothing.
+    pub fn content_width(&self) -> u32 {
+        if self.scrollbar.is_some() {
+            self.width.saturating_sub(SCROLLBAR_GUTTER)
+        } else {
+            self.width
+        }
+    }
+
+    /// Whether a wheel click rolls this card (list-scroll revision,
+    /// 2026-11-30): a vertical card whose viewport truncates, whatever
+    /// the `scrollbar` flag says, because the flag hides the thumb and
+    /// not the roll. A card that fits has nothing to roll; the strip's
+    /// wheel keeps stepping its selection.
+    pub fn rolls(&self) -> bool {
+        !self.horizontal && (self.viewport.top || self.viewport.bottom)
+    }
+
     /// The row whose band contains the device-pixel point (`x`, `y`):
     /// a surface-local logical pointer position × render `scale`. The
     /// model and its row rhythm are logical; only buffers are device
     /// pixels, so the point scales down to the model's space. The
-    /// footprint is the full row width (the card itself); gap seams,
-    /// card padding, and points off the card are `None`.
+    /// footprint is the content column: gap seams, card padding, the
+    /// scroll bar's own gutter, and points off the card are `None`.
     pub fn row_at(&self, x: f64, y: f64, scale: u32) -> Option<usize> {
         let in_card = x >= 0.0
             && y >= 0.0
-            && x < self.width as f64 * scale as f64
+            && x < self.content_width() as f64 * scale as f64
             && y < self.height as f64 * scale as f64;
         if !in_card {
             return None;
@@ -1426,6 +1652,36 @@ impl OverlayModel {
         }
         let row = (y_px / pitch) as usize;
         (y_px - row as f64 * pitch < rhythm.row_h as f64).then_some(row) // gap seam
+    }
+
+    /// The row whose disclosure caret target contains the device-pixel
+    /// point (`x`, `y`): the caret's own column, read from the
+    /// `caret_left` record the last render returned, so the target
+    /// exists only on a row that actually painted the mark. The column
+    /// runs from the title's ink end through [`CHEVRON_ZONE_W`], the
+    /// row's full height (`row_at`'s band), clamped at the title edge so
+    /// it never reaches the hint band. `None` on a horizontal card, on
+    /// every row without a painted caret (leaves, children,
+    /// continuations), and off the row band.
+    pub fn caret_zone_at(
+        &self,
+        caret_left: &[Option<u32>],
+        x: f64,
+        y: f64,
+        scale: u32,
+    ) -> Option<usize> {
+        if self.horizontal {
+            return None;
+        }
+        let row = self.row_at(x, y, scale)?;
+        let left = (*caret_left.get(row)?)?;
+        let cell = self.profile.text.cell();
+        let title_edge = self
+            .content_width()
+            .saturating_sub(PAD_X + hint_band_width(self.hint_numbers, cell));
+        let right = left.saturating_add(CHEVRON_ZONE_W).min(title_edge);
+        let logical_x = x / scale as f64;
+        (logical_x >= left as f64 && logical_x < right as f64).then_some(row)
     }
 
     /// The tile whose cell contains the device-pixel point (`x`, `y`),
@@ -1484,10 +1740,49 @@ impl OverlayModel {
     /// cell (the same footprint [`OverlayModel::row_at`] resolves, the
     /// profile's rhythm, the query strip's shift, the child indent) or
     /// a horizontal tile's icon cell (via [`OverlayModel::cell_at`]).
-    /// Both gate to window rows: a group header never offers a close,
-    /// and a continuation row has no window to close. The boundary
-    /// evaluates this at the press and closes the row's own event-time
-    /// handle.
+    /// Both close every row with a handle (`group-close`): an app row
+    /// and a window row offer the × alike, and only a continuation row
+    /// (no window) offers none. The boundary evaluates this at the
+    /// press and closes the row's own event-time handle.
+    /// Whether the device-pixel point (`x`, `y`) grabs the card's scroll
+    /// bar (list-scroll, 2026-11-29): inside the thumb, or within
+    /// [`SCROLLBAR_FORGIVENESS`] of it on every side, and inside the
+    /// card. `false` everywhere on a card without a bar, so a press
+    /// falls through to the ordinary row targets. A press on the track
+    /// outside the thumb's forgiveness is not a grab: the bar is a drag
+    /// handle, not a page.
+    pub fn scrollbar_at(&self, x: f64, y: f64, scale: u32) -> bool {
+        let Some(bar) = self.scrollbar else {
+            return false;
+        };
+        let in_card = x >= 0.0
+            && y >= 0.0
+            && x < self.width as f64 * scale as f64
+            && y < self.height as f64 * scale as f64;
+        if !in_card {
+            return false;
+        }
+        let (logical_x, logical_y) = (x / scale as f64, y / scale as f64);
+        let (left, top, right, bottom) = bar.thumb;
+        logical_x >= (left.saturating_sub(SCROLLBAR_FORGIVENESS)) as f64
+            && logical_x < (right + SCROLLBAR_FORGIVENESS) as f64
+            && logical_y >= (top.saturating_sub(SCROLLBAR_FORGIVENESS)) as f64
+            && logical_y < (bottom + SCROLLBAR_FORGIVENESS) as f64
+    }
+
+    /// The close request a press on `row` carries (`close-window`,
+    /// `group-close`): the row's event-time handle, and whether the row
+    /// is an app row (`RowKind::Parent`) whose press closes the app's
+    /// whole window set. A parent and its front child share a handle,
+    /// so the flag is what tells the daemon which row was pressed.
+    /// `None` on a continuation row: it has no window to close.
+    pub fn close_target(&self, row: usize) -> Option<(Handle, bool)> {
+        let row_model = self.rows.get(row)?;
+        let handle = row_model.handle?;
+        Some((handle, row_model.kind == RowKind::Parent))
+    }
+
+    /// The ×'s click territory on a vertical row, the row's own band.
     pub fn close_zone_at(&self, x: f64, y: f64, scale: u32) -> Option<usize> {
         if self.horizontal {
             let tile = self.cell_at(x, y, scale)?;
@@ -1522,13 +1817,12 @@ impl OverlayModel {
     }
 }
 
-/// Whether a row offers the × (`close-window`): a window row (a leaf,
-/// a group child, or a query row) whose handle resolves the window it
-/// closes. Group headers close their app's front window through
-/// Alt+minus but never reveal a pointer target, and a continuation row
+/// Whether a row offers the × (`close-window`, `group-close`): any row
+/// with a window to close. An app row (`RowKind::Parent`) closes its
+/// whole app, a leaf or child row its own window; a continuation row
 /// has no window at all.
 fn closeable(row: &RowModel) -> bool {
-    row.handle.is_some() && row.kind != RowKind::Parent
+    row.handle.is_some()
 }
 
 /// The × badge's rectangle over an icon cell, logical px: the icon's
@@ -1658,6 +1952,40 @@ fn paint_close_badge(
     );
 }
 
+/// Paints the bar's thumb over the card (list-scroll, 2026-11-29): the
+/// palette's `muted` under the same area-sampled coverage as the card's
+/// corners, so the 4-px bar ends in the pill arcs [`SCROLLBAR_RADIUS`]
+/// names. No track, no groove, no motion: the thumb is the whole bar.
+fn paint_scrollbar_thumb(
+    canvas: &mut [u8],
+    stride: u32,
+    scale: u32,
+    bar: &Scrollbar,
+    palette: &Palette,
+) {
+    let (left, top, right, bottom) = bar.thumb;
+    let (width, height) = (right - left, bottom - top);
+    for ly in top..bottom {
+        for lx in left..right {
+            let cov = shape_cov(lx - left, ly - top, width, height, SCROLLBAR_RADIUS, 0);
+            if cov == 0 {
+                continue;
+            }
+            for dy in 0..scale {
+                let y = ly * scale + dy;
+                for x in lx * scale..(lx + 1) * scale {
+                    let index = y as usize * stride as usize + x as usize * 4;
+                    if let Some(slot) = canvas.get_mut(index..index + 4) {
+                        let dst = u32::from_le_bytes(slot.try_into().expect("pixel is four bytes"));
+                        let out = mix_pixel(dst, palette.muted, cov);
+                        slot.copy_from_slice(&out.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The slice of a long eligible list one overlay card shows: where the
 /// window starts, how many content rows it holds, and whether a
 /// continuation row replaces the outermost slot at each truncated edge.
@@ -1674,33 +2002,214 @@ pub struct Viewport {
     pub bottom: bool,
 }
 
+/// The tall card's scroll bar (list-scroll, 2026-11-29): where the track
+/// and thumb sit, in logical px, and the mapping a drag reads. Built by
+/// [`scrollbar_for`] exactly when the viewport truncates; `None` on
+/// every card without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Scrollbar {
+    /// The track's rectangle `(left, top, right, bottom)` in logical px:
+    /// the first row's top to the last row's bottom, the bar's column
+    /// inside the card's right edge.
+    pub track: (u32, u32, u32, u32),
+    /// The thumb's rectangle, same space: its length is the window's
+    /// content share of the list, floored at [`SCROLLBAR_MIN_LEN`]; its
+    /// top is the window's start over the track's travel.
+    pub thumb: (u32, u32, u32, u32),
+    /// The list's length in rows.
+    pub len: usize,
+    /// The window's content rows: the thumb's share of the track.
+    pub visible: usize,
+    /// The last window's start (`len` minus its slots): the thumb at the
+    /// track's bottom names it.
+    pub max_start: usize,
+}
+
+impl Scrollbar {
+    /// The window a thumb top names (list-scroll revision,
+    /// 2026-11-30): the drag mapping's inverse. The pointer's carry
+    /// (`y − grab offset`) rounds onto the nearest whole window and
+    /// clamps to `0..=max_start`, so a drag past either end parks the
+    /// thumb at that end. A thumb without travel (the floored thumb
+    /// filling its track) names the first window.
+    pub fn start_at(&self, thumb_top: u32) -> usize {
+        let (track_top, track_bottom) = (self.track.1, self.track.3);
+        let travel = (track_bottom - track_top)
+            .saturating_sub(self.thumb.3.saturating_sub(self.thumb.1))
+            as usize;
+        if travel == 0 || self.max_start == 0 {
+            return 0;
+        }
+        let top = thumb_top.clamp(track_top, track_top + travel as u32);
+        let offset = (top - track_top) as usize;
+        ((offset * self.max_start + travel / 2) / travel).min(self.max_start)
+    }
+}
+
+/// The tall card's bar over a `len`-row list showing `viewport`, with
+/// `profile` its rhythm: the track over the rows, the thumb's length and
+/// top, and the drag mapping. `None` when nothing is hidden (no `…`
+/// edge), so a list that fits paints no bar; the caller decides the
+/// session's flag. The track starts at the first row's top and ends at
+/// the last row's bottom, the offsets [`OverlayModel::row_at`] applies
+/// before a line is paid for (the query strip and label shift the bar
+/// with the rows). The thumb's top names the window (list-scroll
+/// revision, 2026-11-30): the first window sits at the track's top and
+/// the last puts the thumb's bottom on the track's bottom, so the bar
+/// moves when the list moves and at no other time.
+pub fn scrollbar_for(
+    width: u32,
+    viewport: Viewport,
+    len: usize,
+    profile: StyleProfile,
+) -> Option<Scrollbar> {
+    if !viewport.top && !viewport.bottom {
+        return None;
+    }
+    let slots = viewport.top as usize + viewport.content + viewport.bottom as usize;
+    if slots == 0 || len == 0 || width < SCROLLBAR_GUTTER {
+        return None;
+    }
+    let max_start = len.saturating_sub(slots);
+    let rhythm = profile.rhythm;
+    let track_top = rhythm.pad_y;
+    let track_bottom = track_top + slots as u32 * (rhythm.row_h + rhythm.row_gap) - rhythm.row_gap;
+    // Centered in the card's own column: the 20-px strip added to the
+    // right edge while the bar paints, clear of the content column's
+    // selection band and title edge (list-scroll revision, 2026-11-30).
+    let left = width - SCROLLBAR_GUTTER + SCROLLBAR_GUTTER / 2 - SCROLLBAR_THICK / 2;
+    let right = left + SCROLLBAR_THICK;
+    let track_len = track_bottom - track_top;
+    // The thumb's length: the content's share of the list, floored so
+    // it stays a target.
+    let share = (track_len as u64 * viewport.content as u64) / len as u64;
+    let thumb_len = (share as u32).max(SCROLLBAR_MIN_LEN).min(track_len);
+    let travel = track_len - thumb_len;
+    let thumb_top = if max_start == 0 {
+        track_top
+    } else {
+        track_top + (travel as u64 * viewport.start as u64 / max_start as u64) as u32
+    };
+    Some(Scrollbar {
+        track: (left, track_top, right, track_bottom),
+        thumb: (left, thumb_top, right, thumb_top + thumb_len),
+        len,
+        visible: viewport.content,
+        max_start,
+    })
+}
+
 /// The two inputs to the windowing rule, carried together into
 /// [`overlay_model`]: the session's `rows` budget (frozen at open from
-/// the setting), the card's resolved width floor (frozen at open from
-/// the `width`/`min-width` settings; `None` sizes from content), and
-/// the window the previous rebuild computed, `None` at open.
+/// the setting), the card's resolved width floor (frozen at open, at
+/// least [`CARD_FLOOR_W`] in a live session; `None` sizes from content
+/// for synthetic callers), and the window the previous rebuild
+/// computed, `None` at open. The session's hint-number decision rides
+/// beside them (hint-toggle, 2026-11-29).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Windowing {
     pub rows: usize,
     pub width_floor: Option<u32>,
+    /// The session's frozen `max-width` ceiling, `None` for `Auto`: the
+    /// card never grows past it and titles elide to fit (max-width,
+    /// 2026-11-29). Read with the floor; the floor wins when the two
+    /// meet.
+    pub width_ceil: Option<u32>,
     pub prev: Option<Viewport>,
+    /// Whether the card paints its Ctrl+N digits, the session's frozen
+    /// `show_hint_numbers`: `false` drops the band the card reserves.
+    pub hint_numbers: bool,
+    /// Whether a truncating card carries the scroll bar (list-scroll,
+    /// 2026-11-29), the session's frozen `scrollbar`: `false` paints no
+    /// bar and leaves a press at the right edge inert. The strip's
+    /// [`Banding`] has no twin: the horizontal card never carries one.
+    pub scrollbar: bool,
+    /// The window start a scroll named (list-scroll revision,
+    /// 2026-11-30): `Some(start)` builds the window there through
+    /// [`scrolled_window`] and keeps nothing in view; `None` runs the
+    /// sticky rule over `prev`. A session carries a start only while the
+    /// selection it was made under still stands.
+    pub scroll: Option<usize>,
 }
 
 /// The horizontal band's windowing inputs, carried into
 /// [`overlay_model_horizontal`]: the session's resolved tile budget
 /// (frozen at open from the `columns` setting and the invoking
 /// output's logical width), the card's resolved width floor (frozen at
-/// open beside it; `None` sizes from the tile shape), and the window
-/// the previous rebuild computed, `None` at open.
+/// open beside it; `None` sizes from the tile shape, a live session
+/// never passes it), and the window the previous rebuild computed,
+/// `None` at open. The session's hint-number decision rides beside
+/// them (hint-toggle, 2026-11-29).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Banding {
     pub tiles: usize,
     pub width_floor: Option<u32>,
+    /// The session's frozen `max-width` ceiling, `None` for `Auto`. The
+    /// strip carries it and ignores it: its floor is the structural
+    /// minimum and the minimum wins (max-width, 2026-11-29).
+    pub width_ceil: Option<u32>,
     pub prev: Option<Viewport>,
+    /// Whether the tiles paint their Ctrl+N badges, the session's
+    /// frozen `show_hint_numbers`. The tiles keep their size, pitch and
+    /// zones whatever it says.
+    pub hint_numbers: bool,
+}
+
+/// The width the tall card reserves for its Ctrl+N digits
+/// (hint-toggle, 2026-11-29): [`HINT_GAP`] plus the digit's
+/// [`HINT_COLS`] columns at `cell`, or nothing while the numbers are
+/// hidden. The one source of the band's width: the builders' card width
+/// and the renderer's title edge both call it, so the edge the card
+/// reserves is the edge the title stops at.
+const fn hint_band_width(shown: bool, cell: u32) -> u32 {
+    if shown {
+        HINT_GAP + HINT_COLS * cell
+    } else {
+        0
+    }
+}
+
+/// The tall card's chrome outside its title band: the horizontal
+/// padding, the icon cell and its gap, and the hint band when it is
+/// shown. The one source of the card's non-title width, read by the
+/// builders' ceiling arithmetic and their final width alike (max-width,
+/// 2026-11-29).
+const fn card_chrome(hint_numbers: bool, cell: u32) -> u32 {
+    2 * PAD_X + ICON + ICON_GAP + hint_band_width(hint_numbers, cell)
+}
+
+/// The title band's available width under a session's ceiling: the
+/// profile's own band, narrowed by what the ceiling leaves after the
+/// card's chrome and the scroll bar's column when one paints. Known
+/// before any title is measured, so the builders stay single-pass;
+/// `None` leaves the profile's band untouched (max-width, 2026-11-29).
+fn title_budget(windowing: Windowing, profile: StyleProfile, barred: bool) -> u32 {
+    let band = profile.text.title_band();
+    let gutter = if barred { SCROLLBAR_GUTTER } else { 0 };
+    match windowing.width_ceil {
+        Some(ceiling) => band.min(
+            ceiling
+                .saturating_sub(card_chrome(windowing.hint_numbers, profile.text.cell()))
+                .saturating_sub(gutter),
+        ),
+        None => band,
+    }
+}
+
+/// Whether this vertical rebuild paints the bar and therefore reserves
+/// its column (list-scroll revision, 2026-11-30): the session wants one
+/// and the list outgrows the card, which is the truncation
+/// [`visible_window`] finds. The builders need the answer before they
+/// compose titles (the ceiling's budget), so this reads the same
+/// [`window_slots`] test early; the model's own `scrollbar` field is the
+/// settled answer the renderer and pointer read.
+fn barred_card(windowing: Windowing, len: usize) -> bool {
+    windowing.scrollbar && len > window_slots(len, windowing.rows)
 }
 
 /// Resolves one card-width key against the invoking output's logical
-/// width: `Auto` stays `None` (the content-sized card), `Px(n)` is `n`
+/// width: `Auto` stays `None` (no configured floor; the daemon's
+/// structural [`CARD_FLOOR_W`] still applies), `Px(n)` is `n`
 /// verbatim, `Percent(n)` is `output × n / 100` (whole logical px,
 /// parser-guaranteed ≤ 100 so never past the output). Like
 /// [`resolved_tiles`]: read once at map and frozen for the session.
@@ -1755,11 +2264,7 @@ pub fn visible_window(len: usize, sel: usize, rows: usize, prev: Option<Viewport
     debug_assert!(sel < len, "the caller's selection indexes the list");
     // The slots this list gets: all of it within the budget plus slack,
     // the budget plus one slot per truncatable edge beyond that.
-    let visible = if len > rows {
-        (rows + ROWS_SLACK).min(len)
-    } else {
-        len
-    };
+    let visible = window_slots(len, rows);
     let max_start = len - visible;
     // The smallest and largest starts keeping `sel` on a content row.
     let lo = sel.saturating_add(2).saturating_sub(visible).min(max_start);
@@ -1775,6 +2280,40 @@ pub fn visible_window(len: usize, sel: usize, rows: usize, prev: Option<Viewport
         content: visible - top as usize - bottom as usize,
         top,
         bottom,
+    }
+}
+
+/// The window a scroll names (list-scroll revision, 2026-11-30): the
+/// slice of a `len`-row list that starts at `start` under the `rows`
+/// budget, wherever the selection sits. [`visible_window`] keeps the
+/// selection on a content row; this one does not, which is what lets a
+/// drag or a wheel roll the highlight off the card. `start` clamps to
+/// the last window, so a start from a longer list re-clamps after a
+/// mid-gesture shrink. The slots come from [`window_slots`], the one
+/// source, so the `…` rows land exactly where the sticky rule draws them
+/// at the same start.
+pub fn scrolled_window(len: usize, rows: usize, start: usize) -> Viewport {
+    let visible = window_slots(len, rows);
+    let start = start.min(len.saturating_sub(visible));
+    let (top, bottom) = (start > 0, start + visible < len);
+    Viewport {
+        start,
+        content: visible - top as usize - bottom as usize,
+        top,
+        bottom,
+    }
+}
+
+/// The slots a `len`-long list gets under a `rows` budget: all of it
+/// while it fits the budget plus [`ROWS_SLACK`], the budget plus one
+/// slot per truncatable edge beyond that. [`visible_window`]'s own
+/// source, so the keyboard walk and a scrub agree on the window's size
+/// through the same rule.
+fn window_slots(len: usize, rows: usize) -> usize {
+    if len > rows {
+        (rows + ROWS_SLACK).min(len)
+    } else {
+        len
     }
 }
 
@@ -1860,6 +2399,11 @@ pub fn overlay_model(
     let sel = entries.iter().position(|&handle| handle == selected)?;
     let mut rows = Vec::with_capacity(entries.len());
     let mut bands = Vec::with_capacity(entries.len());
+    // The title budget is known before any title is measured, so the
+    // card stays single-pass under a ceiling (max-width, 2026-11-29);
+    // a card that will carry the bar pays for its column first
+    // (list-scroll revision, 2026-11-30).
+    let budget = title_budget(windowing, profile, barred_card(windowing, entries.len()));
     for (index, &handle) in entries.iter().enumerate() {
         // Unreachable in practice: the sequence draws from this same
         // snapshot.
@@ -1871,6 +2415,7 @@ pub fn overlay_model(
             &mut text,
             scale,
             profile.text,
+            budget,
         );
         rows.push(RowModel {
             title,
@@ -1954,11 +2499,16 @@ pub fn overlay_model_horizontal(
     }
     // The card is the tile grid: wide-short, the `…` tile inside the
     // slots (the spec's "card width = N × tile pitch"), floored at the
-    // caption's guarantee and (when the session carries one) the
-    // `width`/`min-width` floor; the floor only widens, the tiles stay
-    // left-aligned in the air it buys. The caption names the selected
-    // window: the commit target of a flat band is always a window.
-    let width = band_width(slots as u32).max(banding.width_floor.unwrap_or(0));
+    // caption's guarantee and the session's resolved floor (a live
+    // session always carries at least [`CARD_FLOOR_W`]); the floor only
+    // widens, the tiles stay left-aligned in the air it buys. The caption
+    // names the selected window: the commit target of a flat band is
+    // always a window.
+    let width = strip_width(
+        band_width(slots as u32),
+        banding.width_floor,
+        banding.width_ceil,
+    );
     let caption = compose_caption_at(
         rows.iter()
             .find(|row| row.selected)
@@ -1977,9 +2527,11 @@ pub fn overlay_model_horizontal(
         viewport: band,
         profile,
         horizontal: true,
+        hint_numbers: banding.hint_numbers,
         query: None,
         hovered: None,
         caption,
+        scrollbar: None,
     })
 }
 
@@ -2020,6 +2572,11 @@ pub fn overlay_model_grouped(
     let sel = visible.iter().position(|&index| index == selected)?;
     let mut rows = Vec::with_capacity(visible.len());
     let mut bands = Vec::with_capacity(visible.len());
+    // The ceiling's title budget, known before any row is measured, so
+    // the grouped card stays single-pass (max-width, 2026-11-29); a card
+    // that will carry the bar pays for its column first (list-scroll
+    // revision, 2026-11-30).
+    let budget = title_budget(windowing, profile, barred_card(windowing, visible.len()));
     // The hint ordinal: level-1 position (Ctrl). Children hint nothing.
     let mut level1 = 0;
     for &index in visible {
@@ -2039,6 +2596,7 @@ pub fn overlay_model_grouped(
                     &mut text,
                     scale,
                     profile.text,
+                    budget,
                 );
                 rows.push(RowModel {
                     title,
@@ -2079,6 +2637,7 @@ pub fn overlay_model_grouped(
                         &mut text,
                         scale,
                         profile.text,
+                        budget,
                     );
                     rows.push(RowModel {
                         title,
@@ -2099,6 +2658,7 @@ pub fn overlay_model_grouped(
                         &mut text,
                         scale,
                         profile.text,
+                        budget,
                     );
                     rows.push(RowModel {
                         title,
@@ -2199,7 +2759,11 @@ pub fn overlay_model_grouped_horizontal(
     // the strip is showing now, floored at the caption's guarantee and
     // (when the session carries one) the `width`/`min-width` floor;
     // the floor only widens, the strip stays left-aligned in it.
-    let width = band_width(width_slots as u32).max(banding.width_floor.unwrap_or(0));
+    let width = strip_width(
+        band_width(width_slots as u32),
+        banding.width_floor,
+        banding.width_ceil,
+    );
     // The caption names the commit target: a window tile's own title;
     // an app tile's MRU-front window's title (committing the app
     // activates that window; the parent row's handle is that window,
@@ -2232,9 +2796,11 @@ pub fn overlay_model_grouped_horizontal(
         viewport: window,
         profile,
         horizontal: true,
+        hint_numbers: banding.hint_numbers,
         query: None,
         hovered: None,
         caption,
+        scrollbar: None,
     })
 }
 
@@ -2243,15 +2809,21 @@ pub fn overlay_model_grouped_horizontal(
 /// kind's extras are geometry and ride in the same number so
 /// [`finish_model`] sees one width per row).
 ///
+/// `budget` is the row's title-band budget in logical px, computed
+/// once by [`title_budget`] before any title is measured, so the pass
+/// stays single (max-width, 2026-11-29). A row that has to truncate
+/// reserves the whole budget it was given, so a card fitted to a
+/// ceiling lands on the ceiling rather than a partial cell short.
+///
 /// The two backends are two honest faces of one budget: `Bitmap` folds
 /// and column-caps exactly as shipped (byte-identity at the default
 /// 12-px profile; the floor's every pin depends on it); `System`
 /// measures the un-folded title through the real font and pixel-budgets
 /// it (real glyphs, real accents, fallback chains) with the kind's
-/// extras paid out of the same [`TITLE_BAND_PX`] territory (the child
-/// indent and the parent's caret always fit, exactly as the column caps
-/// paid for them). `text_profile` chooses the cell and column budget, so
-/// a larger `font_size` fits fewer characters in the same band.
+/// extras paid out of the same budget (the child indent and the
+/// parent's caret always fit, exactly as the column caps paid for
+/// them). `text_profile` chooses the cell and column budget, so a
+/// larger `font_size` fits fewer characters in the same band.
 fn compose_title(
     title: &str,
     app_id: &str,
@@ -2259,19 +2831,21 @@ fn compose_title(
     text: &mut TextBackend<'_>,
     scale: u32,
     text_profile: TextProfile,
+    budget: u32,
 ) -> (String, u32) {
     // A parent's label is its app_id verbatim: no `display_title`
     // fallback (the grouping tree only parents non-empty app_ids, and
     // the floor's byte-identity keeps the raw path).
-    let label = |title: &str| -> String {
+    let row_label = |title: &str| -> String {
         if kind == RowKind::Parent {
             title.to_owned()
         } else {
             display_title(title, app_id)
         }
     };
+    let label = row_label(title);
     let cell = text_profile.cell();
-    let cols = text_profile.title_cols();
+    let cols = budget / text_profile.safe_size();
     match text {
         TextBackend::Bitmap => {
             let cap = match kind {
@@ -2279,10 +2853,16 @@ fn compose_title(
                 RowKind::Parent => cols.saturating_sub(text_profile.chevron_cols()),
                 RowKind::Leaf => cols,
             };
-            let folded = truncate_cols(fold_title(&label(title)), cap);
-            let band = folded.chars().count() as u32 * cell
-                + (kind == RowKind::Child) as u32 * TREE_INDENT
+            let full = fold_title(&label);
+            let truncated = full.chars().count() as u32 > cap;
+            let folded = truncate_cols(full, cap);
+            let extras = (kind == RowKind::Child) as u32 * TREE_INDENT
                 + (kind == RowKind::Parent) as u32 * text_profile.chevron_cols() * cell;
+            let band = if truncated {
+                budget
+            } else {
+                folded.chars().count() as u32 * cell + extras
+            };
             (folded, band)
         }
         TextBackend::System { system, query } => {
@@ -2291,12 +2871,18 @@ fn compose_title(
                 RowKind::Parent => text_profile.chevron_cols() * cell,
                 RowKind::Leaf => 0,
             };
-            let budget = text_profile.title_band().saturating_sub(extras) as f32;
+            let text_budget = budget.saturating_sub(extras) as f32;
             let (display, run) =
-                system.shape_budgeted(&label(title), *query, scale, budget, cell as f32);
+                system.shape_budgeted(&label, *query, scale, text_budget, cell as f32);
             // Ceiling: the card must be at least as wide as the ink it
-            // holds, whole logical px.
-            (display, run.width_px.ceil() as u32 + extras)
+            // holds, whole logical px. A truncated title reserves the
+            // whole budget instead, as on the Bitmap path.
+            let band = if display != label {
+                budget
+            } else {
+                run.width_px.ceil() as u32 + extras
+            };
+            (display, band)
         }
     }
 }
@@ -2369,7 +2955,16 @@ fn finish_model(
 ) -> Option<OverlayModel> {
     let band = bands.iter().copied().max().unwrap_or(0);
     let total = rows.len();
-    let viewport = visible_window(total, sel, windowing.rows, windowing.prev);
+    // One choice, two rules (list-scroll revision, 2026-11-30): a
+    // scroll's window is built where the user rolled it, the selection
+    // notwithstanding; every other rebuild keeps the selection on a
+    // content row. A scrolled window must not pass through
+    // `visible_window`: its clamp would pull the window back to the
+    // selection.
+    let viewport = match windowing.scroll {
+        Some(start) => scrolled_window(total, windowing.rows, start),
+        None => visible_window(total, sel, windowing.rows, windowing.prev),
+    };
     let mut windowed =
         Vec::with_capacity(viewport.top as usize + viewport.content + viewport.bottom as usize);
     if viewport.top {
@@ -2382,16 +2977,37 @@ fn finish_model(
     }
     let count = windowed.len() as u32;
     // The title band's width is the widest row's own measure, columns ×
-    // TEXT_W on the Bitmap floor, measured ink on System, under the same
-    // ceiling: the band never exceeds MAX_COLS × TEXT_W (the compile-time
-    // pin above its formula). The card adds its chrome and, when the
-    // session carries one, the `width`/`min-width` floor; the floor only
-    // widens, so the ceiling caps the title's ink, never the card; rows
-    // stay left-aligned and the hint band right-anchors to the wider
-    // edge, the band's floored-width behavior on end.
+    // TEXT_W on the Bitmap floor, measured ink on System. The card adds
+    // its chrome and, while the bar paints, its own column; caps at the
+    // session's ceiling; then takes the session's resolved floor (a live
+    // session always carries at least [`CARD_FLOOR_W`]): the minimum
+    // wins, so a ceiling below the floor cannot shrink the card under it
+    // (max-width, 2026-11-29). Rows stay left-aligned and the hint band
+    // right-anchors to the wider edge, the band's floored-width behavior
+    // on end. With the numbers hidden the band is not reserved at all
+    // (hint-toggle, 2026-11-29): the card narrows by it and the title
+    // keeps its ceiling. The bar's 20-px column rides the same
+    // arithmetic (list-scroll revision, 2026-11-30): the ceiling covers
+    // it, so a barred card under a tight ceiling pays out of the title
+    // budget, and the floor still wins.
     let cell = profile.text.cell();
-    let width = (2 * PAD_X + ICON + ICON_GAP + band + HINT_GAP + HINT_COLS * cell)
+    let chrome = card_chrome(windowing.hint_numbers, cell);
+    let gutter = if barred_card(windowing, total) {
+        SCROLLBAR_GUTTER
+    } else {
+        0
+    };
+    let width = (chrome + gutter + band)
+        .min(windowing.width_ceil.unwrap_or(u32::MAX))
         .max(windowing.width_floor.unwrap_or(0));
+    // The bar exists exactly when the session asks for it and the
+    // windowed card hides rows at either edge (list-scroll,
+    // 2026-11-29). Its geometry reads the settled width and the slots
+    // this rebuild drew.
+    let scrollbar = windowing
+        .scrollbar
+        .then(|| scrollbar_for(width, viewport, total, profile))
+        .flatten();
     Some(OverlayModel {
         workspace: String::new(),
         rows: windowed,
@@ -2403,11 +3019,13 @@ fn finish_model(
         viewport,
         profile,
         horizontal: false,
+        hint_numbers: windowing.hint_numbers,
         query: None,
         hovered: None,
         // Vertical cards paint no caption; the field stays empty and
         // the horizontal-only paint never sees them.
         caption: String::new(),
+        scrollbar,
     })
 }
 
@@ -2437,9 +3055,30 @@ pub fn no_matches_model(
     query: &str,
     profile: StyleProfile,
     width_floor: Option<u32>,
+    width_ceil: Option<u32>,
 ) -> Option<OverlayModel> {
+    // Built without a session's decision: the verdict card keeps its
+    // band.
+    let windowing = Windowing {
+        rows: DEFAULT_ROWS,
+        width_floor,
+        width_ceil,
+        prev: None,
+        hint_numbers: true,
+        scrollbar: false,
+        scroll: None,
+    };
+    let budget = title_budget(windowing, profile, false);
     let mut text = TextBackend::Bitmap;
-    let (title, band) = compose_title("no matches", "", RowKind::Leaf, &mut text, 2, profile.text);
+    let (title, band) = compose_title(
+        "no matches",
+        "",
+        RowKind::Leaf,
+        &mut text,
+        2,
+        profile.text,
+        budget,
+    );
     let row = RowModel {
         title,
         icon: None,
@@ -2450,17 +3089,7 @@ pub fn no_matches_model(
         hint: None,
         expanded: false,
     };
-    let model = finish_model(
-        vec![row],
-        0,
-        Windowing {
-            rows: DEFAULT_ROWS,
-            width_floor,
-            prev: None,
-        },
-        profile,
-        vec![band],
-    )?;
+    let model = finish_model(vec![row], 0, windowing, profile, vec![band])?;
     Some(with_query(model, query))
 }
 
@@ -2505,9 +3134,26 @@ fn strip_text(query: &str, cols: u32) -> String {
 /// math and the zero-query identity pin headlessly.
 pub fn with_query(mut model: OverlayModel, query: &str) -> OverlayModel {
     let cell = model.profile.text.cell();
-    model.height += strip_height_at(&Some(query.to_string()), model.profile.rhythm, cell);
+    let strip = strip_height_at(&Some(query.to_string()), model.profile.rhythm, cell);
+    model.height += strip;
+    // The strip is paid above the rows, so the bar rides down with
+    // them: the thumb always describes the rows it is drawn beside.
+    shift_scrollbar(&mut model, strip);
     model.query = Some(strip_text(query, model.profile.text.title_cols()));
     model
+}
+
+/// Moves the model's scroll bar down by `dy` logical px: the seam that
+/// pays for a line above the rows (the query strip, the workspace
+/// label) shifts the bar with them (list-scroll, 2026-11-29).
+fn shift_scrollbar(model: &mut OverlayModel, dy: u32) {
+    let Some(bar) = model.scrollbar.as_mut() else {
+        return;
+    };
+    bar.track.1 += dy;
+    bar.track.3 += dy;
+    bar.thumb.1 += dy;
+    bar.thumb.3 += dy;
 }
 
 /// The workspace label's line at one rhythm and text size: the label's
@@ -2543,7 +3189,11 @@ pub fn with_workspace(
         // caption's line untouched above.
         model.height += WS_LABEL_GAP + ws_label_cell_at(cell);
     } else {
-        model.height += ws_label_height_at(model.profile.rhythm, cell);
+        let label = ws_label_height_at(model.profile.rhythm, cell);
+        model.height += label;
+        // The label's line is paid above the rows too: the bar follows
+        // them (list-scroll, 2026-11-29).
+        shift_scrollbar(&mut model, label);
     }
     model
 }
@@ -2569,6 +3219,13 @@ fn edge_spans(ly: u32, lh: u32, lw: u32, reach: u32) -> [(u32, u32); 2] {
 /// icons, and the border hairline last so the stroke reads above the
 /// selection. Every device pixel inside `width`/`height` is written;
 /// coordinates outside are skipped, so an oversized canvas is harmless.
+///
+/// Returns, per row, the logical x where that row's disclosure caret
+/// target begins (the title's ink end), `None` on every row that
+/// painted no caret (disclosure, 2026-11-30); empty on a horizontal
+/// card, which paints none. The pointer hit-tests this record instead
+/// of re-deriving the title layout, so a target never exists where the
+/// mark did not paint.
 // Nine render inputs: the text backend joined the seam beside the
 /// windowing and the shape profile (the geometry follow's note).
 #[expect(clippy::too_many_arguments)]
@@ -2581,7 +3238,7 @@ pub fn render(
     scale: u32,
     palette: &Palette,
     mut text: TextBackend<'_>,
-) {
+) -> Vec<Option<u32>> {
     // Unreachable in production (render_scale clamps with max(2, ·)),
     // but render is pub: fail loudly in debug, clamp in release, never
     // divide by zero.
@@ -2589,6 +3246,15 @@ pub fn render(
     let scale = scale.max(1);
     let lw = width / scale;
     let lh = height / scale;
+    // The content column (list-scroll revision, 2026-11-30): the bar's
+    // own strip is the only part the rows never paint into, so every
+    // row, title, hint and continuation element lays out against this
+    // narrower width while the card's fill and border still span `lw`.
+    let cw = if model.scrollbar.is_some() {
+        lw.saturating_sub(SCROLLBAR_GUTTER)
+    } else {
+        lw
+    };
     // The shape the model was built under: every radius and rhythm
     // below reads the profile, so the render always matches the
     // geometry `row_at` addresses (the constants are only the default
@@ -2758,8 +3424,15 @@ pub fn render(
             &outer,
             &inner,
         );
-        return;
+        // Horizontal cards paint no caret: their disclosure is the
+        // selection-derived run, so there is no target to return.
+        return Vec::new();
     }
+    // The caret target each row paints (disclosure, 2026-11-30): filled
+    // below, where the title's ink end is known, and read by the
+    // pointer's hit test. One entry per row, `None` unless a caret
+    // actually paints.
+    let mut caret_left = vec![None; model.rows.len()];
     // The workspace label's line (workspace-label W3, 2026-11-09; the
     // thumbnail's edge since W8): the reserved twin above the query
     // strip: the name left-aligned at `PAD_X`, the icon column's own
@@ -2802,7 +3475,7 @@ pub fn render(
                     palette.text,
                     left,
                     baseline,
-                    lw.saturating_sub(PAD_X),
+                    cw.saturating_sub(PAD_X),
                 );
             }
         }
@@ -2817,7 +3490,7 @@ pub fn render(
     let strip = strip_height_at(&model.query, rhythm, cell);
     if let Some(query) = &model.query {
         let strip_y = rhythm.pad_y + label_line + STRIP_PAD_Y;
-        let title_edge = lw.saturating_sub(PAD_X + HINT_GAP + HINT_COLS * cell);
+        let title_edge = cw.saturating_sub(PAD_X + hint_band_width(model.hint_numbers, cell));
         let title_x = PAD_X + ICON + ICON_GAP;
         let text_end = match &mut text {
             TextBackend::Bitmap => {
@@ -2864,7 +3537,7 @@ pub fn render(
         // height; static, the motion vocabulary's one-line budget
         // spent elsewhere.
         let caret_x = text_end + STRIP_CARET_GAP;
-        if caret_x + STRIP_CARET_W <= lw {
+        if caret_x + STRIP_CARET_W <= cw {
             for ly in strip_y..strip_y + cell {
                 for dy in 0..scale {
                     let y = ly * scale + dy;
@@ -2881,21 +3554,23 @@ pub fn render(
     for (index, row) in model.rows.iter().enumerate() {
         let top =
             rhythm.pad_y + label_line + strip + index as u32 * (rhythm.row_h + rhythm.row_gap);
-        // Continuation row: the `…` glyph card-centered on the titles'
-        // own line. Re-pinned 2026-11-14 (more-tile-prominence.md §5
-        // L1+L2): the glyph moved from the muted derivation to the full
-        // text ink (the hint color never survived a light-backdrop
-        // glance (3.60:1, below AA)) and the row's pip territory now
-        // carries the hidden count, muted like every pip. Nothing else
-        // paints on this row: no band, no icon, no title, no hint. The
-        // glyph paints `TEXT_W` wide, so
-        // its box centers on `TEXT_W` exactly as `dots_y` centers on
-        // `TEXT_H`; centering on the font cell biased the ink 2 px right
-        // of the card's center line. Frozen 2026-11-08 on the LV3 sheet
-        // after a two-round preview loop (the TH4 pattern): card-centered
-        // placement and the font's own glyph at text scale stand as
-        // built: the native-resolution round passed both palettes over
-        // both backdrops at even perceived weight.
+        // Continuation row: the `…` glyph centered on the content
+        // column's title line. Re-pinned 2026-11-14
+        // (more-tile-prominence.md §5 L1+L2): the glyph moved from the
+        // muted derivation to the full text ink (the hint color never
+        // survived a light-backdrop glance (3.60:1, below AA)) and the
+        // row's pip territory now carries the hidden count, muted like
+        // every pip. Nothing else paints on this row: no band, no icon,
+        // no title, no hint. The glyph paints `TEXT_W` wide, so its box
+        // centers on `TEXT_W` exactly as `dots_y` centers on `TEXT_H`;
+        // centering on the font cell biased the ink 2 px right of the
+        // content column's center line. Frozen 2026-11-08 on the LV3
+        // sheet after a two-round preview loop (the TH4 pattern): the
+        // content column's center (the card's own before the bar's
+        // column, list-scroll revision 2026-11-30) and the font's own
+        // glyph at text scale stand as built: the native-resolution
+        // round passed both palettes over both backdrops at even
+        // perceived weight.
         if row.handle.is_none() {
             // A titled addressable-nothing is the no-matches verdict
             // (`type-filter`): its words paint in the muted derivation (
@@ -2937,7 +3612,7 @@ pub fn render(
                             palette.muted,
                             verdict_x,
                             baseline,
-                            lw.saturating_sub(PAD_X),
+                            cw.saturating_sub(PAD_X),
                         );
                     }
                 }
@@ -2945,7 +3620,7 @@ pub fn render(
             }
             match &mut text {
                 TextBackend::Bitmap => {
-                    let dots_x = lw.saturating_sub(cell) / 2;
+                    let dots_x = cw.saturating_sub(cell) / 2;
                     let dots_y = top + rhythm.row_h.saturating_sub(cell) / 2;
                     draw_glyph(
                         canvas,
@@ -2958,12 +3633,12 @@ pub fn render(
                     );
                 }
                 TextBackend::System { system, query } => {
-                    // The font's own `…` on the card-centered line: the
-                    // measured ink centers on the card (the LV3
-                    // card-centered rule, now against real metrics),
+                    // The font's own `…` on the content column's center:
+                    // the measured ink centers on the titles' column (the
+                    // LV3 card-centered rule, now against real metrics),
                     // the baseline by the ink box.
                     let run = system.shape("…", *query, scale, cell as f32);
-                    let dots_x = lw.saturating_sub(run.width_px.ceil() as u32) / 2;
+                    let dots_x = cw.saturating_sub(run.width_px.ceil() as u32) / 2;
                     let baseline =
                         top + crate::text::centering(run.ascent_px, run.descent_px, rhythm.row_h);
                     paint_run(
@@ -2975,7 +3650,7 @@ pub fn render(
                         palette.text,
                         dots_x,
                         baseline,
-                        lw,
+                        cw,
                     );
                 }
             }
@@ -2989,7 +3664,7 @@ pub fn render(
                 let pips = row.count.min(PIP_MAX) as u32;
                 let pip_y = top + rhythm.row_h - rhythm.row_pad_y - PIP_SIDE;
                 let span = (pips - 1) * PIP_STEP;
-                let first_x = lw / 2 - span / 2 - PIP_SIDE / 2;
+                let first_x = cw / 2 - span / 2 - PIP_SIDE / 2;
                 paint_pips(canvas, stride, scale, first_x, pip_y, pips, palette.muted);
             }
             continue;
@@ -3004,11 +3679,11 @@ pub fn render(
             // profile's `pad_y + SELECT_INSET ≥ radius` holds the band
             // clear of the card's corner arcs, so the card mask
             // doesn't ride along.
-            let band_w = lw.saturating_sub(2 * SELECT_INSET);
+            let band_w = cw.saturating_sub(2 * SELECT_INSET);
             for ly in top..top + rhythm.row_h {
                 for dy in 0..scale {
                     let y = ly * scale + dy;
-                    for lx in SELECT_INSET..lw.saturating_sub(SELECT_INSET) {
+                    for lx in SELECT_INSET..cw.saturating_sub(SELECT_INSET) {
                         let cov = shape_cov(
                             lx - SELECT_INSET,
                             ly - top,
@@ -3059,24 +3734,26 @@ pub fn render(
                 );
             }
         }
-        // The × reveal (`close-window`): pointer presence on a window
-        // row claims the icon's top-right corner, the same knockout
-        // badge the horizontal tiles paint, so the affordance is one
-        // vocabulary on both cards. Headers and continuations never
-        // reveal, whatever the pointer does.
+        // The × reveal (`close-window`, `group-close`): pointer
+        // presence on a row with a window claims the icon's top-right
+        // corner, the same knockout badge the horizontal tiles paint,
+        // so the affordance is one vocabulary on both cards and on app
+        // rows and window rows alike. Continuations never reveal,
+        // whatever the pointer does.
         if model.hovered == Some(index) && closeable(row) {
             paint_close_badge(canvas, stride, scale, cell_x, cell_y, ICON, palette);
         }
         // Title: vertically centered against the row, stopping at the
-        // title band's right edge; the hint's territory is its own, so
-        // even a max-cols title can never touch a hint (the model sizes
-        // for the band; the edge guard is the defense in depth). The
-        // match also fixes the row's text line for the hint below: on
-        // Bitmap that is the TEXT_H cell's top y, on System the shaped
-        // run's baseline (each backend's own anchor) and `title_end`
-        // is where the title's ink stopped (the caret's clearing
-        // measures from it).
-        let title_edge = lw.saturating_sub(PAD_X + HINT_GAP + HINT_COLS * cell);
+        // title band's right edge: the hint band's while the numbers
+        // show, the card's own padding while they are hidden. The
+        // hint's territory is its own, so even a max-cols title can
+        // never touch a hint (the model sizes for the band; the edge
+        // guard is the defense in depth). The match also fixes the
+        // row's text line for the hint below: on Bitmap that is the
+        // TEXT_H cell's top y, on System the shaped run's baseline
+        // (each backend's own anchor) and `title_end` is where the
+        // title's ink stopped (the caret's clearing measures from it).
+        let title_edge = cw.saturating_sub(PAD_X + hint_band_width(model.hint_numbers, cell));
         let title_x = cell_x + ICON + ICON_GAP;
         let (text_line_y, title_end) = match &mut text {
             TextBackend::Bitmap => {
@@ -3157,18 +3834,27 @@ pub fn render(
                     CHEVRON_SCALE * scale,
                     palette.text,
                 );
+                // The target records the mark that painted: the zone
+                // begins where the title's ink stopped, one clearing
+                // ahead of the glyph (`CHEVRON_ZONE_W` spends the other
+                // side of it past the mark).
+                caret_left[index] = Some(title_end);
             }
         }
         // Hint: the row's own number digit, right-aligned in the band
-        // the card always reserves and vertically centered on the
-        // titles' own line (`text_line_y`: the Bitmap cell top, the
-        // System baseline). Rows past nine paint nothing; every
-        // displayed hint is a wired key (the model's [`RowHint`] is
-        // that truth's single source, paired with `key_input`). The
-        // digit stays put under pointer presence: the × lives on the
-        // icon now, in its own corner, and never takes the band.
-        if let Some(label) = row.hint.map(RowHint::digit) {
-            let band_right = lw.saturating_sub(PAD_X);
+        // the card reserves while the numbers show (the model's flag;
+        // a hidden model keeps its rows' chords and paints none of
+        // them) and vertically centered on the titles' own line
+        // (`text_line_y`: the Bitmap cell top, the System baseline).
+        // Rows past nine paint nothing; every displayed hint is a wired
+        // key (the model's [`RowHint`] is that truth's single source,
+        // paired with `key_input`). The digit stays put under pointer
+        // presence: the × lives on the icon now, in its own corner, and
+        // never takes the band.
+        if model.hint_numbers
+            && let Some(label) = row.hint.map(RowHint::digit)
+        {
+            let band_right = cw.saturating_sub(PAD_X);
             match &mut text {
                 TextBackend::Bitmap => {
                     let mut hx = band_right.saturating_sub(label.chars().count() as u32 * cell);
@@ -3206,6 +3892,14 @@ pub fn render(
             }
         }
     }
+    // The scroll bar's thumb (list-scroll, 2026-11-29): the hint
+    // digits' muted ink, rounded by the same coverage sampler as every
+    // shape. Thumb only: no track, no groove, no motion. Painted after
+    // the rows and before the border, so it sits over the card the way
+    // every mark does.
+    if let Some(bar) = &model.scrollbar {
+        paint_scrollbar_thumb(canvas, stride, scale, bar, palette);
+    }
     border_ring(
         canvas,
         stride,
@@ -3217,6 +3911,7 @@ pub fn render(
         &outer,
         &inner,
     );
+    caret_left
 }
 
 /// The hairline border ring, last on both axes: inside the card but
@@ -3418,8 +4113,11 @@ fn render_band(
         // The corner badge: the chord's digit alone, the chord's own
         // muted color, top-left of the tile's badge row (CL4-frozen
         // placement, 2026-11-08; digit-only since glance-tiles G2,
-        // 2026-11-09).
-        if let Some(hint) = tile.hint {
+        // 2026-11-09). A hidden-numbers model skips it: the tile keeps
+        // its chord and its cell and paints no digit (hint-toggle).
+        if model.hint_numbers
+            && let Some(hint) = tile.hint
+        {
             let label = hint.digit();
             match text {
                 TextBackend::Bitmap => {
@@ -3453,12 +4151,10 @@ fn render_band(
                 }
             }
         }
-        // The × reveal (`close-window`): pointer presence on a window
-        // tile claims the top-right corner of its icon, the same
-        // knockout badge the vertical rows paint. App tiles (group
-        // headers) and the `…` tile never reveal, whatever the pointer
-        // does; app tiles still close their front window through
-        // Alt+minus.
+        // The × reveal (`close-window`, `group-close`): pointer
+        // presence on a tile with a window claims the top-right corner
+        // of its icon, the same knockout badge the vertical rows paint.
+        // App tiles reveal like window tiles; the `…` tile never does.
         if model.hovered == Some(index) && closeable(tile) {
             paint_close_badge(
                 canvas,
@@ -3983,16 +4679,60 @@ pub enum PointerInput {
     /// motion, addressing the handle captured at the press. Presses on
     /// continuation rows queue nothing.
     Click { handle: Handle },
-    /// Left-button press inside the hovered row's × zone
-    /// (`close-window`): close that row's window: the handle captured
-    /// at the press, the same event-time resolution
-    /// [`PointerInput::Click`] carries. The boundary's click split
-    /// produces this only on the vertical card's window rows; every
-    /// other press activates.
-    Close { handle: Handle },
+    /// Left-button press inside a row's × zone (`close-window`,
+    /// `group-close`): close the row's windows: the handle captured at
+    /// the press, the same event-time resolution
+    /// [`PointerInput::Click`] carries, and whether the row is an app
+    /// row, whose press closes every window of the app. The boundary's
+    /// click split produces this only inside a content row's badge;
+    /// every other press activates.
+    Close { handle: Handle, app: bool },
+    /// Left-button press inside a parent row's disclosure caret
+    /// (disclosure, 2026-11-30): toggle the app's group. `row` is the
+    /// card row the press addressed, the event-time index a grouped
+    /// session maps through its stored visible sequence. Expanding
+    /// keeps the selection on the entry and reveals its first child;
+    /// collapsing holds the entry selected too. Only the caret's own
+    /// column produces this; every other press on the row still
+    /// activates the app's front window ([`PointerInput::Click`]).
+    Disclose { row: usize },
     /// One discrete wheel notch, riding the existing [`Direction`]
     /// vocabulary.
     Wheel(Direction),
+    /// A wheel click on a tall card that rolls (list-scroll revision,
+    /// 2026-11-30): signed whole rows, one input per axis event
+    /// (`notches × WHEEL_ROWS_PER_NOTCH`), relative to the window the
+    /// card shows when the daemon reads it. The card rolls and the
+    /// selection stays where it is. A card that fits queues nothing;
+    /// the strip keeps queuing [`PointerInput::Wheel`] per click.
+    Roll { rows: isize },
+    /// Left-button press on the tall card's scroll bar (list-scroll,
+    /// 2026-11-29): the drag begins. The boundary records the pointer's
+    /// carry into the thumb (its distance from the grabbed thumb's top)
+    /// and this input carries no data: the session changes nothing until
+    /// motion yields a [`PointerInput::Scroll`]. A press on the bar is
+    /// never a [`PointerInput::Click`] or a [`PointerInput::Close`].
+    DragStart,
+    /// Motion while the bar's drag is held (list-scroll revision,
+    /// 2026-11-30): the window under the thumb, whole windows, read from
+    /// the live model at event receipt. The card rolls to that window and
+    /// the selection stays where it is, so it may leave the card.
+    Scroll { start: usize },
+    /// The drag's button release (list-scroll, 2026-11-29): the gesture
+    /// ends and the boundary forgets the carry. The session keeps the
+    /// selection and window the drag left; nothing is committed and
+    /// nothing closes.
+    DragEnd,
+}
+
+impl PointerInput {
+    /// Whether this input folds into a roll (list-scroll revision,
+    /// 2026-11-30): the drag's window and the wheel's rows. The daemon's
+    /// cut of a pointer batch is the one place that asks; every other
+    /// input runs once the fold ahead of it is applied.
+    pub fn is_scroll(&self) -> bool {
+        matches!(self, Self::Scroll { .. } | Self::Roll { .. })
+    }
 }
 
 /// Pure hover-selection policy: which [`PointerInput::Hover`]
@@ -4637,7 +5377,14 @@ mod tests {
         crate::icons::Cache::with_entries(Vec::new(), Box::new(|_name, _size| None))
     }
 
-    fn build(snap: &Snapshot, selected: Handle, scope: Scope) -> Option<OverlayModel> {
+    /// [`build`] at one hint-number decision (hint-toggle N2): the tall
+    /// card with its band reserved (`true`, the default card) or dropped.
+    fn build_at_hints(
+        snap: &Snapshot,
+        selected: Handle,
+        scope: Scope,
+        hint_numbers: bool,
+    ) -> Option<OverlayModel> {
         overlay_model(
             snap,
             &snap.visible,
@@ -4650,10 +5397,18 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
+    }
+
+    fn build(snap: &Snapshot, selected: Handle, scope: Scope) -> Option<OverlayModel> {
+        build_at_hints(snap, selected, scope, true)
     }
 
     /// [`build`] with the session's width floor carried (`width` /
@@ -4676,7 +5431,44 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
+            },
+            TextBackend::Bitmap,
+        )
+    }
+
+    /// [`build`] with the session's width bounds carried (max-width X3):
+    /// the floor and the ceiling together, and the hint-number
+    /// decision, so the card's clamping arithmetic reads in one place.
+    fn build_bounded(
+        snap: &Snapshot,
+        selected: Handle,
+        scope: Scope,
+        width_floor: Option<u32>,
+        width_ceil: Option<u32>,
+        hint_numbers: bool,
+    ) -> Option<OverlayModel> {
+        overlay_model(
+            snap,
+            &snap.visible,
+            selected,
+            scope,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Windowing {
+                rows: DEFAULT_ROWS,
+                width_floor,
+                width_ceil,
+                prev: None,
+                hint_numbers,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -4686,6 +5478,12 @@ mod tests {
     /// its stride. The dark palette is the behavior TH1 pinned; light
     /// lands in TH2.
     fn rendered(model: &OverlayModel, scale: u32) -> (Vec<u8>, u32) {
+        rendered_with(model, scale, &Palette::dark())
+    }
+
+    /// [`rendered`] under an explicit palette: the bar's ink is judged
+    /// on both polarities (list-scroll L3).
+    fn rendered_with(model: &OverlayModel, scale: u32, palette: &Palette) -> (Vec<u8>, u32) {
         let (w, h) = (model.width * scale, model.height * scale);
         let stride = w * 4;
         let mut canvas = vec![0u8; (stride * h) as usize];
@@ -4696,7 +5494,7 @@ mod tests {
             h,
             stride,
             scale,
-            &Palette::dark(),
+            palette,
             TextBackend::Bitmap,
         );
         (canvas, stride)
@@ -4888,6 +5686,7 @@ mod tests {
             &mut text,
             2,
             TextProfile::new(FONT_SIZE_MIN),
+            TextProfile::new(FONT_SIZE_MIN).title_band(),
         );
         let large = compose_title(
             &title,
@@ -4896,6 +5695,7 @@ mod tests {
             &mut text,
             2,
             TextProfile::new(FONT_SIZE_MAX),
+            TextProfile::new(FONT_SIZE_MAX).title_band(),
         );
         assert_eq!(
             small.0.chars().count(),
@@ -4934,7 +5734,15 @@ mod tests {
     fn a_larger_text_profile_addresses_the_rows_it_paints() {
         let profile = StyleProfile::default().with_text(TextProfile::new(FONT_SIZE_MAX));
         let mut text = TextBackend::Bitmap;
-        let (title, band) = compose_title("Airlock", "", RowKind::Leaf, &mut text, 2, profile.text);
+        let (title, band) = compose_title(
+            "Airlock",
+            "",
+            RowKind::Leaf,
+            &mut text,
+            2,
+            profile.text,
+            profile.text.title_band(),
+        );
         let row = RowModel {
             title,
             ..RowModel::default()
@@ -4945,7 +5753,11 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             profile,
             vec![band],
@@ -4968,7 +5780,15 @@ mod tests {
     fn render_paints_a_larger_text_card() {
         let profile = StyleProfile::default().with_text(TextProfile::new(FONT_SIZE_MAX));
         let mut text = TextBackend::Bitmap;
-        let (title, band) = compose_title("Airlock", "", RowKind::Leaf, &mut text, 2, profile.text);
+        let (title, band) = compose_title(
+            "Airlock",
+            "",
+            RowKind::Leaf,
+            &mut text,
+            2,
+            profile.text,
+            profile.text.title_band(),
+        );
         let row = RowModel {
             title,
             handle: Some(Handle(1)),
@@ -4981,7 +5801,11 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             profile,
             vec![band],
@@ -5158,7 +5982,11 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -5197,7 +6025,11 @@ mod tests {
                 Windowing {
                     rows: DEFAULT_ROWS,
                     width_floor: None,
+                    width_ceil: None,
                     prev: None,
+                    hint_numbers: true,
+                    scrollbar: false,
+                    scroll: None,
                 },
                 TextBackend::Bitmap,
             )
@@ -5231,7 +6063,11 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -5318,7 +6154,11 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -5506,6 +6346,199 @@ mod tests {
         )
         .expect("eligible windows exist");
         assert_eq!(over.width, content + 96, "the floor above widens");
+        // The shipped structural floor reaches a caller that passes it,
+        // which is what the serve loop does on every open.
+        let shipped = build_floored(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            Some(CARD_FLOOR_W),
+        )
+        .expect("eligible windows exist");
+        assert_eq!(
+            shipped.width, CARD_FLOOR_W,
+            "the structural floor widens a short card to the shared minimum"
+        );
+    }
+
+    #[test]
+    fn a_max_width_ceiling_sets_the_tall_cards_width_and_elides_titles() {
+        // The ceiling caps the card; the titles give way to fit. The
+        // widest title ends in the shipped `…` and its ink stops before
+        // the hint band's territory.
+        let ceiling = 600;
+        let long = "M".repeat(MAX_COLS as usize + 20);
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                &long,
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                2,
+            )],
+            Some(1),
+        );
+        let model = build_bounded(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            None,
+            Some(ceiling),
+            true,
+        )
+        .expect("eligible windows exist");
+        assert_eq!(model.width, ceiling, "the card is exactly the ceiling");
+        let title = &model.rows[0].title;
+        assert!(
+            title.ends_with('\u{2026}'),
+            "the widest title elides with …"
+        );
+        let chrome = 2 * PAD_X + ICON + ICON_GAP + HINT_GAP + HINT_COLS * TEXT_W;
+        assert!(
+            title.chars().count() as u32 * TEXT_W <= ceiling - chrome,
+            "the ink stops before the hint band"
+        );
+        assert!(
+            model.rows[0].title.chars().count() < long.chars().count(),
+            "the budget cut the title"
+        );
+    }
+
+    #[test]
+    fn a_ceiling_above_a_short_titles_width_changes_nothing() {
+        // A ceiling the content never approaches is a no-op: the card
+        // keeps today's width and rows.
+        let snap = long_snapshot(2);
+        let plain = build(&snap, Handle(1), Scope::CurrentWorkspace).expect("eligible");
+        let capped = build_bounded(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            None,
+            Some(600),
+            true,
+        )
+        .expect("eligible");
+        assert_eq!(capped.width, plain.width, "the ceiling only caps");
+        assert_eq!(capped.rows, plain.rows);
+    }
+
+    #[test]
+    fn a_grouped_card_under_a_ceiling_elides_parent_and_child_titles() {
+        let ceiling = 600;
+        let app = "app.alpha.with.the.longest.possible.identifier";
+        let snap = snapshot(
+            vec![
+                toplevel(
+                    1,
+                    "the very long first child title of this application",
+                    app,
+                    &[1],
+                    switcher::State::ACTIVATED,
+                    30,
+                ),
+                toplevel(
+                    2,
+                    "the very long second child title of this application",
+                    app,
+                    &[1],
+                    switcher::State::default(),
+                    20,
+                ),
+            ],
+            Some(1),
+        );
+        let model =
+            build_grouped_capped(&snap, 0, &[app], Some(ceiling), true).expect("visible rows");
+        assert_eq!(model.width, ceiling, "the grouped card is the ceiling");
+        assert_eq!(model.rows[0].kind, RowKind::Parent);
+        assert!(
+            model.rows[0].title.ends_with('\u{2026}'),
+            "the parent title elides"
+        );
+        assert_eq!(model.rows[1].kind, RowKind::Child);
+        assert!(
+            model.rows[1].title.ends_with('\u{2026}'),
+            "the child title elides"
+        );
+    }
+
+    #[test]
+    fn hidden_hint_numbers_give_the_title_the_bands_width_under_a_ceiling() {
+        // The ceiling is fixed, so dropping the reserved band hands its
+        // width to the title: the hidden card shows more characters.
+        let ceiling = 600;
+        let long = "M".repeat(MAX_COLS as usize + 20);
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                &long,
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                2,
+            )],
+            Some(1),
+        );
+        let shown = build_bounded(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            None,
+            Some(ceiling),
+            true,
+        )
+        .expect("eligible");
+        let hidden = build_bounded(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            None,
+            Some(ceiling),
+            false,
+        )
+        .expect("eligible");
+        assert_eq!(shown.width, ceiling);
+        assert_eq!(hidden.width, ceiling);
+        assert!(
+            hidden.rows[0].title.chars().count() > shown.rows[0].title.chars().count(),
+            "the dropped band's width goes to the title"
+        );
+        let hidden_chrome = 2 * PAD_X + ICON + ICON_GAP;
+        assert!(
+            hidden.rows[0].title.chars().count() as u32 * TEXT_W <= ceiling - hidden_chrome,
+            "the hidden card's ink still stops before the edge"
+        );
+    }
+
+    #[test]
+    fn a_ceiling_below_the_floor_keeps_the_floor() {
+        // The daemon raises such a ceiling before it reaches the card;
+        // the builder's own minimum-wins clamp keeps the invariant even
+        // for a synthetic caller.
+        let long = "M".repeat(MAX_COLS as usize + 20);
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                &long,
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                2,
+            )],
+            Some(1),
+        );
+        let model = build_bounded(
+            &snap,
+            Handle(1),
+            Scope::CurrentWorkspace,
+            Some(CARD_FLOOR_W),
+            Some(400),
+            true,
+        )
+        .expect("eligible");
+        assert_eq!(model.width, CARD_FLOOR_W, "the minimum wins");
     }
 
     #[test]
@@ -5810,6 +6843,287 @@ mod tests {
             tall.width, model.width,
             "the band never varies with row count"
         );
+    }
+
+    // --- Hidden hint numbers (hint-toggle N2) -----------------------------
+
+    #[test]
+    fn hint_band_width_is_the_gap_and_the_digit_or_nothing() {
+        // The band the tall card reserves: the gap plus the digit's own
+        // columns at the session's cell. Hidden, it reserves nothing.
+        for cell in [8, TEXT_W, 24] {
+            assert_eq!(hint_band_width(true, cell), HINT_GAP + HINT_COLS * cell);
+            assert_eq!(hint_band_width(false, cell), 0, "hidden at {cell} px");
+        }
+    }
+
+    #[test]
+    fn the_default_model_shows_its_hint_numbers() {
+        // `Default` is written by hand for this: a derived one would give
+        // the bool `false` and turn every `..Default::default()` literal
+        // into a hidden card.
+        assert!(OverlayModel::default().hint_numbers);
+    }
+
+    #[test]
+    fn a_hidden_hint_band_narrows_the_flat_card_by_the_band() {
+        // The same list with the numbers shown and hidden: the card loses
+        // exactly the band, a short title and a long one alike.
+        for (title, columns) in [("A", 1), ("WWWWWWW", 7)] {
+            let snap = snapshot(
+                vec![toplevel(
+                    1,
+                    title,
+                    "app.a",
+                    &[1],
+                    switcher::State::ACTIVATED,
+                    2,
+                )],
+                Some(1),
+            );
+            let shown = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, true)
+                .expect("eligible windows exist");
+            let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+                .expect("eligible windows exist");
+            assert!(shown.hint_numbers);
+            assert!(!hidden.hint_numbers);
+            assert_eq!(
+                shown.width,
+                2 * PAD_X + ICON + ICON_GAP + columns * TEXT_W + HINT_GAP + HINT_COLS * TEXT_W,
+                "{title:?}: the shown card"
+            );
+            assert_eq!(
+                hidden.width,
+                2 * PAD_X + ICON + ICON_GAP + columns * TEXT_W,
+                "{title:?}: the hidden card drops the band and nothing else"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hidden_hint_band_narrows_the_grouped_card_by_the_band() {
+        // The tree's own extras (the child's indent, the parent's caret
+        // terrace) stay in the budget; only the band goes.
+        let snap = grouped_snap();
+        let shown =
+            build_grouped_at_hints(&snap, 0, &["app.a"], true).expect("eligible windows exist");
+        let hidden =
+            build_grouped_at_hints(&snap, 0, &["app.a"], false).expect("eligible windows exist");
+        let chrome = 2 * PAD_X + ICON + ICON_GAP;
+        let tree_band = (5 * TEXT_W + CHEVRON_COLS * TEXT_W).max(7 * TEXT_W + TREE_INDENT);
+        assert_eq!(
+            shown.width,
+            chrome + HINT_GAP + HINT_COLS * TEXT_W + tree_band
+        );
+        assert_eq!(hidden.width, chrome + tree_band);
+    }
+
+    #[test]
+    fn a_ceiling_title_elides_at_the_same_column_without_the_band() {
+        // Titles keep their TITLE_BAND_PX ceiling: the card narrows by
+        // the band and the title never grows into it. The composed title
+        // is the same string both ways, so the ellipsis lands in the same
+        // column, and it paints there: the hidden card's title edge is
+        // its right padding, not a band.
+        let long = "W".repeat(MAX_COLS as usize + 5);
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                &long,
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                1,
+            )],
+            Some(1),
+        );
+        let shown = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, true)
+            .expect("eligible windows exist");
+        let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+            .expect("eligible windows exist");
+        assert_eq!(
+            shown.rows[0].title.chars().count() as u32,
+            MAX_COLS,
+            "the title stops at the column ceiling"
+        );
+        assert!(shown.rows[0].title.ends_with('…'));
+        assert_eq!(hidden.rows[0].title, shown.rows[0].title);
+        assert_eq!(shown.width - hidden.width, HINT_GAP + HINT_COLS * TEXT_W);
+
+        let ellipsis_x = (PAD_X + ICON + ICON_GAP + (MAX_COLS - 1) * TEXT_W) * 2;
+        let text_top = (PAD_Y + (ROW_H - TEXT_H) / 2) * 2;
+        let paints_text = |canvas: &[u8], stride: u32, x: u32| {
+            (text_top..text_top + TEXT_H * 2)
+                .any(|y| (x..x + TEXT_W * 2).any(|x| pixel(canvas, stride, x, y) == COLOR_TEXT))
+        };
+        for model in [&shown, &hidden] {
+            let (canvas, stride) = rendered(model, 2);
+            assert!(
+                paints_text(&canvas, stride, ellipsis_x),
+                "width {}: the ceiling column still paints",
+                model.width
+            );
+        }
+        // The shown twin still paints its digit beside the title.
+        let (canvas, stride) = rendered(&shown, 2);
+        assert!(
+            hint_band_points(0, shown.width)
+                .any(|(x, y)| pixel(&canvas, stride, x, y) == Palette::dark().muted),
+            "no hint beside the max-cols title"
+        );
+    }
+
+    #[test]
+    fn the_query_strip_runs_to_the_hidden_cards_own_edge() {
+        // The strip's clip guard is the titles' edge. On a hidden card
+        // that is the card's right padding: a long query paints every
+        // column that fits up to it and stops there. A card that still
+        // held a band back would stop the query two columns earlier.
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                "Front",
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                2,
+            )],
+            Some(1),
+        );
+        let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+            .expect("eligible windows exist");
+        let queried = with_query(hidden, &"W".repeat(MAX_COLS as usize + 5));
+        // The hidden card is its chrome plus the title's five columns;
+        // the strip holds the ellipsis and four more inside the padding.
+        assert_eq!(queried.width, 2 * PAD_X + ICON + ICON_GAP + 5 * TEXT_W);
+        let (canvas, stride) = rendered(&queried, 2);
+        let strip_top = (PAD_Y + STRIP_PAD_Y) * 2;
+        let title_x = PAD_X + ICON + ICON_GAP;
+        let block = TEXT_W * 2 / GLYPH_W;
+        let last_inside = (title_x + 4 * TEXT_W) * 2 + 6 * block;
+        let first_outside = (title_x + 5 * TEXT_W) * 2;
+        assert_eq!(
+            pixel(&canvas, stride, last_inside, strip_top),
+            COLOR_TEXT,
+            "the last column inside the card paints"
+        );
+        for y in strip_top..strip_top + TEXT_H * 2 {
+            assert_eq!(
+                pixel(&canvas, stride, first_outside, y),
+                COLOR_BACKGROUND,
+                "the right padding stays clear at y {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_paints_no_digit_on_a_hidden_model() {
+        // The rows still carry their chords (the input map reads them);
+        // only the paint is skipped: the hidden card paints exactly what
+        // the same rows paint with their chords cleared, while the shown
+        // twin paints a digit in the same cells.
+        let snap = snapshot(
+            vec![
+                toplevel(1, "Front", "app.a", &[1], switcher::State::ACTIVATED, 3),
+                toplevel(2, "Second", "app.b", &[1], switcher::State::default(), 2),
+                toplevel(3, "Third", "app.c", &[1], switcher::State::default(), 1),
+            ],
+            Some(1),
+        );
+        let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+            .expect("eligible windows exist");
+        let hints: Vec<Option<RowHint>> = hidden.rows.iter().map(|row| row.hint).collect();
+        assert_eq!(
+            hints,
+            vec![
+                Some(RowHint::Ctrl(1)),
+                Some(RowHint::Ctrl(2)),
+                Some(RowHint::Ctrl(3))
+            ],
+            "the model keeps every chord"
+        );
+        let mut bare = hidden.clone();
+        for row in &mut bare.rows {
+            row.hint = None;
+        }
+        assert_eq!(
+            rendered(&hidden, 2),
+            rendered(&bare, 2),
+            "a hidden card paints exactly what its rows paint without chords"
+        );
+        let shown = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, true)
+            .expect("eligible windows exist");
+        let (canvas, stride) = rendered(&shown, 2);
+        let muted = Palette::dark().muted;
+        for row in 0..shown.rows.len() {
+            assert!(
+                hint_band_points(row, shown.width)
+                    .any(|(x, y)| pixel(&canvas, stride, x, y) == muted),
+                "row {row}: the shown twin paints its digit"
+            );
+        }
+    }
+
+    #[test]
+    fn render_paints_no_digit_on_a_hidden_grouped_model() {
+        // A parent, its two children and two leaves: the parent and the
+        // leaves keep their chords on the model, the children never had
+        // one, and no row paints a digit.
+        let snap = grouped_snap();
+        let hidden =
+            build_grouped_at_hints(&snap, 1, &["app.a"], false).expect("eligible windows exist");
+        let hints: Vec<Option<RowHint>> = hidden.rows.iter().map(|row| row.hint).collect();
+        assert_eq!(
+            hints,
+            vec![
+                Some(RowHint::Ctrl(1)),
+                None,
+                None,
+                Some(RowHint::Ctrl(2)),
+                Some(RowHint::Ctrl(3))
+            ],
+            "the tree keeps the chords it carries today"
+        );
+        let mut bare = hidden.clone();
+        for row in &mut bare.rows {
+            row.hint = None;
+        }
+        assert_eq!(
+            rendered(&hidden, 2),
+            rendered(&bare, 2),
+            "a hidden card paints exactly what its rows paint without chords"
+        );
+        let shown =
+            build_grouped_at_hints(&snap, 1, &["app.a"], true).expect("eligible windows exist");
+        let (canvas, stride) = rendered(&shown, 2);
+        let muted = Palette::dark().muted;
+        for row in [0, 3, 4] {
+            assert!(
+                hint_band_points(row, shown.width)
+                    .any(|(x, y)| pixel(&canvas, stride, x, y) == muted),
+                "row {row}: the shown twin paints its digit"
+            );
+        }
+    }
+
+    #[test]
+    fn with_query_keeps_a_hidden_model_hidden() {
+        let snap = snapshot(
+            vec![toplevel(
+                1,
+                "Front",
+                "app.a",
+                &[1],
+                switcher::State::ACTIVATED,
+                2,
+            )],
+            Some(1),
+        );
+        let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+            .expect("eligible windows exist");
+        let queried = with_query(hidden, "fr");
+        assert!(!queried.hint_numbers);
+        assert_eq!(queried.width, 2 * PAD_X + ICON + ICON_GAP + 5 * TEXT_W);
     }
 
     #[test]
@@ -6431,11 +7745,13 @@ mod tests {
         snapshot(toplevels, Some(1))
     }
 
-    fn build_band(
+    /// [`build_band`] at one hint-number decision (hint-toggle N3).
+    fn build_band_at_hints(
         snap: &Snapshot,
         selected: Handle,
         tiles: usize,
         prev: Option<Viewport>,
+        hint_numbers: bool,
     ) -> Option<OverlayModel> {
         overlay_model_horizontal(
             snap,
@@ -6449,7 +7765,46 @@ mod tests {
             Banding {
                 tiles,
                 width_floor: None,
+                width_ceil: None,
                 prev,
+                hint_numbers,
+            },
+            TextBackend::Bitmap,
+        )
+    }
+
+    fn build_band(
+        snap: &Snapshot,
+        selected: Handle,
+        tiles: usize,
+        prev: Option<Viewport>,
+    ) -> Option<OverlayModel> {
+        build_band_at_hints(snap, selected, tiles, prev, true)
+    }
+
+    /// [`build_band_at_hints`] with the session's width ceiling carried
+    /// (max-width X4: the strip ignores it).
+    fn build_band_capped(
+        snap: &Snapshot,
+        selected: Handle,
+        tiles: usize,
+        width_ceil: Option<u32>,
+    ) -> Option<OverlayModel> {
+        overlay_model_horizontal(
+            snap,
+            &snap.visible,
+            selected,
+            Scope::CurrentWorkspace,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Banding {
+                tiles,
+                width_floor: None,
+                width_ceil,
+                prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -6553,7 +7908,9 @@ mod tests {
             Banding {
                 tiles: 4,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -6676,7 +8033,9 @@ mod tests {
                 Banding {
                     tiles: 3,
                     width_floor: floor,
+                    width_ceil: None,
                     prev: None,
+                    hint_numbers: true,
                 },
                 TextBackend::Bitmap,
             )
@@ -6983,9 +8342,11 @@ mod tests {
             viewport: Viewport::default(),
             profile: StyleProfile::default(),
             horizontal: true,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         }
     }
 
@@ -7082,7 +8443,9 @@ mod tests {
             Banding {
                 tiles: 2,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::System {
                 system: &mut composer,
@@ -7401,6 +8764,137 @@ mod tests {
         }
     }
 
+    // --- Hidden hint numbers on the strips (hint-toggle N3) ---------------
+
+    #[test]
+    fn a_hidden_banding_reaches_both_strip_models() {
+        // Both horizontal builders write the banding's decision onto the
+        // model and nothing else moves: the same tiles, the same chords
+        // on them, the same width and height. The badge sits inside the
+        // tile's own cell, so no tile reflows.
+        let snap = band_snapshot(4);
+        let shown = build_band(&snap, Handle(2), 4, None).expect("builds");
+        let hidden = build_band_at_hints(&snap, Handle(2), 4, None, false).expect("builds");
+        assert!(shown.hint_numbers);
+        assert!(!hidden.hint_numbers);
+        let hints: Vec<Option<RowHint>> = hidden.rows.iter().map(|row| row.hint).collect();
+        assert_eq!(
+            hints,
+            vec![
+                Some(RowHint::Ctrl(1)),
+                Some(RowHint::Ctrl(2)),
+                Some(RowHint::Ctrl(3)),
+                Some(RowHint::Ctrl(4))
+            ],
+            "the flat band's tiles keep their chords"
+        );
+        let mut expected = shown;
+        expected.hint_numbers = false;
+        assert_eq!(
+            hidden, expected,
+            "the flag is the whole difference on the flat band"
+        );
+
+        let (snap, closed, _open) = combined_fixture();
+        let shown = build_strip(&snap, &closed, 0, 4, 8).expect("builds");
+        let hidden = build_strip_at_hints(&snap, &closed, 0, 4, 8, false).expect("builds");
+        assert!(!hidden.hint_numbers);
+        let hints: Vec<Option<RowHint>> = hidden.rows.iter().map(|row| row.hint).collect();
+        assert_eq!(
+            hints,
+            vec![
+                Some(RowHint::Ctrl(1)),
+                Some(RowHint::Ctrl(2)),
+                Some(RowHint::Ctrl(3))
+            ],
+            "the grouped strip's tiles keep their chords"
+        );
+        let mut expected = shown;
+        expected.hint_numbers = false;
+        assert_eq!(
+            hidden, expected,
+            "the flag is the whole difference on the grouped strip"
+        );
+    }
+
+    #[test]
+    fn render_band_paints_no_badge_on_a_hidden_strip() {
+        // The tiles keep their chords on the model; only the badge paint
+        // is skipped. A hidden strip paints exactly what its tiles paint
+        // with their chords cleared, and the shown twin paints a digit in
+        // each hinted tile's badge cell.
+        let snap = band_snapshot(4);
+        let band_hidden = build_band_at_hints(&snap, Handle(2), 4, None, false).expect("builds");
+        let band_shown = build_band(&snap, Handle(2), 4, None).expect("builds");
+        let (snap, closed, _open) = combined_fixture();
+        let strip_hidden = build_strip_at_hints(&snap, &closed, 0, 4, 8, false).expect("builds");
+        let strip_shown = build_strip(&snap, &closed, 0, 4, 8).expect("builds");
+        let muted = Palette::dark().muted;
+        let badge_top = band_strip_top();
+        for (hidden, shown) in [(band_hidden, band_shown), (strip_hidden, strip_shown)] {
+            let mut bare = hidden.clone();
+            for tile in &mut bare.rows {
+                tile.hint = None;
+            }
+            assert!(
+                render_bitmap(&hidden) == render_bitmap(&bare),
+                "a hidden strip paints exactly what its tiles paint without chords"
+            );
+            assert_eq!((hidden.width, hidden.height), (shown.width, shown.height));
+            let canvas = render_bitmap(&shown);
+            for (index, tile) in shown.rows.iter().enumerate() {
+                if tile.hint.is_none() {
+                    continue;
+                }
+                let first_col = TILE_PAD_X + index as u32 * (TILE_W + TILE_GAP) + TILE_TEXT_PAD;
+                let ink = (badge_top..badge_top + TEXT_H)
+                    .flat_map(|ly| (first_col..first_col + TEXT_W).map(move |lx| (lx, ly)))
+                    .filter(|&(lx, ly)| probe(&canvas, shown.width, lx, ly) == muted)
+                    .count();
+                assert!(ink > 0, "tile {index}: the shown twin paints its badge");
+            }
+        }
+    }
+
+    #[test]
+    fn cell_at_and_close_zone_at_ignore_the_hint_numbers() {
+        // Pointer geometry is the tile's, never the badge's: every pixel
+        // of the card addresses the same cell and the same close zone with
+        // the numbers shown and hidden, at both render scales.
+        let snap = band_snapshot(4);
+        let shown = build_band(&snap, Handle(2), 4, None).expect("builds");
+        let hidden = build_band_at_hints(&snap, Handle(2), 4, None, false).expect("builds");
+        assert_eq!(
+            (shown.width, shown.height),
+            (hidden.width, hidden.height),
+            "tile width, pitch and card are one"
+        );
+        let (mut cells, mut zones) = (0usize, 0usize);
+        for scale in [1u32, 2] {
+            for ly in 0..shown.height * scale {
+                for lx in 0..shown.width * scale {
+                    let (x, y) = (lx as f64 + 0.5, ly as f64 + 0.5);
+                    let cell = shown.cell_at(x, y, scale);
+                    let zone = shown.close_zone_at(x, y, scale);
+                    assert_eq!(
+                        cell,
+                        hidden.cell_at(x, y, scale),
+                        "cell at scale {scale}, ({x}, {y})"
+                    );
+                    assert_eq!(
+                        zone,
+                        hidden.close_zone_at(x, y, scale),
+                        "zone at scale {scale}, ({x}, {y})"
+                    );
+                    cells += usize::from(cell.is_some());
+                    zones += usize::from(zone.is_some());
+                }
+            }
+        }
+        assert!(cells > 0, "the probes reach the tile cells");
+        assert!(zones > 0, "the probes reach the close zones");
+    }
+
     // --- list-viewport: the windowed card (LV2) --------------------------
 
     /// A `count`-window snapshot on one workspace, MRU-ordered so handle
@@ -7444,17 +8938,23 @@ mod tests {
             Windowing {
                 rows,
                 width_floor: None,
+                width_ceil: None,
                 prev,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
     }
 
-    /// Like [`build`], grouped: the app tree over the same snapshot,
-    /// collapsed by default: `expanded` names the apps standing open,
-    /// `selected` the selected *tree row* (the daemon selects rows, not
-    /// handles, in this mode).
-    fn build_grouped(snap: &Snapshot, selected: usize, expanded: &[&str]) -> Option<OverlayModel> {
+    /// [`build_grouped`] at one hint-number decision (hint-toggle N2).
+    fn build_grouped_at_hints(
+        snap: &Snapshot,
+        selected: usize,
+        expanded: &[&str],
+        hint_numbers: bool,
+    ) -> Option<OverlayModel> {
         let tree = crate::switcher::Grouping::new(
             &snap.toplevels,
             &snap.workspaces,
@@ -7476,10 +8976,62 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
+    }
+
+    /// [`build_grouped_at_hints`] with the session's width ceiling
+    /// carried (max-width X3).
+    fn build_grouped_capped(
+        snap: &Snapshot,
+        selected: usize,
+        expanded: &[&str],
+        width_ceil: Option<u32>,
+        hint_numbers: bool,
+    ) -> Option<OverlayModel> {
+        let tree = crate::switcher::Grouping::new(
+            &snap.toplevels,
+            &snap.workspaces,
+            &snap.visible,
+            Scope::CurrentWorkspace,
+        );
+        let expanded: std::collections::HashSet<String> =
+            expanded.iter().map(|app| app.to_string()).collect();
+        let visible = tree.visible(&expanded);
+        overlay_model_grouped(
+            &tree,
+            &visible,
+            selected,
+            snap,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Windowing {
+                rows: DEFAULT_ROWS,
+                width_floor: None,
+                width_ceil,
+                prev: None,
+                hint_numbers,
+                scrollbar: false,
+                scroll: None,
+            },
+            TextBackend::Bitmap,
+        )
+    }
+
+    /// Like [`build`], grouped: the app tree over the same snapshot,
+    /// collapsed by default: `expanded` names the apps standing open,
+    /// `selected` the selected *tree row* (the daemon selects rows, not
+    /// handles, in this mode).
+    fn build_grouped(snap: &Snapshot, selected: usize, expanded: &[&str]) -> Option<OverlayModel> {
+        build_grouped_at_hints(snap, selected, expanded, true)
     }
 
     // --- Grouped model ----------------------------------------------------
@@ -7693,7 +9245,11 @@ mod tests {
             Windowing {
                 rows: 3,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::Bitmap,
         )
@@ -7812,6 +9368,85 @@ mod tests {
             pixel(&canvas, stride, x, y),
             COLOR_BACKGROUND,
             "expanded: the right point is card where the collapsed caret was solid"
+        );
+    }
+
+    #[test]
+    fn the_caret_target_covers_the_ink_the_card_paints() {
+        // Disclosure (2026-11-30): the pointer's target is the column
+        // the paint recorded, never a re-derived title layout. The
+        // returned column matches the mark, the zone is the row's full
+        // height, and the title's own ink and the row gap stay
+        // activating presses.
+        let model = build_grouped(&grouped_snap(), 0, &[]).expect("eligible windows exist");
+        let scale = 2u32;
+        let (width, height) = (model.width * scale, model.height * scale);
+        let stride = width * 4;
+        let mut canvas = vec![0u8; (stride * height) as usize];
+        let palette = Palette::dark();
+        let carets = render(
+            &model,
+            &mut canvas,
+            width,
+            height,
+            stride,
+            scale,
+            &palette,
+            TextBackend::Bitmap,
+        );
+        assert_eq!(carets.len(), model.rows.len(), "one record per row");
+        let left = carets[0].expect("the parent paints its caret");
+        assert_eq!(carets[1], None, "a leaf paints no caret");
+        assert_eq!(carets[2], None, "a leaf paints no caret");
+        // The recorded column starts where "app.a" ends, one clearing
+        // before the glyph.
+        let title_end = PAD_X + ICON + ICON_GAP + 5 * TEXT_W;
+        assert_eq!(left, title_end);
+        // The zone: the caret's column, the row's full height, ending
+        // `CHEVRON_ZONE_W` after the ink or at the title edge.
+        let cell = model.profile.text.cell();
+        let right = (left + CHEVRON_ZONE_W).min(
+            model
+                .content_width()
+                .saturating_sub(PAD_X + hint_band_width(model.hint_numbers, cell)),
+        );
+        // The mark itself is inside the target's ink reach.
+        let ink = palette.text.to_le_bytes();
+        let mut painted = false;
+        for y in PAD_Y * scale..(PAD_Y + ROW_H) * scale {
+            for x in left * scale..right * scale {
+                let index = y as usize * stride as usize + x as usize * 4;
+                if canvas[index..index + 4] == ink[..] {
+                    painted = true;
+                }
+            }
+        }
+        assert!(painted, "the target covers caret ink the paint drew");
+        let y = (PAD_Y as f64 + ROW_H as f64 / 2.0) * scale as f64;
+        assert_eq!(
+            model.caret_zone_at(&carets, (left as f64 + 4.0) * scale as f64, y, scale),
+            Some(0),
+            "the caret's own column toggles"
+        );
+        assert_eq!(
+            model.caret_zone_at(&carets, (left as f64 - 1.0) * scale as f64, y, scale),
+            None,
+            "the title's last ink column still activates"
+        );
+        assert_eq!(
+            model.caret_zone_at(&carets, (right as f64 - 0.5) * scale as f64, y, scale),
+            Some(0)
+        );
+        assert_eq!(
+            model.caret_zone_at(&carets, right as f64 * scale as f64, y, scale),
+            None,
+            "the target stops at its own edge"
+        );
+        // The gap seam below the row is not the row.
+        let gap_y = (PAD_Y + ROW_H + 1) as f64 * scale as f64;
+        assert_eq!(
+            model.caret_zone_at(&carets, (left as f64 + 4.0) * scale as f64, gap_y, scale),
+            None
         );
     }
 
@@ -8409,9 +10044,11 @@ mod tests {
             viewport: visible_window(rows, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         }
     }
 
@@ -8601,10 +10238,11 @@ mod tests {
     }
 
     #[test]
-    fn the_close_zone_refuses_headers_and_continuations() {
-        // A group header closes nothing from its icon ("close an app"
-        // is not this module), and a continuation affordance has no
-        // window to close. Children are window rows like leaves.
+    fn the_close_zone_is_the_app_rows_icon_badge() {
+        // `group-close`: an app row offers the same × a window row
+        // does, on the same icon corner; a press just outside its badge
+        // still activates, and a continuation row still has no window
+        // to close. Children are window rows like leaves.
         let mut model = hit_model(3);
         model.rows[0].kind = RowKind::Parent;
         model.rows[2].handle = None;
@@ -8615,8 +10253,14 @@ mod tests {
         let (x, y) = center(&model, 0);
         assert_eq!(
             model.close_zone_at(x, y, 1),
+            Some(0),
+            "an app row offers its icon's badge"
+        );
+        let (left, top, _, _) = close_row_zone(&model, 0).expect("row");
+        assert_eq!(
+            model.close_zone_at(left as f64 - 0.5, top as f64, 1),
             None,
-            "a header never offers its icon's badge"
+            "one pixel outside the badge is icon land"
         );
         let (x, y) = center(&model, 1);
         assert_eq!(
@@ -8703,11 +10347,11 @@ mod tests {
     }
 
     #[test]
-    fn the_horizontal_close_zone_refuses_app_tiles_and_continuations() {
-        // An app tile closes its front window through Alt+minus but is
-        // not a pointer target ("close an app" is not this module), and
-        // the `…` tile has no window to close. Window tiles (the flat
-        // band's leaves and the open run's children) are the zone.
+    fn the_horizontal_close_zone_is_the_app_tiles_icon_badge() {
+        // `group-close` on the band: an app tile offers the same × the
+        // window tiles do; one pixel outside its badge is icon land,
+        // and the `…` tile has no window to close. Window tiles (the
+        // flat band's leaves and the open run's children) are the zone.
         let mut model = build_band(&band_snapshot(4), Handle(2), 4, None).expect("builds");
         model.rows[0].kind = RowKind::Parent;
         model.rows[3].handle = None;
@@ -8719,8 +10363,14 @@ mod tests {
         let (x, y) = center(0);
         assert_eq!(
             model.close_zone_at(x as f64, y as f64, 1),
+            Some(0),
+            "an app tile offers its ×"
+        );
+        let (left, top, _, _) = close_tile_zone(TILE_PAD_X);
+        assert_eq!(
+            model.close_zone_at(left as f64 - 0.5, top as f64, 1),
             None,
-            "an app tile never offers its ×"
+            "one pixel outside the badge is icon land"
         );
         let (x, y) = center(1);
         assert_eq!(
@@ -8737,7 +10387,39 @@ mod tests {
     }
 
     #[test]
-    fn hover_presence_paints_the_close_badge_on_window_rows_only() {
+    fn the_close_request_carries_the_pressed_rows_kind() {
+        // `group-close`: a press in a parent row's zone is an app-row
+        // press (`app: true`), a window row's is not; a continuation
+        // row resolves nothing. The boundary forwards both at the
+        // press, the same event-time capture the handle gets.
+        let mut model = hit_model(3);
+        model.rows[0].kind = RowKind::Parent;
+        model.rows[2].handle = None;
+        assert_eq!(
+            model.close_target(0),
+            Some((Handle(1), true)),
+            "the app row"
+        );
+        assert_eq!(
+            model.close_target(1),
+            Some((Handle(2), false)),
+            "a window row"
+        );
+        assert_eq!(model.close_target(2), None, "a continuation row");
+
+        let mut band = build_band(&band_snapshot(4), Handle(2), 4, None).expect("builds");
+        band.rows[0].kind = RowKind::Parent;
+        let app = band.rows[0].handle.expect("the app tile's front window");
+        assert_eq!(band.close_target(0), Some((app, true)), "the app tile");
+        assert_eq!(
+            band.close_target(1),
+            Some((Handle(2), false)),
+            "a window tile"
+        );
+    }
+
+    #[test]
+    fn hover_presence_paints_the_close_badge_on_the_hovered_row() {
         // Pointer presence is what reveals the ×: a hovered leaf's icon
         // gains the badge it did not carry without the hover, while a
         // header hovered the same way paints byte-identically to the
@@ -8784,17 +10466,76 @@ mod tests {
                 }
             }
         }
-        // The refusal: a hovered header paints nothing over the
-        // pointerless card, and neither does a hovered continuation.
-        let mut header_model = hit_model(3);
-        header_model.rows[0].kind = RowKind::Parent;
-        let header_base = rendered(&header_model, 2);
-        header_model.hovered = Some(0);
-        assert_eq!(
-            rendered(&header_model, 2).0,
-            header_base.0,
-            "a hovered header is byte-identical to no hover"
+        // The app row's reveal (`group-close`): a hovered parent paints
+        // the same badge a window row does, pixel for pixel at the same
+        // icon cell, and no other row changes under its hover.
+        let mut app_model = hit_model(3);
+        app_model.rows[0].kind = RowKind::Parent;
+        let app_base = rendered(&app_model, 2);
+        app_model.hovered = Some(0);
+        let app_revealed = rendered(&app_model, 2);
+        assert_ne!(
+            app_revealed.0, app_base.0,
+            "the hovered app row paints the ×"
         );
+        let mut window_model = hit_model(3);
+        window_model.hovered = Some(1);
+        let window_revealed = rendered(&window_model, 2);
+        let badge = |model: &OverlayModel, row: usize| {
+            let (icon_left, icon_top) = row_icon_origin(model, row).expect("row");
+            close_badge_rect(icon_left, icon_top, ICON)
+        };
+        let (app_left, app_top, app_right, app_bottom) = badge(&app_model, 0);
+        let (window_left, window_top, window_right, window_bottom) = badge(&window_model, 1);
+        assert_eq!(
+            (app_right - app_left, app_bottom - app_top),
+            (window_right - window_left, window_bottom - window_top),
+            "one badge on both kinds of row"
+        );
+        for dx in 0..(app_right - app_left) {
+            for dy in 0..(app_bottom - app_top) {
+                assert_eq!(
+                    pixel(
+                        &app_revealed.0,
+                        app_revealed.1,
+                        (app_left + dx) * 2,
+                        (app_top + dy) * 2
+                    ),
+                    pixel(
+                        &window_revealed.0,
+                        window_revealed.1,
+                        (window_left + dx) * 2,
+                        (window_top + dy) * 2
+                    ),
+                    "the app row's badge pixel is a window row's"
+                );
+            }
+        }
+        // An app row that is not hovered paints none: hovering its
+        // child leaves its icon exactly as the pointerless card had it.
+        app_model.hovered = Some(1);
+        let app_other_hover = rendered(&app_model, 2);
+        for dx in 0..(app_right - app_left) {
+            for dy in 0..(app_bottom - app_top) {
+                assert_eq!(
+                    pixel(
+                        &app_other_hover.0,
+                        app_other_hover.1,
+                        (app_left + dx) * 2,
+                        (app_top + dy) * 2
+                    ),
+                    pixel(
+                        &app_base.0,
+                        app_base.1,
+                        (app_left + dx) * 2,
+                        (app_top + dy) * 2
+                    ),
+                    "the unhovered app row paints no badge"
+                );
+            }
+        }
+        // The refusal: a hovered continuation paints nothing over the
+        // pointerless card.
         let mut dots_model = hit_model(3);
         dots_model.rows[2].handle = None;
         dots_model.rows[2].title = String::new();
@@ -8808,7 +10549,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_presence_paints_the_close_glyph_on_horizontal_window_tiles_only() {
+    fn hover_presence_paints_the_close_glyph_on_the_hovered_tile() {
         // The band's reveal twin: a hovered window tile gains the ×'s
         // ink in its top-right corner, every other tile is untouched,
         // and a hovered app tile or `…` tile paints byte-identically
@@ -8845,15 +10586,37 @@ mod tests {
         }
         // The refusal: a hovered app tile and a hovered continuation
         // paint nothing over the pointerless card.
-        let mut app_model = build_band(&band_snapshot(4), Handle(2), 4, None).expect("builds");
+        // The app tile's reveal (`group-close`): a hovered app tile
+        // paints the same badge a window tile does, pixel for pixel at
+        // the same icon cell and selection state.
+        let mut app_model = build_band(&band_snapshot(4), Handle(1), 4, None).expect("builds");
         app_model.rows[0].kind = RowKind::Parent;
         let app_base = rendered(&app_model, 2);
         app_model.hovered = Some(0);
-        assert_eq!(
-            rendered(&app_model, 2).0,
-            app_base.0,
-            "a hovered app tile is byte-identical to no hover"
+        let app_revealed = rendered(&app_model, 2);
+        assert_ne!(
+            app_revealed.0, app_base.0,
+            "the hovered app tile paints the ×"
         );
+        let mut window_model = build_band(&band_snapshot(4), Handle(1), 4, None).expect("builds");
+        window_model.hovered = Some(0);
+        let window_revealed = rendered(&window_model, 2);
+        let (left, top, right, bottom) = close_badge_rect(
+            TILE_PAD_X + (TILE_W - TILE_ICON) / 2,
+            band_icon_top(),
+            TILE_ICON,
+        );
+        for x in left * 2..right * 2 {
+            for y in top * 2..bottom * 2 {
+                assert_eq!(
+                    pixel(&app_revealed.0, app_revealed.1, x, y),
+                    pixel(&window_revealed.0, window_revealed.1, x, y),
+                    "the app tile's badge is a window tile's"
+                );
+            }
+        }
+        // The refusal: a hovered continuation tile paints nothing over
+        // the pointerless card.
         let mut dots_model = build_band(&band_snapshot(4), Handle(2), 4, None).expect("builds");
         dots_model.rows[3].handle = None;
         let dots_base = rendered(&dots_model, 2);
@@ -9013,6 +10776,131 @@ mod tests {
     }
 
     #[test]
+    fn a_followed_pair_derives_exactly_as_a_custom_one() {
+        // The desktop's pair goes through the same constructor: two
+        // chosen colors, band 20 %, muted 55 %, the hairline 18 % on a
+        // dark card and 22 % on a light one, the polarity by the card's
+        // own luminance, and the alpha bytes owned there (0xFA, 0xFF).
+        for (setting, followed, is_dark) in [
+            (ThemeSetting::Dark, (0x2B_2E_34, 0xC8_D5_E8), true),
+            (ThemeSetting::Light, (0xD7_D7_D7, 0x06_06_06), false),
+        ] {
+            let (palette, diagnostic) = followed_palette(setting, None, None, Some(followed));
+            assert_eq!(diagnostic, None, "{setting:?}");
+            assert_eq!(palette, Palette::custom(followed.0, followed.1));
+            assert_eq!(palette.is_dark, is_dark);
+            assert_eq!(palette.background, 0xFA00_0000 | followed.0);
+            assert_eq!(palette.text, 0xFF00_0000 | followed.1);
+            assert_eq!(
+                palette.selected_bg,
+                blend_over(palette.background, palette.text, 20)
+            );
+            assert_eq!(
+                palette.muted,
+                blend_over(palette.background, palette.text, 55)
+            );
+            assert_eq!(
+                palette.border,
+                blend_over(
+                    palette.background,
+                    palette.text,
+                    if is_dark { 18 } else { 22 }
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_followed_pair_below_the_floor_is_rejected_with_its_ratio() {
+        // #777777 on #FFFFFF measures 4.48:1, under the floor: the card
+        // is the setting's own fallback, and the line names the
+        // measured ratio at two decimals (one would round it onto the
+        // floor's own 4.5).
+        let (palette, diagnostic) = followed_palette(
+            ThemeSetting::Dark,
+            None,
+            None,
+            Some((0xFF_FF_FF, 0x77_77_77)),
+        );
+        assert_eq!(palette, Palette::dark());
+        assert_eq!(
+            diagnostic.as_deref(),
+            Some(
+                "the desktop theme's colors contrast at 4.48:1, below the 4.5:1 floor; the card keeps Airlock's own colors"
+            )
+        );
+
+        // A pinned light theme falls back to its own card, the same line.
+        let (palette, diagnostic) = followed_palette(
+            ThemeSetting::Light,
+            Some(true),
+            None,
+            Some((0xFF_FF_FF, 0x77_77_77)),
+        );
+        assert_eq!(palette, Palette::light());
+        assert!(diagnostic.is_some());
+    }
+
+    #[test]
+    fn a_followed_pair_at_the_floor_is_used() {
+        // #767676 on #FFFFFF measures 4.54:1, a hair over the floor.
+        let (palette, diagnostic) = followed_palette(
+            ThemeSetting::Dark,
+            None,
+            None,
+            Some((0xFF_FF_FF, 0x76_76_76)),
+        );
+        assert_eq!(diagnostic, None);
+        assert_eq!(palette, Palette::custom(0xFF_FF_FF, 0x76_76_76));
+    }
+
+    #[test]
+    fn the_followed_floor_is_contrast_floor_exactly() {
+        // Over every gray on white, a followed pair is painted if and
+        // only if its measured ratio is at or above CONTRAST_FLOOR: the
+        // floor rejects below it, never at it.
+        for gray in 0u32..=0xFF {
+            let on = gray << 16 | gray << 8 | gray;
+            let ratio = contrast_ratio(0xFF_FF_FF, on);
+            let (palette, diagnostic) =
+                followed_palette(ThemeSetting::Dark, None, None, Some((0xFF_FF_FF, on)));
+            assert_eq!(
+                diagnostic.is_none(),
+                ratio >= CONTRAST_FLOOR,
+                "#{gray:02x} measures {ratio:.2}:1"
+            );
+            assert_eq!(palette == Palette::dark(), ratio < CONTRAST_FLOOR);
+        }
+    }
+
+    #[test]
+    fn a_present_pair_wins_and_never_consults_the_followed_one() {
+        // The user's own pair pins the card; whatever the desktop would
+        // have said (here another pair) changes nothing.
+        let (palette, diagnostic) = followed_palette(
+            ThemeSetting::Auto,
+            Some(false),
+            Some((0x2A_1E_30, 0xE8_E6_E0)),
+            Some((0x2B_2E_34, 0xC8_D5_E8)),
+        );
+        assert_eq!(palette, Palette::custom(0x2A_1E_30, 0xE8_E6_E0));
+        assert_eq!(diagnostic, None);
+    }
+
+    #[test]
+    fn no_followed_pair_paints_the_setting_own_card() {
+        // A store miss is today's answer for each theme value, with
+        // nothing to say: the reader prints its own diagnostic.
+        for setting in [ThemeSetting::Auto, ThemeSetting::Dark, ThemeSetting::Light] {
+            for system in [Some(true), Some(false), None] {
+                let (palette, diagnostic) = followed_palette(setting, system, None, None);
+                assert_eq!(palette, Palette::resolve(setting, system, None));
+                assert_eq!(diagnostic, None);
+            }
+        }
+    }
+
+    #[test]
     fn a_custom_palette_renders_its_own_band_and_card() {
         // The render pin: the selected row's band is exactly this
         // card's own text@20 blend, the gaps are this card as given;
@@ -9121,6 +11009,87 @@ mod tests {
             0xFA,
             "the card's near-opaque byte survives"
         );
+    }
+
+    // --- the frosted palette (cosmic-glass G3) -----------------------------
+
+    #[test]
+    fn a_frosted_palette_carries_the_alpha_on_every_fill_and_keeps_the_text_opaque() {
+        // Both polarities, the built-in cards and the followed pairs
+        // alike: the one byte that moves is the card's alpha, and the
+        // three derived fills carry it because `blend_over` keeps the
+        // card's alpha.
+        for solid in [
+            Palette::dark(),
+            Palette::light(),
+            Palette::custom(0x2B_2E_34, 0xC8_D5_E8),
+            Palette::custom(0xD7_D7_D7, 0x06_06_06),
+        ] {
+            let glass = solid.frosted(0xF0);
+            assert_eq!(
+                glass.background,
+                0xF0_00_00_00 | (solid.background & 0x00FF_FFFF)
+            );
+            for (name, glass_fill, solid_fill) in [
+                ("selected_bg", glass.selected_bg, solid.selected_bg),
+                ("border", glass.border, solid.border),
+                ("muted", glass.muted, solid.muted),
+            ] {
+                assert_eq!(glass_fill >> 24, 0xF0, "{name} carries the card's alpha");
+                assert_eq!(
+                    glass_fill & 0x00FF_FFFF,
+                    solid_fill & 0x00FF_FFFF,
+                    "{name} keeps the solid card's color"
+                );
+            }
+            assert_eq!(glass.text, solid.text, "the text stays opaque");
+            assert_eq!(glass.is_dark, solid.is_dark, "the polarity never moves");
+            // The derived fills are the same blends over the frosted
+            // card, by construction.
+            let border = if glass.is_dark { 18 } else { 22 };
+            assert_eq!(
+                glass.selected_bg,
+                blend_over(glass.background, glass.text, 20)
+            );
+            assert_eq!(
+                glass.border,
+                blend_over(glass.background, glass.text, border)
+            );
+            assert_eq!(glass.muted, blend_over(glass.background, glass.text, 55));
+        }
+    }
+
+    #[test]
+    fn a_frosted_accent_band_keeps_its_blend_at_the_frosted_alpha() {
+        let solid = Palette::custom(0x2B_2E_34, 0xC8_D5_E8)
+            .with_selection(SelectionSetting::Accent, Some(0x63_D0_DF));
+        let glass = solid.frosted(0xC2);
+        assert_eq!(
+            glass.selected_bg,
+            blend_over(glass.background, 0x63_D0_DF, 20),
+            "the band is still the accent at 20 % over the card"
+        );
+        assert_eq!(glass.selected_bg >> 24, 0xC2);
+    }
+
+    #[test]
+    fn the_solid_card_is_the_frosted_card_at_its_own_alpha() {
+        // Frosting at the solid byte is the identity, byte for byte: the
+        // solid card is one end of the same rule, not a special case.
+        for solid in [Palette::dark(), Palette::light()] {
+            assert_eq!(solid.frosted(0xFA), solid);
+        }
+    }
+
+    #[test]
+    fn a_frosted_corner_pixel_premultiplies_by_coverage_times_alpha() {
+        // The card's anti-aliased corners scale every channel, alpha
+        // included, by coverage: a frosted corner fades into the blur
+        // behind it instead of showing a hard edge.
+        let glass = Palette::dark().frosted(0xC2);
+        let half = coverage_argb(glass.background, 128);
+        assert_eq!(half >> 24, (0xC2 * 128 + 127) / 255);
+        assert_eq!(coverage_argb(glass.background, 255), glass.background);
     }
 
     #[test]
@@ -9275,9 +11244,11 @@ mod tests {
             viewport: visible_window(1, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
 
@@ -9316,9 +11287,11 @@ mod tests {
             viewport: visible_window(1, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
         let glyph_x = (PAD_X + (ICON - GLYPH_W * GLYPH_SCALE) / 2) * 2;
@@ -9592,9 +11565,11 @@ mod tests {
                 viewport: visible_window(5, 0, DEFAULT_ROWS, None),
                 profile: StyleProfile::default(),
                 horizontal: false,
+                hint_numbers: true,
                 query: None,
                 hovered: None,
                 caption: String::new(),
+                scrollbar: None,
             };
             let (canvas, stride) = rendered(&model, 2);
             // A probe column inside the band's horizontal extent, in the
@@ -9657,9 +11632,11 @@ mod tests {
             viewport: visible_window(12, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
         let muted = Palette::dark().muted;
@@ -9693,9 +11670,11 @@ mod tests {
             viewport: visible_window(1, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
         let muted = Palette::dark().muted;
@@ -9743,9 +11722,11 @@ mod tests {
             viewport: visible_window(2, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
         let muted = Palette::dark().muted;
@@ -9785,9 +11766,11 @@ mod tests {
             viewport: visible_window(1, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (canvas, stride) = rendered(&model, 2);
 
@@ -9843,9 +11826,11 @@ mod tests {
             viewport: visible_window(10, 0, DEFAULT_ROWS, None),
             profile: StyleProfile::default(),
             horizontal: false,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption: String::new(),
+            scrollbar: None,
         };
         let (w, h) = (model.width * 2, model.height * 2);
         let stride = w * 4;
@@ -10838,6 +12823,107 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_n_selects_the_same_entries_on_a_hidden_model() {
+        // Hiding the numbers hides the labels only. On the flat card, the
+        // grouped tree and both strips the rows keep their chords, so
+        // every Ctrl+N still addresses the entry it addresses with the
+        // numbers shown: the chord's own index is the row carrying its
+        // hint, layout by layout.
+        fn entries(
+            label: &str,
+            model: &OverlayModel,
+            level1: bool,
+            mode: KeyMode,
+        ) -> Vec<Option<Handle>> {
+            let digits = [
+                Keysym::_1,
+                Keysym::_2,
+                Keysym::_3,
+                Keysym::_4,
+                Keysym::_5,
+                Keysym::_6,
+                Keysym::_7,
+                Keysym::_8,
+                Keysym::_9,
+            ];
+            model
+                .rows
+                .iter()
+                .filter(|row| !level1 || row.kind != RowKind::Child)
+                .enumerate()
+                .filter_map(|(index, row)| {
+                    let RowHint::Ctrl(n) = row.hint?;
+                    assert_eq!(n, index + 1, "{label}: row {index} carries its own chord");
+                    let key = if level1 {
+                        GestureKey::SelectApp(index)
+                    } else {
+                        GestureKey::Select(index)
+                    };
+                    assert_eq!(
+                        key_input(digits[index], false, true, false, mode),
+                        GestureInput::Press { key, shift: false },
+                        "{label}: Ctrl+{} wires the row that hints it",
+                        index + 1
+                    );
+                    Some(row.handle)
+                })
+                .collect()
+        }
+
+        // The flat card: five windows in MRU order, every row hinted.
+        let snap = long_snapshot(5);
+        let shown =
+            build(&snap, Handle(1), Scope::CurrentWorkspace).expect("eligible windows exist");
+        let hidden = build_at_hints(&snap, Handle(1), Scope::CurrentWorkspace, false)
+            .expect("eligible windows exist");
+        let card: Vec<Option<Handle>> = (1..=5).map(|n| Some(Handle(n))).collect();
+        assert_eq!(entries("flat card", &shown, false, KeyMode::Flat), card);
+        assert_eq!(entries("flat card", &hidden, false, KeyMode::Flat), card);
+
+        // The grouped tree: the parent and the two leaves are the three
+        // number-addressed entries; the children carry no chord.
+        let snap = grouped_snap();
+        let shown = build_grouped(&snap, 1, &["app.a"]).expect("eligible windows exist");
+        let hidden =
+            build_grouped_at_hints(&snap, 1, &["app.a"], false).expect("eligible windows exist");
+        let tree = vec![Some(Handle(1)), Some(Handle(2)), Some(Handle(4))];
+        assert_eq!(
+            entries("grouped tree", &shown, true, KeyMode::Grouped),
+            tree
+        );
+        assert_eq!(
+            entries("grouped tree", &hidden, true, KeyMode::Grouped),
+            tree
+        );
+
+        // The flat band: a tile per window, reading order.
+        let snap = band_snapshot(4);
+        let shown = build_band(&snap, Handle(1), 4, None).expect("builds");
+        let hidden = build_band_at_hints(&snap, Handle(1), 4, None, false).expect("builds");
+        assert_eq!(
+            entries("flat band", &shown, false, KeyMode::Flat),
+            card[..4]
+        );
+        assert_eq!(
+            entries("flat band", &hidden, false, KeyMode::Flat),
+            card[..4]
+        );
+
+        // The grouped strip: the closed app tiles.
+        let (snap, closed, _open) = combined_fixture();
+        let shown = build_strip(&snap, &closed, 0, 4, 8).expect("builds");
+        let hidden = build_strip_at_hints(&snap, &closed, 0, 4, 8, false).expect("builds");
+        assert_eq!(
+            entries("grouped strip", &shown, false, KeyMode::GroupedHorizontal),
+            tree
+        );
+        assert_eq!(
+            entries("grouped strip", &hidden, false, KeyMode::GroupedHorizontal),
+            tree
+        );
+    }
+
+    #[test]
     fn wheel_notches_counts_value120_steps_with_sign() {
         // Each multiple of ±120 is one notch; positive is one Next step.
         // Exact multiples leave nothing in the residual.
@@ -11097,6 +13183,42 @@ mod tests {
     /// derived strip (tree indices, as the daemon derived it),
     /// `selected` the tree row the session holds, `width_slots` the
     /// frozen width: the daemon's max of the closed and open shapes.
+    /// [`build_strip`] at one hint-number decision (hint-toggle N3).
+    fn build_strip_at_hints(
+        snap: &Snapshot,
+        sequence: &[usize],
+        selected: usize,
+        width_slots: usize,
+        tiles: usize,
+        hint_numbers: bool,
+    ) -> Option<OverlayModel> {
+        let tree = crate::switcher::Grouping::new(
+            &snap.toplevels,
+            &snap.workspaces,
+            &snap.visible,
+            Scope::CurrentWorkspace,
+        );
+        overlay_model_grouped_horizontal(
+            &tree,
+            sequence,
+            selected,
+            width_slots,
+            snap,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Banding {
+                tiles,
+                width_floor: None,
+                width_ceil: None,
+                prev: None,
+                hint_numbers,
+            },
+            TextBackend::Bitmap,
+        )
+    }
+
     fn build_strip(
         snap: &Snapshot,
         sequence: &[usize],
@@ -11136,7 +13258,46 @@ mod tests {
             Banding {
                 tiles,
                 width_floor,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+            },
+            TextBackend::Bitmap,
+        )
+    }
+
+    /// [`build_strip_floored`] with the session's width ceiling carried
+    /// (max-width X4: the strip ignores it).
+    fn build_strip_capped(
+        snap: &Snapshot,
+        sequence: &[usize],
+        selected: usize,
+        width_slots: usize,
+        tiles: usize,
+        width_ceil: Option<u32>,
+    ) -> Option<OverlayModel> {
+        let tree = crate::switcher::Grouping::new(
+            &snap.toplevels,
+            &snap.workspaces,
+            &snap.visible,
+            Scope::CurrentWorkspace,
+        );
+        overlay_model_grouped_horizontal(
+            &tree,
+            sequence,
+            selected,
+            width_slots,
+            snap,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Banding {
+                tiles,
+                width_floor: None,
+                width_ceil,
+                prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -11221,7 +13382,9 @@ mod tests {
             Banding {
                 tiles: 4,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
             },
             TextBackend::Bitmap,
         )
@@ -11490,6 +13653,24 @@ mod tests {
     }
 
     #[test]
+    fn a_max_width_ceiling_never_changes_the_strip() {
+        // One pin (max-width X4): the tile shape's caption floor and the
+        // structural floor are one constant, and the minimum wins, so a
+        // ceiling has nothing to bind on the strip. `columns = 12`: the
+        // flat band and the grouped strip are identical with and
+        // without a ceiling.
+        let snap = band_snapshot(12);
+        let plain = build_band_capped(&snap, Handle(2), 12, None).expect("eligible");
+        let capped = build_band_capped(&snap, Handle(2), 12, Some(600)).expect("eligible");
+        assert_eq!(capped, plain, "the flat strip ignores the ceiling");
+
+        let (snap, _closed, open) = combined_fixture();
+        let plain = build_strip_capped(&snap, &open, 1, 12, 12, None).expect("eligible");
+        let capped = build_strip_capped(&snap, &open, 1, 12, 12, Some(600)).expect("eligible");
+        assert_eq!(capped, plain, "the grouped strip ignores the ceiling");
+    }
+
+    #[test]
     fn strip_model_keeps_plain_app_tiles_on_a_level1_selection() {
         // The closed shape: plain app tiles (the parent labelled by its
         // app_id with its count, the leaves by their titles), and the
@@ -11678,7 +13859,11 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::System {
                 system: &mut text,
@@ -11722,7 +13907,11 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::System {
                 system: &mut text,
@@ -11749,7 +13938,11 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::System {
                 system: &mut composer,
@@ -11823,7 +14016,11 @@ mod tests {
             Windowing {
                 rows: DEFAULT_ROWS,
                 width_floor: None,
+                width_ceil: None,
                 prev: None,
+                hint_numbers: true,
+                scrollbar: false,
+                scroll: None,
             },
             TextBackend::System {
                 system: &mut composer,
@@ -11909,5 +14106,750 @@ mod tests {
             }
         }
         assert!(inked > 10, "ink landed inside the edge ({inked} px)");
+    }
+
+    // --- the scroll bar (list-scroll) -------------------------------------
+
+    /// The window a drag names at `start` over a `len`-long list whose
+    /// card holds `slots` slots: the shape `visible_window` returns for
+    /// a selection it keeps content-visible there.
+    fn viewport_at(len: usize, slots: u32, start: usize) -> Viewport {
+        let slots = slots as usize;
+        let top = start > 0;
+        let bottom = start + slots < len;
+        Viewport {
+            start,
+            content: slots - top as usize - bottom as usize,
+            top,
+            bottom,
+        }
+    }
+
+    fn thumb_length(bar: Scrollbar) -> u32 {
+        bar.thumb.3 - bar.thumb.1
+    }
+
+    /// `len` addressable rows for `finish_model`, each one column wide.
+    fn bar_rows(len: usize) -> (Vec<RowModel>, Vec<u32>) {
+        let rows = (0..len)
+            .map(|index| RowModel {
+                handle: Some(Handle(index as u64)),
+                ..RowModel::default()
+            })
+            .collect();
+        (rows, vec![TEXT_W; len])
+    }
+
+    fn barred_model(len: usize, budget: usize, scrollbar: bool) -> Option<OverlayModel> {
+        barred_model_at(len, budget, 0, scrollbar)
+    }
+
+    fn barred_model_at(
+        len: usize,
+        budget: usize,
+        sel: usize,
+        scrollbar: bool,
+    ) -> Option<OverlayModel> {
+        let (rows, bands) = bar_rows(len);
+        finish_model(
+            rows,
+            sel,
+            Windowing {
+                rows: budget,
+                width_floor: None,
+                width_ceil: None,
+                prev: None,
+                hint_numbers: true,
+                scrollbar,
+                scroll: None,
+            },
+            StyleProfile::default(),
+            bands,
+        )
+    }
+
+    /// A `len`-row card under `budget` with row `sel` selected (the way
+    /// the builders mark it, on the row itself), built on the window a
+    /// scroll named (`scroll`), or with `None` by the sticky rule
+    /// continuing from `prev`.
+    fn model_in_window(
+        len: usize,
+        budget: usize,
+        sel: usize,
+        scrollbar: bool,
+        scroll: Option<usize>,
+        prev: Option<Viewport>,
+    ) -> Option<OverlayModel> {
+        let (mut rows, bands) = bar_rows(len);
+        rows[sel].selected = true;
+        finish_model(
+            rows,
+            sel,
+            Windowing {
+                rows: budget,
+                width_floor: None,
+                width_ceil: None,
+                prev,
+                hint_numbers: true,
+                scrollbar,
+                scroll,
+            },
+            StyleProfile::default(),
+            bands,
+        )
+    }
+
+    /// The slots of `model`'s selected rows.
+    fn selected_slots(model: &OverlayModel) -> Vec<usize> {
+        model
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.selected)
+            .map(|(slot, _)| slot)
+            .collect()
+    }
+
+    #[test]
+    fn a_scrolled_window_starts_where_the_scroll_names() {
+        // Criterion 4: the slice at `start` under the shared slot rule,
+        // its `…` rows at the truncated edges, a start past the last
+        // window clamped to it.
+        let viewport = |start: usize, content: usize, top: bool, bottom: bool| Viewport {
+            start,
+            content,
+            top,
+            bottom,
+        };
+        assert_eq!(
+            scrolled_window(20, 8, 0),
+            viewport(0, 9, false, true),
+            "the first window hides rows below only"
+        );
+        assert_eq!(
+            scrolled_window(20, 8, 5),
+            viewport(5, 8, true, true),
+            "a middle window hides rows at both edges"
+        );
+        assert_eq!(
+            scrolled_window(20, 8, 10),
+            viewport(10, 9, true, false),
+            "the last window's bottom edge hides nothing"
+        );
+        assert_eq!(
+            scrolled_window(20, 8, 15),
+            scrolled_window(20, 8, 10),
+            "a start past the last window clamps to it"
+        );
+        assert_eq!(
+            scrolled_window(10, 8, 3),
+            viewport(0, 10, false, false),
+            "a list that fits has nowhere to scroll"
+        );
+    }
+
+    #[test]
+    fn a_scrolled_window_is_one_the_sticky_rule_keeps() {
+        // The two rules share their slot arithmetic: a selection on a
+        // scrolled window's first content row is kept there by the sticky
+        // rule, slot for slot, over every list, budget and start.
+        for len in 1..=30 {
+            for rows in 3..=10 {
+                for start in 0..len {
+                    let scrolled = scrolled_window(len, rows, start);
+                    let first = scrolled.start + scrolled.top as usize;
+                    assert_eq!(
+                        visible_window(len, first, rows, Some(scrolled)),
+                        scrolled,
+                        "len {len}, rows {rows}, start {start}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_scrolled_card_shows_its_window_whatever_the_selection() {
+        // Criterion 4: the selection above the scrolled window. The card
+        // shows that window, lists its rows, and selects nothing.
+        let off_card = model_in_window(20, 8, 2, true, Some(10), None).expect("model");
+        assert_eq!(off_card.viewport, scrolled_window(20, 8, 10));
+        let handles: Vec<Option<Handle>> = off_card.rows.iter().map(|row| row.handle).collect();
+        assert_eq!(
+            handles,
+            std::iter::once(None)
+                .chain((11..20).map(|index| Some(Handle(index as u64))))
+                .collect::<Vec<_>>(),
+            "the `…` row, then the window's content rows"
+        );
+        assert!(
+            selected_slots(&off_card).is_empty(),
+            "the highlight is off the card"
+        );
+
+        // The selection inside the window is selected in place.
+        let on_card = model_in_window(20, 8, 12, true, Some(10), None).expect("model");
+        assert_eq!(on_card.viewport, off_card.viewport);
+        assert_eq!(selected_slots(&on_card), [2], "row 12 is the third slot");
+    }
+
+    #[test]
+    fn a_scrolled_card_paints_no_selection_band() {
+        // Criterion 4: with the highlight off the card, every row's band
+        // territory stays the card fill; with it on, its own row differs
+        // and the next row stays bare beside it.
+        let off_card = model_in_window(20, 8, 2, true, Some(10), None).expect("model");
+        let on_card = model_in_window(20, 8, 12, true, Some(10), None).expect("model");
+        let (bare, stride) = rendered(&off_card, 1);
+        let (lit, _) = rendered(&on_card, 1);
+        let band_pixel = |canvas: &[u8], slot: usize| {
+            let y = PAD_Y + slot as u32 * (ROW_H + ROW_GAP) + ROW_H / 2;
+            pixel(canvas, stride, SELECT_INSET + 4, y)
+        };
+        let background = Palette::dark().background;
+        for slot in 0..off_card.rows.len() {
+            assert_eq!(band_pixel(&bare, slot), background, "slot {slot}: no band");
+        }
+        assert_ne!(band_pixel(&lit, 2), background, "the selected row's band");
+        assert_eq!(
+            band_pixel(&lit, 3),
+            background,
+            "the next row stays bare beside it"
+        );
+    }
+
+    #[test]
+    fn without_a_scroll_the_sticky_rule_keeps_the_selection_in_view() {
+        // A carried scrolled window and no scroll: the sticky rule clamps
+        // the carried start until the selection is on a content row, which
+        // is how the first step after a roll brings the highlight back.
+        let carried = scrolled_window(20, 8, 10);
+        let back = model_in_window(20, 8, 2, true, None, Some(carried)).expect("model");
+        assert_eq!(
+            back.viewport.start, 1,
+            "the window returns only as far as it must"
+        );
+        assert_eq!(
+            selected_slots(&back),
+            [1],
+            "the selection is the first content row"
+        );
+        assert_eq!(
+            back.viewport,
+            visible_window(20, 2, 8, Some(carried)),
+            "by the sticky rule's own arithmetic"
+        );
+    }
+
+    #[test]
+    fn only_a_tall_card_that_truncates_rolls() {
+        // Criterion 7: a vertical card whose viewport truncates rolls on
+        // a wheel notch whatever the `scrollbar` flag says (the flag hides
+        // the thumb, not the roll); a card that fits has nothing to roll,
+        // and the strip's wheel keeps stepping.
+        let truncating = barred_model(20, 8, true).expect("model");
+        assert!(truncating.rolls());
+        let thumbless = barred_model(20, 8, false).expect("model");
+        assert!(
+            thumbless.rolls(),
+            "scrollbar = false hides the thumb and keeps the roll"
+        );
+        let fits = barred_model(10, 8, true).expect("model");
+        assert!(!fits.rolls(), "a list that fits has nothing to roll");
+        let strip = truncating_strip();
+        assert!(!strip.rolls(), "the strip's wheel keeps stepping");
+        assert_eq!(WHEEL_ROWS_PER_NOTCH, 1, "one wheel click is one row");
+    }
+
+    #[test]
+    fn the_bar_spans_the_rows_and_follows_the_window() {
+        // Criterion 2: the track over the card's rows, the thumb's
+        // length the content's share of the list, its top the window's
+        // start over the travel.
+        let profile = StyleProfile::default();
+        let (width, len) = (688u32, 20usize);
+        let head = scrollbar_for(width, scrolled_window(len, 8, 0), len, profile).expect("bar");
+        let (left, top, right, bottom) = head.track;
+        let track_len = bottom - top;
+        let rhythm = profile.rhythm;
+        assert_eq!(top, rhythm.pad_y, "the track starts at the first row");
+        assert_eq!(
+            bottom,
+            rhythm.pad_y + 10 * (rhythm.row_h + rhythm.row_gap) - rhythm.row_gap,
+            "the track ends at the last row's bottom"
+        );
+        assert_eq!(
+            left,
+            width - SCROLLBAR_GUTTER + SCROLLBAR_GUTTER / 2 - SCROLLBAR_THICK / 2,
+            "the thumb centers in its own column"
+        );
+        assert_eq!(right - left, SCROLLBAR_THICK);
+        assert_eq!(
+            (head.len, head.visible, head.max_start),
+            (len, 9, 10),
+            "the list, the head window's content rows, the last window's start"
+        );
+        assert_eq!(thumb_length(head), track_len * 9 / 20, "the content share");
+        assert_eq!(
+            head.thumb.1, top,
+            "the first window sits on the track's top"
+        );
+
+        let middle = scrollbar_for(width, scrolled_window(len, 8, 5), len, profile).expect("bar");
+        let travel = track_len - thumb_length(middle);
+        assert_eq!(middle.visible, 8, "a middle window's content rows");
+        assert_eq!(
+            middle.thumb.1,
+            top + travel * 5 / 10,
+            "the middle window sits at half the travel"
+        );
+
+        let tail = scrollbar_for(width, scrolled_window(len, 8, 10), len, profile).expect("bar");
+        assert_eq!(
+            tail.thumb.3, bottom,
+            "the last window puts the thumb's bottom on the track's bottom"
+        );
+    }
+
+    #[test]
+    fn the_thumb_moves_only_when_the_list_scrolls() {
+        // Criterion 2 through the keyboard: a Tab that keeps the window
+        // where it is moves nothing on the bar; each step past the
+        // window's bottom edge scrolls the list by one row and the thumb
+        // with it; the last window parks the thumb at the travel's end.
+        let mut prev = None;
+        let mut walk = Vec::new();
+        for sel in 0..20 {
+            let model = model_in_window(20, 8, sel, true, None, prev).expect("model");
+            let bar = model.scrollbar.expect("bar");
+            walk.push((model.viewport.start, bar.thumb.1, bar.thumb.3, bar.track.3));
+            prev = Some(model.viewport);
+        }
+        // The thumb is a function of the window and of nothing else: it
+        // moves exactly when the list scrolls, and the list never steps
+        // back.
+        for pair in walk.windows(2) {
+            let scrolls = pair[0].0 < pair[1].0;
+            assert!(pair[1].0 >= pair[0].0, "the window never steps back");
+            assert_eq!(
+                pair[0].1 < pair[1].1,
+                scrolls,
+                "start {} then {}: the thumb moves exactly when the list scrolls",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        assert_eq!(
+            walk.iter().filter(|(start, ..)| *start == 0).count(),
+            9,
+            "rows 0..=8 keep the head window, its thumb still"
+        );
+        assert_eq!(walk[19].0, 10, "the last step shows the last window");
+        let (_, _, thumb_bottom, track_bottom) = walk[19];
+        assert_eq!(
+            thumb_bottom, track_bottom,
+            "the last window parks the thumb at the travel's end"
+        );
+    }
+
+    #[test]
+    fn the_thumb_floors_at_its_minimum_length() {
+        let profile = StyleProfile::default();
+        let (width, len, slots) = (688u32, 400usize, 10u32);
+        let bar = scrollbar_for(width, viewport_at(len, slots, 0), len, profile).expect("bar");
+        assert_eq!(
+            thumb_length(bar),
+            SCROLLBAR_MIN_LEN,
+            "a sliver of a long list stays grabbable"
+        );
+        assert!(
+            (bar.track.3 - bar.track.1) * 9 / 400 < SCROLLBAR_MIN_LEN,
+            "the raw share genuinely falls below the floor"
+        );
+    }
+
+    #[test]
+    fn the_bar_exists_exactly_when_the_viewport_truncates() {
+        // Criterion 3: a truncated tall card with the flag on; not on a
+        // list that fits, not with the flag off, never on the strip.
+        let truncated = barred_model(20, 8, true).expect("model");
+        assert!(truncated.scrollbar.is_some(), "a long list carries the bar");
+        assert!(
+            barred_model(20, 8, false)
+                .expect("model")
+                .scrollbar
+                .is_none()
+        );
+        // 8 + 2 slack shows whole: nothing hidden, no bar.
+        let fits = barred_model(10, 8, true).expect("model");
+        assert!(
+            !fits.viewport.top && !fits.viewport.bottom,
+            "the fixture fits"
+        );
+        assert!(fits.scrollbar.is_none(), "a list that fits paints no bar");
+    }
+
+    /// A horizontal band over twenty windows with three tiles: a strip
+    /// whose band truncates its tail.
+    fn truncating_strip() -> OverlayModel {
+        let snap = snapshot(
+            (1..=20)
+                .map(|handle| {
+                    toplevel(
+                        handle,
+                        &format!("window {handle}"),
+                        &format!("app.{handle}"),
+                        &[1],
+                        switcher::State::default(),
+                        21 - handle,
+                    )
+                })
+                .collect(),
+            Some(1),
+        );
+        overlay_model_horizontal(
+            &snap,
+            &snap.visible,
+            Handle(1),
+            Scope::All,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Banding {
+                tiles: 3,
+                width_floor: None,
+                width_ceil: None,
+                prev: None,
+                hint_numbers: true,
+            },
+            TextBackend::Bitmap,
+        )
+        .expect("band")
+    }
+
+    #[test]
+    fn the_strip_never_carries_a_bar() {
+        let model = truncating_strip();
+        assert!(model.horizontal);
+        assert!(
+            model.viewport.bottom,
+            "the fixture's band truncates its tail"
+        );
+        assert!(model.scrollbar.is_none(), "the strip paints no bar");
+    }
+
+    #[test]
+    fn the_thumb_paints_in_the_muted_ink_and_the_gutter_stays_clear() {
+        // Criterion 4: the thumb's interior is the palette's muted at
+        // full coverage on both polarities, and no row ink enters the
+        // bar's own column.
+        let model = barred_model(20, 8, true).expect("model");
+        let bar = model.scrollbar.expect("bar");
+        let (left, top, right, bottom) = bar.thumb;
+        assert!(
+            left >= model.content_width(),
+            "the thumb sits inside the gutter"
+        );
+        for palette in [Palette::dark(), Palette::light()] {
+            let (image, stride) = rendered_with(&model, 2, &palette);
+            // The interior, past the rounded ends: full-coverage muted.
+            let mid_y = (top + bottom) / 2;
+            let mid_x = (left + right) / 2;
+            assert_eq!(
+                pixel(&image, stride, mid_x * 2, mid_y * 2),
+                palette.muted,
+                "the thumb's ink is the hint digits' muted color"
+            );
+            // Every gutter pixel outside the thumb is the card fill: the
+            // rows and the selection band never paint there. The card's
+            // border and corner arcs are the card's own edge, outside
+            // the probe.
+            let clear_y = model.height / 2;
+            assert!(
+                !(top..bottom).contains(&clear_y),
+                "the probe y is outside the head thumb"
+            );
+            let fill = pixel(&image, stride, (left + 1) * 2, clear_y * 2);
+            let inset = (model.profile.radius + BORDER) * 2;
+            for y in inset..model.height * 2 - inset {
+                if (top * 2..bottom * 2).contains(&y) {
+                    continue;
+                }
+                for x in left * 2..right * 2 {
+                    assert_eq!(
+                        pixel(&image, stride, x, y),
+                        fill,
+                        "gutter ink outside the thumb at ({}, {})",
+                        x / 2,
+                        y / 2
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_barred_card_widens_by_its_column() {
+        // Criterion 14: the gutter is exactly its constant, and the
+        // content column keeps the width the same card has without it.
+        let barred = barred_model(20, 8, true).expect("model");
+        let bare = barred_model(20, 8, false).expect("model");
+        assert_eq!(barred.width, bare.width + SCROLLBAR_GUTTER);
+        assert_eq!(barred.content_width(), bare.width);
+        // A list that fits carries no bar and no column.
+        let fits = barred_model(10, 8, true).expect("model");
+        assert!(fits.scrollbar.is_none());
+        assert_eq!(fits.content_width(), fits.width);
+    }
+
+    #[test]
+    fn the_ceiling_covers_the_bar_column_and_the_floor_still_wins() {
+        let profile = StyleProfile::default();
+        let ceiling = 500u32;
+        let (rows, mut bands) = bar_rows(20);
+        // A band wide enough that the ceiling, not the content, settles
+        // the width.
+        bands.iter_mut().for_each(|band| *band = 600);
+        let windowing = |scrollbar: bool, floor: Option<u32>| Windowing {
+            rows: 8,
+            width_floor: floor,
+            width_ceil: Some(ceiling),
+            prev: None,
+            hint_numbers: true,
+            scrollbar,
+            scroll: None,
+        };
+        let barred = finish_model(
+            rows.clone(),
+            0,
+            windowing(true, None),
+            profile,
+            bands.clone(),
+        )
+        .expect("model");
+        let bare = finish_model(
+            rows.clone(),
+            0,
+            windowing(false, None),
+            profile,
+            bands.clone(),
+        )
+        .expect("model");
+        assert_eq!(barred.width, ceiling, "the ceiling caps the whole card");
+        assert_eq!(bare.width, ceiling);
+        assert_eq!(
+            title_budget(windowing(true, None), profile, true) + SCROLLBAR_GUTTER,
+            title_budget(windowing(false, None), profile, false),
+            "the column comes out of the title budget under a ceiling"
+        );
+        // The resolved floor wins over the ceiling, gutter included.
+        let floored = finish_model(
+            rows,
+            0,
+            windowing(true, Some(ceiling + 120)),
+            profile,
+            bands,
+        )
+        .expect("model");
+        assert_eq!(floored.width, ceiling + 120);
+    }
+
+    #[test]
+    fn the_gutter_addresses_no_row() {
+        let model = barred_model(20, 8, true).expect("model");
+        let scale = 2;
+        let cw = model.content_width();
+        let row_y = (PAD_Y + ROW_H / 2) as f64 * scale as f64;
+        let gutter_x = (cw + 4) as f64 * scale as f64;
+        assert_eq!(model.row_at(gutter_x, row_y, scale), None);
+        assert_eq!(model.close_zone_at(gutter_x, row_y, scale), None);
+        // Just inside the content column still addresses the row.
+        let content_x = (cw - 4) as f64 * scale as f64;
+        assert!(
+            model.row_at(content_x, row_y, scale).is_some(),
+            "the content column still addresses its row"
+        );
+        // The bar itself remains grabbable.
+        let bar = model.scrollbar.expect("bar");
+        let thumb_y = ((bar.thumb.1 + bar.thumb.3) / 2) as f64 * scale as f64;
+        let thumb_x = ((bar.thumb.0 + bar.thumb.2) / 2) as f64 * scale as f64;
+        assert!(model.scrollbar_at(thumb_x, thumb_y, scale));
+    }
+
+    #[test]
+    fn the_selection_band_ends_at_the_content_column() {
+        let mut model = barred_model(20, 8, true).expect("model");
+        model.rows[0].selected = true;
+        let palette = Palette::dark();
+        let (canvas, stride) = rendered_with(&model, 2, &palette);
+        let cw = model.content_width();
+        let mid_y = (PAD_Y + ROW_H / 2) * 2;
+        let mut max_x = 0;
+        for x in 0..model.width * 2 {
+            if pixel(&canvas, stride, x, mid_y) == palette.selected_bg {
+                max_x = x;
+            }
+        }
+        assert_eq!(
+            max_x,
+            (cw - SELECT_INSET) * 2 - 1,
+            "the band stops at the content column's inset"
+        );
+        assert!(max_x < cw * 2, "the band never enters the gutter");
+    }
+
+    #[test]
+    fn the_continuation_dots_center_on_the_content_column() {
+        // The `…` glyph centers on the content column, not the wider
+        // card: the gutter must not shift the rows' visual center.
+        let model = barred_model_at(20, 8, 10, true).expect("model");
+        assert!(model.viewport.top, "the fixture shows a top `…` row");
+        let (canvas, stride) = rendered(&model, 2);
+        let palette = Palette::dark();
+        let cw = model.content_width();
+        let dots_x = (cw - TEXT_W) / 2;
+        let block = TEXT_W * 2 / GLYPH_W;
+        let mut ink: Vec<u32> = Vec::new();
+        for y in (PAD_Y * 2)..(PAD_Y + ROW_H) * 2 {
+            for x in 0..cw * 2 {
+                if pixel(&canvas, stride, x, y) == palette.text {
+                    ink.push(x);
+                }
+            }
+        }
+        assert!(!ink.is_empty(), "the dots row paints full-ink dots");
+        ink.sort_unstable();
+        ink.dedup();
+        let cols: Vec<u32> = (0..8)
+            .filter(|col| ELLIPSIS_GLYPH[5] & (1 << col) != 0)
+            .collect();
+        assert_eq!(
+            ink[0],
+            dots_x * 2 + cols[0] * block,
+            "the leftmost dot opens the glyph box at the content column's center"
+        );
+        assert_eq!(
+            ink[ink.len() - 1],
+            dots_x * 2 + (cols[cols.len() - 1] + 1) * block - 1,
+            "the rightmost dot closes the glyph box at the content column's center"
+        );
+    }
+
+    #[test]
+    fn a_card_without_a_bar_paints_exactly_as_before() {
+        // The default card's bytes are the bar's own absence: a list
+        // that fits with the flag on and one with the flag off render
+        // the same pixels.
+        let fits_on = barred_model(10, 8, true).expect("model");
+        let fits_off = barred_model(10, 8, false).expect("model");
+        let (a, _) = rendered(&fits_on, 2);
+        let (b, _) = rendered(&fits_off, 2);
+        assert_eq!(a, b, "a card without a bar is unchanged");
+    }
+
+    #[test]
+    fn the_bar_hit_test_takes_the_thumb_and_its_forgiveness() {
+        // Criterion 6's zone: the thumb's own rect plus the forgiveness
+        // on every side, inside the card; the track outside it, a
+        // gap-less list and a card without a bar all miss.
+        let scale = 2;
+        let model = barred_model(20, 8, true).expect("model");
+        let bar = model.scrollbar.expect("bar");
+        let (left, top, right, bottom) = bar.thumb;
+        let mid_x = ((left + right) / 2) as f64 * scale as f64;
+        let mid_y = ((top + bottom) / 2) as f64 * scale as f64;
+        assert!(model.scrollbar_at(mid_x, mid_y, scale), "inside the thumb");
+        // Inside the forgiveness: one step left of the thumb's edge,
+        // still inside the card's padding.
+        let forgiven_x = (left - SCROLLBAR_FORGIVENESS) as f64 * scale as f64 + 0.5;
+        assert!(
+            model.scrollbar_at(forgiven_x, mid_y, scale),
+            "the forgiveness is grabbable"
+        );
+        let track_only_y = (bottom + SCROLLBAR_FORGIVENESS + 1) as f64 * scale as f64;
+        assert!(
+            !model.scrollbar_at(mid_x, track_only_y, scale),
+            "the track outside the thumb is inert"
+        );
+        assert!(
+            !model.scrollbar_at(-1.0, mid_y, scale),
+            "off the card is off the bar"
+        );
+        assert!(
+            !model.scrollbar_at((model.width as f64 + 2.0) * scale as f64, mid_y, scale),
+            "past the card's edge is off the bar"
+        );
+        // No bar: every point false, card or not.
+        let bare = barred_model(10, 8, true).expect("model");
+        assert!(bare.scrollbar.is_none());
+        assert!(!bare.scrollbar_at(mid_x, mid_y, scale));
+    }
+
+    #[test]
+    fn the_start_mapping_inverts_the_thumb_travel() {
+        // Criterion 5: a thumb top names the nearest window, the head and
+        // the tail exact, the middle at the half-travel, a top past
+        // either end clamped to it.
+        let model = model_in_window(20, 8, 12, true, Some(5), None).expect("model");
+        let bar = model.scrollbar.expect("bar");
+        let travel = (bar.track.3 - bar.track.1) - thumb_length(bar);
+        assert_eq!(bar.max_start, 10);
+        assert_eq!(bar.start_at(bar.track.1), 0, "the head");
+        assert_eq!(bar.start_at(bar.track.1 + travel / 2), 5, "the middle");
+        assert_eq!(bar.start_at(bar.track.1 + travel), 10, "the tail");
+        assert_eq!(bar.start_at(0), 0, "above the track clamps to the head");
+        assert_eq!(
+            bar.start_at(u32::MAX),
+            10,
+            "below the track clamps to the tail"
+        );
+        assert_eq!(bar.start_at(bar.thumb.1), 5, "the built thumb round-trips");
+    }
+
+    #[test]
+    fn every_window_s_thumb_names_its_own_window_back() {
+        // Criterion 5 over the whole list: the thumb a window draws,
+        // read back through the same bar, names that window. The thumb's
+        // length follows the window's content rows, so each window is
+        // judged against its own bar.
+        let profile = StyleProfile::default();
+        for len in [13usize, 20, 40] {
+            for start in 0..len {
+                let window = scrolled_window(len, 8, start);
+                let bar = scrollbar_for(688, window, len, profile).expect("bar");
+                assert_eq!(
+                    bar.start_at(bar.thumb.1),
+                    start.min(bar.max_start),
+                    "len {len}, start {start}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_query_strip_and_the_label_shift_the_bar_with_the_rows() {
+        // The bar lives on the rows: every seam that pays for a line
+        // above them moves it by the same height, so the thumb never
+        // drifts off the window it describes.
+        let rhythm = StyleProfile::default().rhythm;
+        let base = barred_model(20, 8, true).expect("model");
+        let bar = base.scrollbar.expect("bar");
+
+        let queried = with_query(base.clone(), "fi");
+        let strip = strip_height_at(&Some("fi".to_owned()), rhythm, TEXT_W);
+        let shifted = queried.scrollbar.expect("bar");
+        assert_eq!(queried.height, base.height + strip);
+        assert_eq!(shifted.track.1, bar.track.1 + strip);
+        assert_eq!(shifted.track.3, bar.track.3 + strip);
+        assert_eq!(shifted.thumb.1, bar.thumb.1 + strip);
+        assert_eq!(shifted.thumb.3, bar.thumb.3 + strip);
+
+        let labelled = with_workspace(queried.clone(), "Workspace 2", &mut TextBackend::Bitmap, 2);
+        let label = ws_label_height_at(rhythm, TEXT_W);
+        let shifted = labelled.scrollbar.expect("bar");
+        assert_eq!(labelled.height, queried.height + label);
+        assert_eq!(shifted.track.1, bar.track.1 + strip + label);
+        assert_eq!(shifted.track.3, bar.track.3 + strip + label);
     }
 }

@@ -6,9 +6,13 @@
 //! row carries the structural `Ctrl+N` hint band (number-select rev 2);
 //! long lists keep `rows` windows in view with `…` continuation rows at the
 //! truncated edges (list-viewport), built here exactly as `overlay_model`
-//! builds them. The closing scenarios judge the accent-following
+//! builds them; the scroll bar's thumb is judged at the head, the middle
+//! and the tail window of one long list (list-scroll). The closing scenarios judge
+//! the accent-following
 //! selection band (palette) over both polarities and a custom card — the
 //! plain scenarios are the `selection = "neutral"` side of the comparison.
+//! The two cards after them paint the desktop theme's own two colors on
+//! the default card (cosmic-colors), beside the Airlock cards above.
 //!
 //! `--geometry` renders the geometry sheet instead (the `geometry`
 //! module's judged artifact): a 3 × 3 grid of style (Round,
@@ -339,7 +343,7 @@ fn geometry_cells(
             // tightest interaction (Compact + Round).
             for (palette, icons) in [(ui::Palette::dark(), dark), (ui::Palette::light(), light)] {
                 cell.push(Scenario {
-                    model: windowed(15, 7, ui::DEFAULT_ROWS, None, icons, profile),
+                    model: windowed(15, 7, ui::DEFAULT_ROWS, None, None, icons, profile),
                     palette,
                 });
                 cell.push(Scenario {
@@ -626,9 +630,11 @@ fn combined_scenarios(
             viewport,
             profile: ui::StyleProfile::default(),
             horizontal: true,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption,
+            scrollbar: None,
         }
     };
     let editor_windows = [
@@ -698,9 +704,10 @@ fn combined_scenarios(
         palette: base,
     })
     .collect();
-    // The × reveal on the open run (`close-window`): pointer presence
-    // paints the close glyph in the hovered window tile's top-right
-    // corner — never on an app tile or the `…` tile.
+    // The × reveal on the open run (`close-window`, `group-close`):
+    // pointer presence paints the close glyph in the hovered tile's
+    // top-right corner — on a window tile and on an app tile alike,
+    // never on the `…` tile.
     let mut hovered = combined(
         &[("Files", 2), ("Editor", 5), ("Terminal", 3)],
         1,
@@ -806,15 +813,22 @@ fn horizontal_scenarios(
             viewport,
             profile: ui::StyleProfile::default(),
             horizontal: true,
+            hint_numbers: true,
             query: None,
             hovered: None,
             caption,
+            scrollbar: None,
         }
     };
     // The caption-budget input: a title past the caption's budget at
     // the floor, so the one caption carries the card's whole `…`.
     let long = "Quarterly review — compiled notes and appendix three";
     let long_titles: Vec<String> = std::iter::repeat_n(long.to_string(), 5).collect();
+    // The working band with its numbers hidden (`show_hint_numbers =
+    // false`): the same tiles at the same pitch and no digit in any
+    // badge row. The chords stay on the tiles; only the paint is gone.
+    let mut unbadged = band(&titles, 1, 8, None, text);
+    unbadged.hint_numbers = false;
     let mut scenarios: Vec<Scenario> = [
         // A lone window: one tile, selected, its badge the only hint.
         band(&titles[..1], 0, 8, None, text),
@@ -824,6 +838,7 @@ fn horizontal_scenarios(
         // The working band (the 1920 auto budget): hints to nine,
         // dots past it.
         band(&titles, 1, 8, None, text),
+        unbadged,
         // A mid-band selection after a sweep: the follow window.
         band(&titles, 9, 8, None, text),
         // The pinned extremes: three tiles and twelve.
@@ -850,9 +865,9 @@ fn horizontal_scenarios(
     })
     .collect();
 
-    // The × reveal (`close-window`): hovering a window tile paints the
-    // close glyph in its top-right corner, beside the badge — never on
-    // the `…` tile.
+    // The × reveal (`close-window`, `group-close`): hovering a tile
+    // paints the close glyph in its top-right corner, beside the badge —
+    // on a window tile and on an app tile alike, never on the `…` tile.
     let mut hovered = band(&titles[..3], 1, 3, None, text);
     hovered.hovered = Some(1);
     scenarios.push(Scenario {
@@ -911,21 +926,26 @@ fn dots_row(hidden: usize) -> RowModel {
 }
 
 /// A windowed long-list card composed the way the daemon composes it:
-/// `visible_window` over the selection, dots rows at truncated edges,
-/// width from the full list's widest title so the card never breathes
-/// while the window moves.
+/// `visible_window` over the selection, or `scrolled_window` where a
+/// scroll names the window (`scroll`), with dots rows at truncated
+/// edges, and width from the full list's widest title over the shared
+/// card floor, so the card never breathes while the window moves.
 fn windowed(
     count: usize,
     sel: usize,
     rows: usize,
     prev: Option<ui::Viewport>,
+    scroll: Option<usize>,
     icons: &[Option<Rc<IconBitmap>>],
     profile: ui::StyleProfile,
 ) -> OverlayModel {
     let titles: Vec<String> = (0..count)
         .map(|index| format!("Window {index} - the long-list case"))
         .collect();
-    let viewport = ui::visible_window(count, sel, rows, prev);
+    let viewport = match scroll {
+        Some(start) => ui::scrolled_window(count, rows, start),
+        None => ui::visible_window(count, sel, rows, prev),
+    };
     let mut rows =
         Vec::with_capacity(viewport.top as usize + viewport.content + viewport.bottom as usize);
     if viewport.top {
@@ -952,20 +972,60 @@ fn windowed(
     OverlayModel {
         workspace: String::new(),
         rows,
-        width: 2 * ui::PAD_X
+        width: (2 * ui::PAD_X
             + ui::ICON
             + ui::ICON_GAP
             + cols * cell
             + ui::HINT_GAP
-            + ui::HINT_COLS * cell,
+            + ui::HINT_COLS * cell)
+            .max(ui::CARD_FLOOR_W),
         height: ui::card_height_rhythm(profile.rhythm, shown),
         viewport,
         profile,
         horizontal: false,
+        hint_numbers: true,
         // The vertical card paints no caption.
         caption: String::new(),
         query: None,
         hovered: None,
+        scrollbar: None,
+    }
+}
+
+/// A tall card under a width ceiling, composed the way `overlay_model`
+/// composes it (max-width X4): the title budget is the ceiling minus the
+/// card's chrome, the widest title elides to it, and the card is exactly
+/// the ceiling.
+fn capped(
+    title: &str,
+    icon: Option<Rc<IconBitmap>>,
+    ceiling: u32,
+    profile: ui::StyleProfile,
+) -> OverlayModel {
+    let cell = profile.text.cell();
+    let chrome = 2 * ui::PAD_X + ui::ICON + ui::ICON_GAP + ui::HINT_GAP + ui::HINT_COLS * cell;
+    let cap = ceiling.saturating_sub(chrome) / cell;
+    let full = ui::fold_title(title);
+    let shown = if full.chars().count() as u32 > cap {
+        let keep: String = full.chars().take(cap.saturating_sub(1) as usize).collect();
+        format!("{keep}\u{2026}")
+    } else {
+        full
+    };
+    OverlayModel {
+        workspace: String::new(),
+        rows: vec![row(&shown, icon, true)],
+        width: ceiling,
+        height: 2 * ui::PAD_Y + ui::ROW_H,
+        viewport: ui::visible_window(1, 0, ui::DEFAULT_ROWS, None),
+        profile,
+        horizontal: false,
+        hint_numbers: true,
+        // Vertical cards paint no caption.
+        caption: String::new(),
+        query: None,
+        hovered: None,
+        scrollbar: None,
     }
 }
 
@@ -980,8 +1040,13 @@ fn sized_profile(mut model: OverlayModel, profile: ui::StyleProfile) -> OverlayM
         .unwrap_or(1);
     let count = model.rows.len() as u32;
     let cell = profile.text.cell();
-    model.width =
-        2 * ui::PAD_X + ui::ICON + ui::ICON_GAP + cols * cell + ui::HINT_GAP + ui::HINT_COLS * cell;
+    model.width = (2 * ui::PAD_X
+        + ui::ICON
+        + ui::ICON_GAP
+        + cols * cell
+        + ui::HINT_GAP
+        + ui::HINT_COLS * cell)
+        .max(ui::CARD_FLOOR_W);
     model.height = ui::card_height_rhythm(profile.rhythm, count);
     model.profile = profile;
     model
@@ -1004,7 +1069,7 @@ fn font_size_scenarios(
     let cols = profile.text.title_cols();
     let mut sheet = vec![
         Scenario {
-            model: windowed(15, 7, ui::DEFAULT_ROWS, None, icons, profile),
+            model: windowed(15, 7, ui::DEFAULT_ROWS, None, None, icons, profile),
             palette: base,
         },
         Scenario {
@@ -1140,6 +1205,51 @@ fn scenarios(
         palette: base,
     })
     .collect::<Vec<_>>();
+    // The width ceiling (max-width X4): one long title under a 600 px
+    // ceiling beside its uncapped card, so the elision it costs reads
+    // at a glance.
+    let long = "Quarterly review - compiled notes and appendix three";
+    let uncapped_title = format!(
+        "{}\u{2026}",
+        long.chars()
+            .take(ui::MAX_COLS as usize - 1)
+            .collect::<String>()
+    );
+    sheet.push(Scenario {
+        model: sized(OverlayModel {
+            workspace: String::new(),
+            rows: vec![row(&uncapped_title, icons[0].clone(), true)],
+            ..single()
+        }),
+        palette: base,
+    });
+    sheet.push(Scenario {
+        model: capped(long, icons[0].clone(), 600, ui::StyleProfile::default()),
+        palette: base,
+    });
+    // The scroll bar (list-scroll revision, 2026-11-30): one long list at
+    // its head, middle and tail windows, so the thumb's length, its
+    // travel and its two flush ends are judged beside the plain cards
+    // above. The thumb's top names the window. The selection stays on
+    // row 0, on the card at the head and off it in the other two, which
+    // is what a roll leaves. The geometry is the model's own:
+    // `scrollbar_for` at the card's settled width.
+    for start in [0usize, 5, 10] {
+        let mut model = windowed(
+            20,
+            0,
+            ui::DEFAULT_ROWS,
+            None,
+            Some(start),
+            icons,
+            ui::StyleProfile::default(),
+        );
+        model.scrollbar = ui::scrollbar_for(model.width, model.viewport, 20, model.profile);
+        sheet.push(Scenario {
+            model,
+            palette: base,
+        });
+    }
     // The querying family (`type-filter`, TF3): the strip over a
     // narrowed list, the overflowing tail, and the no-matches verdict —
     // judged like every other scenario on both polarities.
@@ -1169,7 +1279,7 @@ fn scenarios(
         palette: base,
     });
     sheet.push(Scenario {
-        model: ui::no_matches_model("zzz", ui::StyleProfile::default(), None)
+        model: ui::no_matches_model("zzz", ui::StyleProfile::default(), None, None)
             .expect("the verdict card renders"),
         palette: base,
     });
@@ -1238,11 +1348,11 @@ fn scenarios(
         ),
         palette: base,
     });
-    // The close family (`close-window`, CW2): the × badge revealed on
-    // the icon under the pointer — a hovered leaf (its hint stays put
-    // beside it), a hovered child under its unhovered parent, and the
-    // hovered header that never reveals. Judged like every scenario on
-    // both polarities.
+    // The close family (`close-window`, `group-close`): the × badge
+    // revealed on the icon under the pointer — a hovered leaf (its hint
+    // stays put beside it), a hovered child under its unhovered parent,
+    // and a hovered app row, whose press closes every window of the
+    // app. Judged like every scenario on both polarities.
     let mut close_leaf = sized(OverlayModel {
         workspace: String::new(),
         rows: vec![
@@ -1270,16 +1380,16 @@ fn scenarios(
         model: close_child,
         palette: base,
     });
-    let mut close_header = tree_card(
+    let mut close_app = tree_card(
         vec![
             parent_row("firefox", 3, icons[0].clone(), true, true, Some(1)),
             child_row("firefox — docs", icons[1].clone(), false),
         ],
         0,
     );
-    close_header.hovered = Some(0);
+    close_app.hovered = Some(0);
     sheet.push(Scenario {
-        model: close_header,
+        model: close_app,
         palette: base,
     });
     // The long-list family (list-viewport), each windowed and sized by
@@ -1291,12 +1401,13 @@ fn scenarios(
     // default `rows` budget; then the same 30-row list at the setting's
     // floor and ceiling (overlay-density).
     let rows = ui::DEFAULT_ROWS;
-    let head = windowed(15, 0, rows, None, icons, ui::StyleProfile::default());
+    let head = windowed(15, 0, rows, None, None, icons, ui::StyleProfile::default());
     let interior = windowed(
         15,
         7,
         rows,
         Some(head.viewport),
+        None,
         icons,
         ui::StyleProfile::default(),
     );
@@ -1305,6 +1416,7 @@ fn scenarios(
         14,
         rows,
         Some(interior.viewport),
+        None,
         icons,
         ui::StyleProfile::default(),
     );
@@ -1312,11 +1424,12 @@ fn scenarios(
         head,
         interior,
         bottom,
-        windowed(30, 15, rows, None, icons, ui::StyleProfile::default()),
+        windowed(30, 15, rows, None, None, icons, ui::StyleProfile::default()),
         windowed(
             30,
             15,
             ui::ROWS_MIN,
+            None,
             None,
             icons,
             ui::StyleProfile::default(),
@@ -1325,6 +1438,7 @@ fn scenarios(
             30,
             15,
             ui::ROWS_MAX,
+            None,
             None,
             icons,
             ui::StyleProfile::default(),
@@ -1487,10 +1601,34 @@ fn scenarios(
         ui::Palette::custom(0x00_2A_1E_30, 0x00_E8_E6_E0),
         DARK_SIDE_ACCENT,
     ));
-    // The width floor (`width`/`min-width`): a short content card
-    // widened by the floor — rows stay left-aligned, the hint band
-    // re-anchors to the wider right edge — judged beside its
-    // content-sized twin above.
+    // The desktop theme's two colors on the default card (cosmic-colors):
+    // the same three rows on the two pairs the spec names, each painted
+    // exactly as the daemon paints a followed pair (`followed_palette`,
+    // the band still the neutral side), so the followed cards judge
+    // beside the Airlock cards above. Pinned to this machine's stores:
+    // the owner's "Custom Dark" theme and the system default.
+    for (title, pair) in [
+        ("Theme colors — Custom Dark", (0x2B_2E_34, 0xC8_D5_E8)),
+        ("Theme colors — system default", (0x1B_1B_1B, 0xF5_F5_F5)),
+    ] {
+        let (palette, _) = ui::followed_palette(ui::ThemeSetting::Dark, None, None, Some(pair));
+        let icons = if palette.is_dark { dark } else { light };
+        sheet.push(Scenario {
+            model: sized(OverlayModel {
+                rows: vec![
+                    row(title, icons[0].clone(), false),
+                    row("the desktop's background and text", icons[1].clone(), true),
+                    row("the blends stay Airlock's", icons[2].clone(), false),
+                ],
+                ..single()
+            }),
+            palette,
+        });
+    }
+    // A raised width floor (`width`/`min-width`): a short card widened
+    // past the structural minimum — rows stay left-aligned, the hint
+    // band re-anchors to the wider right edge — judged beside the
+    // default minimum card above.
     let mut floored = sized(OverlayModel {
         workspace: String::new(),
         rows: vec![
@@ -1504,10 +1642,38 @@ fn scenarios(
         model: floored,
         palette: base,
     });
+    // The hint numbers hidden (`show_hint_numbers = false`), judged as
+    // a pair: the same rows with their chords stamped, shown and then
+    // hidden. The hidden card paints no digit and is narrower by the
+    // band; the title keeps its ceiling. A max-columns title clears the
+    // card floor, which is what lets the narrowing show. Last in the
+    // sheet on purpose: `just readme-image` crops the hero by offset.
+    let hinted = |hidden: bool| -> OverlayModel {
+        let mut model = sized(OverlayModel {
+            workspace: String::new(),
+            rows: vec![
+                entry_row(&elided, icons[8].clone(), false, 1),
+                entry_row("Short title", icons[9].clone(), true, 2),
+            ],
+            ..single()
+        });
+        if hidden {
+            model.hint_numbers = false;
+            model.width -= ui::HINT_GAP + ui::HINT_COLS * ui::TEXT_W;
+        }
+        model
+    };
+    for model in [hinted(false), hinted(true)] {
+        sheet.push(Scenario {
+            model,
+            palette: base,
+        });
+    }
     sheet
 }
 
-/// Width/height from the widest title, mirroring `overlay_model` — hint
+/// Width/height from the widest title over the shared card floor,
+/// mirroring `overlay_model` under the daemon's resolved floor; hint
 /// band included (number-select rev 2).
 fn sized(mut model: OverlayModel) -> OverlayModel {
     let cols = model
@@ -1517,12 +1683,13 @@ fn sized(mut model: OverlayModel) -> OverlayModel {
         .max()
         .unwrap_or(1);
     let count = model.rows.len() as u32;
-    model.width = 2 * ui::PAD_X
+    model.width = (2 * ui::PAD_X
         + ui::ICON
         + ui::ICON_GAP
         + cols * ui::TEXT_W
         + ui::HINT_GAP
-        + ui::HINT_COLS * ui::TEXT_W;
+        + ui::HINT_COLS * ui::TEXT_W)
+        .max(ui::CARD_FLOOR_W);
     model.height = 2 * ui::PAD_Y + count * ui::ROW_H + (count - 1) * ui::ROW_GAP;
     model
 }
@@ -1572,7 +1739,8 @@ fn entry_row(title: &str, icon: Option<Rc<IconBitmap>>, selected: bool, n: usize
 
 /// Composes one grouped card, sized the way `overlay_model_grouped`
 /// sizes it: the title budget carries the child's indent pixels and the
-/// parent's caret columns beside the titles themselves.
+/// parent's caret columns beside the titles themselves, over the shared
+/// card floor.
 fn tree_card(rows: Vec<RowModel>, selected: usize) -> OverlayModel {
     let shown = rows.len() as u32;
     let mut model = OverlayModel {
@@ -1591,8 +1759,13 @@ fn tree_card(rows: Vec<RowModel>, selected: usize) -> OverlayModel {
         })
         .max()
         .unwrap_or(ui::TEXT_W);
-    model.width =
-        2 * ui::PAD_X + ui::ICON + ui::ICON_GAP + band + ui::HINT_GAP + ui::HINT_COLS * ui::TEXT_W;
+    model.width = (2 * ui::PAD_X
+        + ui::ICON
+        + ui::ICON_GAP
+        + band
+        + ui::HINT_GAP
+        + ui::HINT_COLS * ui::TEXT_W)
+        .max(ui::CARD_FLOOR_W);
     model.height = ui::card_height(shown);
     model
 }

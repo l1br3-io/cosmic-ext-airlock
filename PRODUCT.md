@@ -89,6 +89,11 @@ single-thread daemon against cosmic-launcher's ≈170 MB alt-tab process,
   set optional floors (`"auto"` keeps content sizing as the default,
   `"100%"` spans the invoking output, a % or px count sets a floor),
   superseding the same day's pin that the width never moves.
+  Re-decided 2026-11-29 (`width`): **the card carries a 512-px
+  structural floor**: the 2026-11-09 content sizing shrank a
+  short-titled card to about 200 px on a normal desktop, so the floor
+  now always applies on both presentations, `width`/`min-width` only
+  raise it, and `"auto"` means content sizing above it.
 - Card presentations (2026-11-09): the flat vertical MRU card is the
   default; `layout = "horizontal"` renders the same MRU list as an
   icon+title tile band (`columns` sizes it — `"auto"` fits
@@ -199,7 +204,11 @@ single-thread daemon against cosmic-launcher's ≈170 MB alt-tab process,
   row (the same outcome as releasing Alt), the wheel steps the list
   (re-decided 2026-11-05, retroactive to the 2026-11-03
   `pointer-select` approval; the 2026-11-01 commitment read
-  "keyboard-only, with pointer pass-through").
+  "keyboard-only, with pointer pass-through"; re-decided 2026-11-30:
+  on the tall card the wheel scrolls a list longer than the card and
+  leaves the highlight alone, the way COSMIC's own switcher scrolls,
+  and does nothing on a list that fits; the horizontal band's wheel
+  still steps).
 - Glance legibility floor: both wallpaper polarities, 12-px text
   (re-pinned 2026-11-07; 16 px was the 2026-11-01 figure, 8 px the
   2026-11-02 one), icon-shape recognition (airlock-design skill,

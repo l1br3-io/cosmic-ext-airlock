@@ -163,6 +163,7 @@ dependencies = [
  "ron",
  "serde",
  "toml",
+ "wayland-protocols",
 ]
 
 [[package]]

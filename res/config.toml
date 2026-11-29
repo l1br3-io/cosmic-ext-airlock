@@ -22,19 +22,31 @@
 # columns = "auto"      # the horizontal band's tile budget: "auto" (fit
                         # the screen) or a whole number 3–12; the vertical
                         # card ignores it
-# width = "auto"        # the card's width floor: "auto" (content-sized),
-                        # a percentage like "100%" (1–100), or a pixel
-                        # count (1 at least). A floor below the content
+# width = "auto"        # a floor above the card's 512 px minimum:
+                        # "auto" (no floor above it), a percentage like
+                        # "100%" (1–100), or a pixel count (1 at least):
+                        # 800 or "800px". A floor below the card's width
                         # changes nothing — a title never clips; a pixel
                         # count past the screen clamps to it.
-# min-width = "auto"    # the never-below width, same values as `width`;
+# min-width = "auto"    # the same floor, same values as `width`;
                         # the two collapse to the wider floor
+# max-width = "auto"    # a ceiling on the card's width: "auto" (no
+                        # ceiling), a percentage like "100%" (1–100), or
+                        # a pixel count (1 at least). A long title elides
+                        # with `…` to fit. A value below the 512 px
+                        # minimum changes nothing (the floor wins, one log
+                        # line). The horizontal band ignores it: its tiles
+                        # and caption floor share that minimum.
 
 # --- The list ---------------------------------------------------------
 
 # rows = 8              # windows the vertical card keeps in view on a
                         # long list: 3–10 (the `…` continuation rows ride
                         # on top of the budget, never inside it)
+# scrollbar = true      # the bar along the tall card's right edge on a
+                        # list longer than the card: drag its thumb, or
+                        # roll the wheel, to move the list. The horizontal
+                        # band has no bar.
 # grouping = false      # true: group the list by app — a two-level tree,
                         # collapsed by default
 # show_workspace = false # true: label the card with the workspace you
@@ -44,6 +56,9 @@
                         # the horizontal one
 # show_minimized = false # true: parked (minimized) windows join the card
                         # after the live ones, workspace by workspace
+# show_hint_numbers = true # false: hide the Ctrl+N digits on the tall card
+                         # and the band's tile badges; the chords keep
+                         # working and the tall card gets a little narrower
 
 # --- Type -------------------------------------------------------------
 

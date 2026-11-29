@@ -27,9 +27,11 @@ positions come from COSMIC itself.
 
 More precisely: `airlock/config.toml` under an absolute `$XDG_CONFIG_HOME`
 when one is set, else under `$HOME/.config` — the same rule the installer
-uses. No file, an empty one, or the all-commented starter all mean the
-same thing: every workspace isolated, the default behavior, nothing to
-configure.
+uses. Run `airlock config` to open it in your desktop's default
+application (it creates the starter when missing, and never rewrites a
+file that is there). No file, an empty one, or the all-commented starter
+all mean the same thing: every workspace isolated, the default behavior,
+nothing to configure.
 
 ## Example
 
@@ -43,8 +45,8 @@ theme = "auto"         # match the desktop's dark/light mode (the default)
 rows = 8               # windows the card keeps in view (the default)
 layout = "vertical"    # the tall card; "horizontal" lays it out as a band of tiles
 # columns = "auto"     # the band's tile budget; or a whole number 3–12 (the default: "auto")
-# width = "auto"       # the card's width floor; "100%" fills the screen, or a pixel count (the default: "auto")
-# min-width = "auto"   # the card's never-below width; same values as width (the default: "auto")
+# width = "auto"       # no floor above the 512 px card minimum; "100%" or a pixel count raises it
+# min-width = "auto"   # the same floor; same values as width
 grouping = false       # the flat list (the default); true groups it by app
 # show_workspace = false # label the card with the workspace you pressed on (the default: false)
 # show_minimized = false # list parked (minimized) windows too, after the live ones (the default: false)
@@ -81,8 +83,10 @@ card's axis and `columns` the horizontal band's width (see
 [Grouping](#grouping)); `show_workspace` labels the card with the
 workspace you pressed on (see [Show workspace](#show-workspace));
 `show_minimized` keeps parked windows on the list (see
-[Show minimized](#show-minimized)); `all_windows_key` names the key the
-all-windows binding holds (see [All windows key](#all-windows-key)).
+[Show minimized](#show-minimized)); `show_hint_numbers` picks whether
+the Ctrl+N digits paint (see [Show hint numbers](#show-hint-numbers));
+`all_windows_key` names the key the all-windows binding holds (see
+[All windows key](#all-windows-key)).
 
 ## Referencing workspaces
 
@@ -110,25 +114,75 @@ all-windows binding holds (see [All windows key](#all-windows-key)).
 ## Theme
 
 `theme` picks the card the switcher paints — the near-opaque panel the
-window list sits on. Three values:
+window list sits on — and by default the card takes the desktop theme's
+own two colors. Three values:
 
 - **`"auto"` (default)** — follow the COSMIC system dark/light
-  preference: a dark-mode desktop paints the dark card, a light-mode
-  desktop the light one. The preference is checked each time a gesture
-  starts, so flipping dark mode — in COSMIC Settings or on a schedule —
-  shows up on the next Alt+Tab. No daemon restart.
-- **`"dark"`** — always the dark card, whatever the desktop prefers.
-  The escape hatch for the previous always-dark behavior.
-- **`"light"`** — always the light card.
+  preference: a dark-mode desktop paints the Dark theme's card, a
+  light-mode desktop the Light theme's. The preference is checked each
+  time a gesture starts, so flipping dark mode — in COSMIC Settings or
+  on a schedule — shows up on the next Alt+Tab. No daemon restart.
+- **`"dark"`** — always the Dark theme's card, whatever the desktop
+  prefers.
+- **`"light"`** — always the Light theme's card.
 
-Theme can never break switching. An unreadable system preference paints
-the dark card (today's look) with one diagnostic in the daemon log; a
-malformed `theme` value rides the same last-good fallback as every
-other config error.
+**The colors follow the desktop theme.** The card's fill and its text
+are the theme's window background and text colors for that mode: change
+the window background in COSMIC Settings (Appearance) and the next
+Alt+Tab paints the card to match. The card's edge and the hint digits
+derive from those two colors by Airlock's own blends, and the selection
+band keeps blending over the card exactly as it does over Airlock's
+(`selection`: the desktop's accent, or the text color at 20 %).
+
+**The classic Airlock cards** are one pair away, and a pair always wins
+over the theme: `card = "#1E2126"` with `text = "#F2F4F8"` paints the
+dark card, `card = "#F7F4F0"` with `text = "#1E2126"` the light one,
+whatever the desktop's theme and mode.
+
+Theme can never break switching. A theme whose two colors contrast at
+less than 4.5:1 is not followed: the daemon log names the measured
+ratio, and the card falls back to Airlock's own for that mode so the
+list stays readable. A theme the daemon cannot read paints Airlock's
+card the same way, with one diagnostic in the daemon log; an unreadable
+system preference resolves to dark; and a malformed `theme` value rides
+the same last-good fallback as every other config error.
 
 And like every setting, `theme` is read when a gesture starts. An edit
 mid-gesture changes nothing until the next press — a session keeps the
 card it was opened with until Alt is released.
+
+## Glass
+
+`glass` says whether the card goes frosted: see-through at the desktop's
+own level, with the compositor blurring what is behind it. Three values:
+
+- **`"auto"` (default)** — follow the desktop's **Frosted system
+  interface** toggle (COSMIC Settings → Appearance): frosted when the
+  desktop is, solid when it is not. The toggle is checked each time a
+  gesture starts, so switching it shows up on the next Alt+Tab. No
+  daemon restart.
+- **`"on"`** — always frosted, whatever the toggle says.
+- **`"off"`** — always the solid card, whatever the toggle says.
+
+**Glass is the desktop's.** Airlock asks for it and supplies nothing of
+its own: the see-through level is the level COSMIC pairs with its blur
+strength (76 % opaque at the factory default), the blur is the
+compositor's, and the card keeps the two colors [`theme`](#theme) gave
+it. There is no key for the level.
+
+**Without a blur the card is solid.** Glass needs the compositor to blur
+and to round that blur to the card's corners, and nothing is ever painted
+see-through without a blur behind it. A desktop, or a COSMIC version,
+that cannot do both shows the solid card, and the daemon log says which
+it lacks: see [Troubleshooting](troubleshooting.md).
+
+**A custom pair is always solid.** `card` and `text` are your own colors
+at the card's near-opaque fill; they are never frosted, whatever `glass`
+says.
+
+Like every setting, `glass` is read when a gesture starts. An edit
+mid-gesture changes nothing until the next press — a session keeps the
+card it was opened with, frosted or solid, until Alt is released.
 
 ## Rows
 
@@ -153,6 +207,57 @@ budget it opened with until Alt is released. A value outside 3–10 (or
 a non-integer) is named in a diagnostic and the last-good settings
 apply. At Spacious density the effective budget clamps to what fits —
 see [Follows](#follows).
+
+A long list carries a small bar in its own column along the card's
+right edge beside those `…` rows; see [Scrollbar](#scrollbar).
+
+## Scrollbar
+
+`scrollbar = false` hides the bar a long list carries along the tall
+card's right edge: a small thumb that shows which part of the list is
+on the card, and how much of it is hidden. The default, `true`, paints
+it.
+
+- **It appears only when something is hidden.** A list that fits the
+  card paints no bar and adds no column, so the default card looks
+  unchanged until a list outgrows it.
+- **Only the thumb paints.** There is no track, no groove, and no
+  animation: one muted bar, rounded like the card's other shapes.
+- **The thumb follows the list.** It sits at the top of its track while
+  the card shows the list's first rows, at the bottom while it shows
+  the last ones, and in between for the windows between. It moves when
+  the list moves: a Tab that steps inside the card leaves it still, and
+  a Tab that scrolls the list moves it.
+- **The bar has its own column.** While the bar shows, the card grows
+  by 20 px on the right and the thumb sits there, clear of the
+  selection band and the titles. A list that fits, or
+  `scrollbar = false`, gets no column at all; a drag or press in the
+  column outside the thumb does nothing.
+- **Dragging rolls the list.** Press the thumb and drag: the rows slide
+  under it in whole rows, the `…` rows keeping their hidden counts, and
+  the highlight stays on its window. A press on the bar never activates
+  or closes a window.
+- **The wheel rolls the list too.** One click moves it one row, forward
+  or back, over the rows or over the bar. On the tall card the wheel
+  never moves the highlight, and on a list that fits it does nothing.
+  The horizontal band is the one place the wheel still steps the
+  highlight.
+- **The highlight can leave the card.** After a roll the highlighted
+  window may be out of view. **Enter**, or letting go of **Alt**, still
+  switches to it. The next **Tab**, arrow key, typed character or
+  hovered row brings it back into view first.
+- **The vertical card only.** The horizontal band has no bar; it
+  windows with its `…` tile as before.
+
+The flag is read when a gesture starts and freezes with the session:
+an edit mid-gesture changes nothing until the next press. It hides the
+thumb only: with it off, a long list still rolls on the wheel. The
+rolled position is not remembered, and a roll never switches or closes:
+the next gesture opens on its selection as always. Under
+[`max-width`](#width), the ceiling covers the bar's column too, so
+a capped card pays for it out of its title budget instead of growing
+past the cap. A non-boolean value (`scrollbar = 1`, `scrollbar =
+"yes"`) is named in a diagnostic and the last-good settings apply.
 
 ## Font
 
@@ -268,7 +373,8 @@ clamps to six.
   step, as aliases — and **Ctrl+1..9** addresses tiles in reading
   order, left to right, the digit shown on each of the first nine.
   The pointer drives the same gesture per tile: hover moves the
-  selection, a click commits, the wheel steps.
+  selection, a click commits, the wheel steps (on the tall card the
+  wheel rolls the list instead; see [Scrollbar](#scrollbar)).
 
 `rows` binds the vertical card only — the band's budget is
 [Columns](#columns). A grouped session (`grouping = true`) renders
@@ -303,28 +409,44 @@ the session like it — a pinned value live-applies on the next press.
 
 ## Width
 
-`width` and `min-width` set a floor under the card's width — with the
-same values and the same meaning, on both the vertical card and the
-horizontal band:
+Every card is at least 512 logical px wide, on both the vertical card
+and the horizontal band (or as wide as the output, when the output is
+narrower), so a short title never shrinks it to a strip. `width` and
+`min-width` raise that floor; `max-width` caps the card above it. All
+three take the same values:
 
-- **`"auto"`** (the default) — the card sizes from its content: the
-  widest title row on the vertical card, the tile shape on the band.
-  An unset key is `"auto"`.
+- **`"auto"`** (the default) — no configured floor or ceiling: the card
+  still sizes from its content, the widest title row on the vertical
+  card and the tile shape on the band. An unset key is `"auto"`.
 - **`"100%"`** — the whole invoking output's logical width. A
   percentage from `"1%"` to `"100%"` is a share of that width.
-- **A whole number** — that many logical pixels.
+- **A whole number** — that many logical pixels. The same count may be
+  written as a string with its unit, `"800px"`, and reads the same.
 
-The card grows to the larger of the two keys and its content: a value
-below what the card needs changes nothing, so a title never clips. A
-pixel count past the invoking output clamps back to the output — the
-card stays whole on the screen — and the daemon log names the clamp.
+`width` and `min-width` set a floor: the card grows to the largest of
+the minimum, the two keys, and its content. A value below what the card
+needs changes nothing, so a title never clips. A pixel count past the
+invoking output clamps back to the output, the card stays whole on the
+screen, and the daemon log names the clamp.
+
+`max-width` sets a ceiling: the card never grows past it, and a title
+too long to fit elides with `…` instead of widening the card. It can
+bind only on the tall card. The horizontal band's tiles and its caption
+floor share the 512 px minimum, and the minimum wins, so a ceiling
+cannot narrow the band and the band ignores the key (the way it ignores
+`rows`). A ceiling below the card's effective floor changes nothing
+either: the floor wins, and one daemon log line names both values. A
+pixel count past the invoking output clamps back to it with the same
+note as the floor. A long list's [bar column](#scrollbar) counts toward
+the ceiling: a barred card under a tight cap pays for it out of the
+title budget instead of growing past the cap.
 
 On the horizontal band, `columns` still counts tiles: a widened card
 keeps its tiles left-aligned with air on the right, exactly as the
 caption floor already does for a short strip.
 
-Both keys are read when a gesture starts and frozen for the session
-like `columns` — an edit applies on the next press.
+All three keys are read when a gesture starts and frozen for the
+session like `columns`; an edit applies on the next press.
 
 ## Grouping
 
@@ -334,7 +456,10 @@ ordered by each app's most-recently-used window — plus one row per
 window COSMIC cannot attribute to any app. An entry is a pure label,
 never a window itself, but committing it (Alt-release or Enter)
 activates its app's most recently used window — the same window its
-first child shows.
+first child shows. An app row's × (the entry in the tree, the app tile
+in the strip) closes every window of the app in one click, with no
+confirmation step (an app with unsaved work still asks on its own);
+Alt+minus on the row still closes only its most recent window.
 
 Groups start **collapsed**: the card opens showing only the level-1
 entries. Expanding is part of entering (→ below), and the expanded or
@@ -343,13 +468,14 @@ as the daemon runs.
 
 The keys re-bind to the tree:
 
-- **Alt+Tab / Alt+Shift+Tab, ↑/↓, and the mouse wheel** are one and
-  the same walk: one *visible* row at a time, linearly, wrapping —
+- **Alt+Tab / Alt+Shift+Tab and ↑/↓** are one and the same walk: one
+  *visible* row at a time, linearly, wrapping —
   entries, leaves, and the windows of expanded groups together, group
   boundaries crossed without ceremony. A collapsed group contributes
   only its entry; nothing ever descends into a collapsed group, and a
   workspace holding a single collapsed entry simply keeps the
-  selection where it is.
+  selection where it is. The mouse wheel does not join the walk on the
+  tall card: it rolls the list (see [Scrollbar](#scrollbar)).
 - **→** expands the selected group — the state persists — and enters
   its windows, landing on the most recently used one, one past the
   window you just left when entering your own app. On a leaf it does
@@ -374,6 +500,16 @@ The keys re-bind to the tree:
   flat).
 - Flat mode (`grouping = false`, the default) is unchanged: Tab steps
   rows and ←/→ ride with ↑/↓ as step aliases.
+
+**Clicking an entry's caret** (the vertical tree only) toggles that
+group: a collapsed entry opens its windows and the card rolls just
+enough to show the first one, and an expanded entry collapses them.
+The entry keeps the selection and the click never activates a window.
+Only the caret's own column does this (its full row height, the
+clearing on either side of the mark); a click anywhere else on the
+row still activates the app's most recently used window. The strip
+has no caret: its run follows the selection, and a click on a tile
+commits it.
 
 **Grouping on the band** (`layout = "horizontal"`) trades the tree for
 **the strip**: one row of tiles where the selected app's tile is
@@ -452,6 +588,27 @@ per press. A non-boolean value (`show_minimized = 1`,
 `show_minimized = "yes"`) is named in a diagnostic and the last-good
 settings apply.
 
+## Show hint numbers
+
+`show_hint_numbers = false` hides the Ctrl+N numbers. The tall card
+paints no digit at its right edge, flat rows and grouped tree alike, and
+the horizontal band paints no digit badge on its tiles.
+
+Hiding the numbers hides the labels only. **Ctrl+1..9** keeps addressing
+what it addresses today: the Nth row on the tall card, the Nth level-1
+entry in a grouped tree, the Nth tile on the band in reading order.
+
+The tall card also gives up the strip it reserved for the digits and
+gets narrower by its width. A long title still elides at the same
+column, and a card sitting at the [512 px minimum](#width) stays that
+wide. The band keeps its tile size and spacing, so nothing moves there.
+
+The default is `true`: the numbers paint and the card renders exactly
+as before. The flag is read when a gesture starts and freezes with the
+session. A non-boolean value (`show_hint_numbers = 1`,
+`show_hint_numbers = "yes"`) is named in a diagnostic and the last-good
+settings apply.
+
 ## All windows key
 
 `all_windows_key` names the key the all-windows binding holds under its
@@ -515,6 +672,12 @@ A bad config never breaks switching:
 - **A bad `theme` value** — a wrong type (`theme = 3`) or an unknown
   string (`theme = "blue"`) — is named in a diagnostic and the
   last-good settings apply, like any malformed edit.
+- **A theme the daemon cannot follow** — one whose two colors contrast
+  at less than 4.5:1, or a theme store that cannot be read — is not an
+  error in your file: the daemon log names the measured ratio (or the
+  store paths it tried) and the card falls back to Airlock's own for
+  that mode, so the list stays readable. A `card`/`text` pair pins your
+  own colors regardless.
 - **A bad `rows` value** — a wrong type (`rows = 8.5`, `rows = "8"`)
   or a number outside 3–10 — is named in a diagnostic ("must be a
   whole number" / "must be between 3 and 10") and the last-good
@@ -537,16 +700,30 @@ A bad config never breaks switching:
   3–12 (`columns = "many"`, `columns = 2`, `columns = 12.5`) — is
   named in one diagnostic ("`columns` must be \"auto\" or a whole
   number between 3 and 12") and the last-good settings apply.
-- **A bad `width` or `min-width` value** — anything but `"auto"`, a
-  percentage 1–100 (`"0%"`, `"101%"`), or a whole pixel count of 1 or
-  more (`0`, `-640`, `"640"`, `640.5`) — is named per key ("`width`
-  must be \"auto\", a percentage like \"100%\" (1–100), or a pixel
-  count (1 at least)") and the last-good settings apply. A pixel
+- **A bad `width`, `min-width` or `max-width` value** — anything but
+  `"auto"`, a percentage 1–100 (`"0%"`, `"101%"`), or a whole pixel
+  count of 1 or more, bare or with its unit (`0`, `-640`, `"640"`,
+  `"0px"`, `"800 px"`, `640.5`) — is named per key
+  ("`width` must be \"auto\", a percentage like \"100%\" (1–100), or a
+  pixel count (1 at least)") and the last-good settings apply. A pixel
   count past the invoking output is not an error: it clamps to the
-  output with a logged note, and the setting keeps its value.
+  output with a logged note, and the setting keeps its value. A
+  `max-width` below the card's effective floor is not an error either:
+  the floor wins, and one logged line names both values.
 - **A bad `grouping` value** — `grouping = 1`, `grouping = "yes"` —
   is named in a diagnostic ("`grouping` must be a boolean") and the
   last-good settings apply, like any malformed edit.
+- **A bad `show_hint_numbers` value** — `show_hint_numbers = 1`,
+  `show_hint_numbers = "yes"` — is named in a diagnostic
+  ("`show_hint_numbers` must be a boolean") and the last-good settings
+  apply, like any malformed edit.
+- **A bad `scrollbar` value** — `scrollbar = 1`, `scrollbar = "yes"` —
+  is named in a diagnostic ("`scrollbar` must be a boolean") and the
+  last-good settings apply, like any malformed edit.
+- **A bad `glass` value** — a wrong type (`glass = 1`, `glass = true`) or
+  an unknown string (`glass = "yes"`) — is named in one diagnostic
+  ("`glass` must be \"auto\", \"on\", or \"off\"") and the last-good
+  settings apply.
 - **A bad `all_windows_key` value** — a wrong type
   (`all_windows_key = 1`, `[all_windows_key]`), an empty or
   whitespace-only string, or a string outside the keysym charset (a
@@ -569,12 +746,51 @@ A bad config never breaks switching:
   parked windows after its live ones (on an `isolated = false`
   workspace: each group's), Enter on one un-minimizes and focuses it,
   and the tiles carry no new marking
+- Set `show_hint_numbers = false`; the next Alt+Tab paints no Ctrl+N
+  digits, on the tall card in flat and grouped mode and as no badges on
+  the band, the tall card is narrower, and Ctrl+1 still switches to the
+  first entry
 - Set `theme = "light"` on a dark-mode desktop; the next Alt+Tab paints
   the light card (`"dark"` paints the dark card on a light-mode desktop)
 - With `theme = "auto"`, flip COSMIC's dark mode; the next Alt+Tab
   already matches
+- In COSMIC Settings (Appearance), change the window background color;
+  the next Alt+Tab paints the card in that theme's colors, and flipping
+  dark mode repaints it in the other theme's
+- Set `card` and `text` to a pair of your own (the classic dark card is
+  `#1E2126` and `#F2F4F8`); the next Alt+Tab paints that card whatever
+  the theme
+- With `glass` unset, switch **Frosted system interface** off in COSMIC
+  Settings: the next Alt+Tab paints the solid card, and switching it
+  back frosts the one after
+- Set `glass = "on"` with that toggle off: the next Alt+Tab is frosted
+  all the same (`glass = "off"` with the toggle on is solid)
+- Set `card` and `text` with `glass = "on"` and the toggle on: the
+  Alt+Tab card is still solid — a pair of your own is never frosted
+- Pick a theme whose background and text colors sit close together; the
+  daemon log names a ratio under 4.5:1 and the next Alt+Tab paints
+  Airlock's card
 - Set `rows = 10`, then `rows = 3`; the next Alt+Tab keeps that many
   windows in view, `…` rows riding on top — no restart
+- With 20 or more windows open, press Alt+Tab and step down the
+  visible rows: the thumb stays still until the list scrolls, then
+  moves with it
+- Drag the bar's thumb to the list's tail: the rows slide under it, the
+  `…` row above updates, and no row is highlighted; drag back to the
+  head and the highlight is on the same window as before
+- Roll the wheel one click each way: the list moves one row and the
+  highlight does not; on a list that fits the card the wheel does
+  nothing
+- With the highlight out of view, press Tab: the list jumps back and
+  the highlight is on the first or the last content row; let go of Alt
+  instead, and the highlighted window focuses
+- Press in the bar's column outside the thumb: nothing happens (no
+  switch, no close)
+- Hold the bar's drag for several seconds with Alt held: the card stays
+  up and keeps following the pointer
+- Set `scrollbar = false`; the next Alt+Tab paints no bar and adds no
+  right-hand column, a press at the card's right edge selects nothing,
+  and the wheel still rolls the list
 - Set `layout = "horizontal"`; the next Alt+Tab lays the same windows
   out as a strip of icon-only tiles under the one caption —
   Left/Right step, the first nine tiles show their digit badges, a
@@ -591,9 +807,17 @@ A bad config never breaks switching:
   `index = 2` picks the second workspace of that monitor's own list
 - Set `width = "100%"`; the next Alt+Tab's card spans the output's
   logical width, its rows or tiles left-aligned inside it. Set
-  `width = 400` on a card that needs more and the card stays as wide
-  as its content — the floor never clips. A pixel count past the
-  output clamps to it and the daemon log names the clamp
+  `width = 400` and the card keeps its 512 px minimum: a configured
+  floor never clips and never shrinks the card below the minimum. A
+  pixel count past the output clamps to it and the daemon log names
+  the clamp
+- Set `max-width = 600` with a long-title list; the next Alt+Tab's tall
+  card is 600 px wide and its titles end in `…` instead of widening
+  the card. Set `max-width = "50%"` and the card is half the output's
+  logical width. Set `max-width = 400` and the card keeps its 512 px
+  minimum, with a daemon log line saying the floor wins. The band
+  ignores the key: `columns = 12` with `max-width = 600` still paints
+  the same twelve tiles
 - Set `layout = "vertical"`; the next Alt+Tab is the tall card again,
   unchanged — and `grouping = true` renders the grouped card, vertical
   whatever `layout` says

@@ -5,12 +5,74 @@ observe, not internal mechanics.
 
 ## [Unreleased]
 
+### Added
+
+- **The Ctrl+N numbers can be hidden.** `show_hint_numbers = false`
+  removes the digits from the tall card's right edge and from the
+  horizontal band's tiles. The Ctrl+1..9 chords keep switching to the
+  same windows, and the tall card gets a little narrower. The default,
+  `true`, leaves every card as it is.
+- **A long list can be scrolled.** When the list outgrows the tall
+  card, a small bar in its own column on the right edge shows which
+  part of the list is on the card and how much is hidden. Dragging the
+  bar slides the list in whole rows and leaves the highlight on its
+  window, so the highlighted row can scroll out of view; Enter still
+  switches to it, and the next Tab brings it back before stepping on.
+  A press on the bar never switches or closes, and a press in the
+  column outside the thumb does nothing. The horizontal band has no
+  bar, and `scrollbar = false` hides it and gives the column back.
+- **The card can be given a width ceiling.** `max-width` caps how wide
+  the tall card grows; a title too long for it elides with `…` instead
+  of widening the card. It takes `"auto"` (the default, no ceiling), a
+  percentage of the output, or a pixel count, and a value below the
+  card's 512 px minimum changes nothing. The horizontal band ignores
+  it because its tiles and caption share that minimum.
+- **An app row closes the whole app.** With `grouping = true`, the ×
+  on an app's entry, or on its tile in the horizontal strip, closes
+  every window of that app in one click, each by the same polite close
+  request a window row sends. There is no confirmation step: an app
+  with unsaved work still asks on its own. Alt+minus on an app row
+  closes one window, its most recent, exactly as before.
+- **`airlock config` opens your settings file.** It hands
+  `~/.config/airlock/config.toml` to your desktop's default application,
+  so you no longer have to find the file first. When there is no file
+  yet, it writes the all-commented starter and opens that; a file that
+  is there is never rewritten. If nothing on the desktop opens it, the
+  command prints the path and exits with an error.
+- **The card goes frosted with the desktop.** When COSMIC's "Frosted
+  system interface" is on, the Alt+Tab card is see-through at the
+  desktop's own level, with the compositor blurring what is behind it,
+  rounded to the card's corners. `glass = "off"` keeps the card solid,
+  `"on"` forces it, and `"auto"` (the default) follows the desktop. A
+  `card`/`text` pair of your own is never frosted, and a desktop that
+  cannot blur shows the solid card; the daemon log says why.
+
 ### Changed
 
+- **On a long list, the wheel scrolls instead of stepping.** On the
+  tall card the mouse wheel now moves the list one row per click and
+  leaves the highlight where it is; before, every click stepped the
+  highlight like Tab. On a list that fits the card the wheel does
+  nothing. The horizontal band's wheel still steps.
+- **The width keys accept `"800px"`.** `width`, `min-width` and
+  `max-width` read a pixel count written as a string with its unit the
+  same as the bare number, so `min-width = "800px"` now sets the floor
+  instead of failing the whole settings file. A quoted bare number,
+  `"640"`, is still an error, and a bad value still keeps the last-good
+  settings.
 - **`airlock list` names your monitors.** It prints an `outputs:` line
   with each monitor's name, logical size and scale, and every workspace
   and window line now carries the monitor it is on, so a multi-monitor
   report arrives with the evidence to read it.
+- **The card takes the desktop theme's colors.** Without a `card`/`text`
+  pair, the switcher paints its fill and text in the COSMIC theme's own
+  window colors for the desktop's mode, so a custom theme shows on the
+  card too. The card's edge and the hint digits derive from those two
+  colors as before, and the selection band keeps its rule. A theme
+  whose colors contrast at less than 4.5:1 is not followed: the daemon
+  log names the ratio and Airlock's card paints instead. The classic
+  cards are one pair away: `card = "#1E2126"` with `text = "#F2F4F8"`,
+  or `card = "#F7F4F0"` with `text = "#1E2126"`.
 
 ### Fixed
 

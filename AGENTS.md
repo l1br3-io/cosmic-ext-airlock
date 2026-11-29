@@ -22,6 +22,7 @@ This project uses the [addyosmani/agent-skills](https://github.com/addyosmani/ag
 ## Intent → skill mapping
 
 - New feature / significant change → `spec-driven-development`, then `incremental-implementation` + `test-driven-development`
+- Implementing a chunk task, with or without `/build` → `staying-inside-the-task` — owner ruling: a task is done by what its text asks, and by that alone
 - Planning / breakdown → `planning-and-task-breakdown`
 - Bug / failure / unexpected behavior → `debugging-and-error-recovery`
 - Code review → `code-review-and-quality`

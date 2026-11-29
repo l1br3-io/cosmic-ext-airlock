@@ -105,7 +105,7 @@ push/install plumbing with two overrides:
 
 ```bash
 just dev-install                     # host: build the dev leg + stage the launcher
-BINARY="$PWD/target/debug/airlock-dev-image" just vm-push
+BINARY="$PWD/target/dev-image/airlock-dev-image" just vm-push
 VM_BIN="$VM_HOME/.local/bin/airlock-dev-image" just vm-install
 ```
 

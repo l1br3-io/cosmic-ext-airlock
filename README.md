@@ -63,7 +63,9 @@ reaches any window regardless of the rules.
 ### Choosing and closing
 
 - **Direct access** — **Ctrl+N** (1–9, keypad included) switches to
-  the Nth window at once, like a click; each row shows its digit
+  the Nth window at once, like a click; each row shows its digit, and
+  the chords still work with the digits hidden
+  (`show_hint_numbers = false`)
 - **App cycling** — **Alt+`** (the key above Tab) cycles the current
   application's windows; **Alt+Shift+`** steps backwards
 - **Quick-toggle** — `airlock quick-toggle` flips to the
@@ -71,9 +73,13 @@ reaches any window regardless of the rules.
   bind it in Settings → Input → Keyboard → Shortcuts → Custom
 - **Close from the card** — **Alt+minus** closes the selected row's
   window and the card stays up; hovering a row reveals a × badge
-  that closes on click
-- **Pointer input** — hover moves the selection, click switches, the
-  wheel steps; the pointing-hand cursor marks every click target
+  that closes on click. On an app row the × closes every window of
+  that app at once, with no confirmation step: an app with unsaved
+  work still asks on its own. Alt+minus on an app row closes one
+  window, the app's most recent
+- **Pointer input** — hover moves the selection, click switches, and a
+  long list rolls on the wheel and on its scroll bar without moving the
+  highlight; the pointing-hand cursor marks every click target
 - **Cycle within app group** — **Alt+`** steps through the app's group windows, then
   the next app; **Alt+Shift+`** steps backwards
 
@@ -86,12 +92,20 @@ reaches any window regardless of the rules.
 - **Horizontal layout** — `layout = "horizontal"` lays the same list
   out as a wide strip of icon-only tiles under one caption naming
   what release would activate
-- **Card sizing** — a long list never grows the card (`rows` stay in
-  view, 8 by default, `…` marking the truncated edges); `columns` and
-  `width`/`min-width` fit the strip to the screen
+- **Card sizing** — every card is at least 512 px wide, so a short
+  title never shrinks it to a strip; a long list never grows it
+  (`rows` stay in view, 8 by default, `…` marking the truncated edges);
+  `columns` and `width`/`min-width` fit the strip to the screen, and
+  `max-width` caps the tall card, eliding long titles to fit
 - **Fonts** — titles render in the desktop's interface font, accents,
   CJK and emoji included, at 12 logical px by default; `font` and
   `font_size` override
+- **Colors** — the card's two colors follow the desktop theme, dark or
+  light as the desktop is; `card` and `text` pin a pair of your own
+- **Glass** — with the desktop's "Frosted system interface" on, the card
+  goes frosted: see-through at the desktop's own level, with the
+  compositor blurring what is behind it; `glass = "off"` keeps it solid
+  and `"on"` forces it
 
 Preview the card without a COSMIC session:
 
@@ -166,7 +180,10 @@ through the distro's package manager and rustup. Assets ride the binary:
 `airlock install` writes the icon and desktop entry into `~/.local/share`,
 never `/usr/share`, and drops a commented starter at
 `~/.config/airlock/config.toml` — only when no config is there yet; one
-that exists is yours ([settings](docs/settings.md)).
+that exists is yours ([settings](docs/settings.md)). Run `airlock config`
+to open that file in your desktop's default application; it creates the
+starter first when the file is missing, and never rewrites one that is
+there.
 
 The takeover touches only user-level files in
 `~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1`:

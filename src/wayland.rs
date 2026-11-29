@@ -27,7 +27,7 @@ use cctk::sctk::seat::{
 use cctk::sctk::shell::WaylandSurface;
 use cctk::sctk::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
-    LayerSurfaceConfigure,
+    LayerSurfaceConfigure, SurfaceKind,
 };
 use cctk::sctk::shm::slot::SlotPool;
 use cctk::sctk::shm::{Shm, ShmHandler};
@@ -51,6 +51,12 @@ use cctk::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_ke
     self as ksi_inhibitor, ZwpKeyboardShortcutsInhibitorV1,
 };
 use cctk::workspace::{WorkspaceHandler, WorkspaceState};
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
+    self as blur_manager, ExtBackgroundEffectManagerV1,
+};
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::{
+    self as blur_surface, ExtBackgroundEffectSurfaceV1,
+};
 
 use crate::ipc::Direction;
 use crate::switcher::{
@@ -263,6 +269,640 @@ impl DisplayChoice {
             Self::NoOutputs => "overlay on unknown monitor (fallback: no outputs)".to_owned(),
         };
         format!("{form}, windows: {}", scope.log_word())
+    }
+}
+
+/// What the compositor offers the glass card (cosmic-glass, 2026-11-29):
+/// the one seam the daemon's resolution consults, so a card is never
+/// painted translucent without a blur behind it. Each part is true
+/// exactly when its binding is in hand: `blur`, the background-effect
+/// manager; `capability`, that manager's blur bit; `corners`, the
+/// corner-radius manager. All false is the solid card.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GlassSupport {
+    /// The compositor advertises `ext_background_effect_manager_v1`.
+    pub blur: bool,
+    /// The compositor advertises the corner-radius manager, the one
+    /// that shapes a layer surface's blur.
+    pub corners: bool,
+    /// The background-effect manager answered with the blur bit.
+    pub capability: bool,
+}
+
+/// The glass support of a session from what it bound and heard: `blur`
+/// when the background-effect manager is bound, `corners` when the
+/// corner-radius manager is, `capability` when the background-effect
+/// manager answered with the blur bit (a bit is only heard through a
+/// bound manager).
+fn glass_support_from(
+    blur_manager: bool,
+    blur_capable: bool,
+    corner_manager: bool,
+) -> GlassSupport {
+    GlassSupport {
+        blur: blur_manager,
+        corners: corner_manager,
+        capability: blur_manager && blur_capable,
+    }
+}
+
+/// One request a glass overlay asks of its compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlassRequest {
+    /// `get_background_effect`: the surface's effect object.
+    GetEffect,
+    /// `set_blur_region` over the whole card, in surface-local pixels.
+    Blur { width: u32, height: u32 },
+    /// `get_corner_radius_layer`: the surface's corner-radius object.
+    GetCorners,
+    /// `set_radius`: the card's radius on its four corners, in logical
+    /// pixels.
+    Radius { corners: [u32; 4] },
+    /// `destroy` on the corner-radius object.
+    DestroyCorners,
+    /// `destroy` on the effect object.
+    DestroyEffect,
+}
+
+/// The requests a glass overlay has asked its compositor for
+/// (cosmic-glass, 2026-11-29), kept apart from the proxies so the
+/// sequence is one pure rule. The first update of a frosted card asks
+/// for both objects once, for the whole card as its blur region, and for
+/// the card's radius on its four corners. An update whose card changed
+/// size re-sends the region and the radius; one whose radius alone
+/// changed re-sends the radius; any other asks nothing, as does a card
+/// that is not frosted. A drop destroys the corner object, then the
+/// effect object. Both lengths are the card's own: the region is
+/// surface-local and the radius is "given in logical space", so neither
+/// scales with the buffer.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GlassPlan {
+    /// Whether the effect object and the corner-radius object exist.
+    created: [bool; 2],
+    /// The card whose region was last sent.
+    blurred: Option<(u32, u32)>,
+    /// The four radii last sent.
+    rounded: Option<[u32; 4]>,
+}
+
+impl GlassPlan {
+    /// The requests one update owes, in order, for a card `width ×
+    /// height` logical px whose radius is `radius`.
+    fn update(&mut self, frosted: bool, width: u32, height: u32, radius: u32) -> Vec<GlassRequest> {
+        if !frosted {
+            return Vec::new();
+        }
+        let mut requests = Vec::new();
+        if !self.created[0] {
+            self.created[0] = true;
+            requests.push(GlassRequest::GetEffect);
+        }
+        let mut resized = false;
+        if self.blurred != Some((width, height)) {
+            self.blurred = Some((width, height));
+            resized = true;
+            requests.push(GlassRequest::Blur { width, height });
+        }
+        if !self.created[1] {
+            self.created[1] = true;
+            requests.push(GlassRequest::GetCorners);
+        }
+        // The layer protocol raises `radius_too_large`, which ends the
+        // session, for a value past half its dimension: the card's
+        // narrower side bounds the radius before it is sent.
+        let corners = [radius.min(width.min(height) / 2); 4];
+        if resized || self.rounded != Some(corners) {
+            self.rounded = Some(corners);
+            requests.push(GlassRequest::Radius { corners });
+        }
+        requests
+    }
+
+    /// The requests a drop owes, in order: nothing for an object never
+    /// created.
+    fn teardown(&mut self) -> Vec<GlassRequest> {
+        let mut requests = Vec::new();
+        if self.created[1] {
+            self.created[1] = false;
+            requests.push(GlassRequest::DestroyCorners);
+        }
+        if self.created[0] {
+            self.created[0] = false;
+            requests.push(GlassRequest::DestroyEffect);
+        }
+        requests
+    }
+}
+
+/// Whether the manager's `capabilities` event carries the blur bit. The
+/// flags arrive as a [`WEnum`]: a value with bits this binding does not
+/// know is `Unknown` carrying the raw bits, and the blur bit counts
+/// there too, because a newer compositor's extra capability says
+/// nothing about whether it blurs.
+fn blur_capable(flags: WEnum<blur_manager::Capability>) -> bool {
+    let bits = match flags {
+        WEnum::Value(capability) => u32::from(capability),
+        WEnum::Unknown(raw) => raw,
+    };
+    bits & u32::from(blur_manager::Capability::Blur) != 0
+}
+
+// --- The corner-radius binding, hand-written -------------------------------
+//
+// The compositor rounds a layer surface's blur to the radius a
+// `cosmic_corner_radius_layer_v1` object names. That interface, and the
+// manager version that creates it, exist only on cosmic-protocols `main`:
+// the published 0.2.0 carries the manager at version 1 and the toplevel
+// object alone, and a git dependency is refused (cosmic-glass,
+// 2026-11-29). So the binding is written here by hand from the protocol's
+// public XML, `unstable/cosmic-corner-radius-unstable-v1.xml`, the way
+// wayland-scanner emits one: an `Interface` table and a `Proxy` impl per
+// type, on the machinery `wayland-client` already carries in this tree.
+// Nothing is added to the tree. The tables carry no C interface: this
+// tree runs wayland-backend's Rust backend, which never reads one, where
+// the libwayland backend would need the scanner's. The tests quote the
+// XML and compare. Only the requests Airlock sends have methods;
+// `set_padding` is never sent, because the card's buffer is exactly the
+// card.
+mod corner_radius {
+    use std::os::unix::io::{BorrowedFd, OwnedFd};
+    use std::sync::Arc;
+
+    use cctk::sctk::reexports::protocols_wlr::layer_shell::v1::client::__interfaces::ZWLR_LAYER_SURFACE_V1_INTERFACE;
+    use cctk::sctk::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
+    use cctk::wayland_client::backend::protocol::{
+        AllowNull, Argument, ArgumentType, Interface, Message, MessageDesc, same_interface,
+    };
+    use cctk::wayland_client::backend::{InvalidId, ObjectData, ObjectId, WeakBackend, smallvec};
+    use cctk::wayland_client::{Connection, Dispatch, DispatchError, Proxy, QueueHandle};
+    use cctk::wayland_protocols::xdg::shell::client::__interfaces::{
+        XDG_SURFACE_INTERFACE, XDG_TOPLEVEL_INTERFACE,
+    };
+    use cosmic_client_toolkit as cctk;
+
+    /// `cosmic_corner_radius_toplevel_v1`, version 1: the object the
+    /// manager's toplevel constructors create. Airlock has no xdg
+    /// surfaces and never creates one; the table exists because those
+    /// constructors name it.
+    pub(super) static CORNER_RADIUS_TOPLEVEL_INTERFACE: Interface = Interface {
+        name: "cosmic_corner_radius_toplevel_v1",
+        version: 1,
+        requests: &[
+            MessageDesc {
+                name: "destroy",
+                signature: &[],
+                since: 1,
+                is_destructor: true,
+                child_interface: None,
+                arg_interfaces: &[],
+            },
+            MessageDesc {
+                name: "set_radius",
+                signature: &[ArgumentType::Uint; 4],
+                since: 1,
+                is_destructor: false,
+                child_interface: None,
+                arg_interfaces: &[],
+            },
+            MessageDesc {
+                name: "unset_radius",
+                signature: &[],
+                since: 1,
+                is_destructor: false,
+                child_interface: None,
+                arg_interfaces: &[],
+            },
+        ],
+        events: &[],
+        c_ptr: None,
+    };
+
+    /// `cosmic_corner_radius_layer_v1`, version 1.
+    pub(super) static CORNER_RADIUS_LAYER_INTERFACE: Interface = Interface {
+        name: "cosmic_corner_radius_layer_v1",
+        version: 1,
+        requests: &[
+            MessageDesc {
+                name: "destroy",
+                signature: &[],
+                since: 1,
+                is_destructor: true,
+                child_interface: None,
+                arg_interfaces: &[],
+            },
+            MessageDesc {
+                name: "set_radius",
+                signature: &[ArgumentType::Uint; 4],
+                since: 1,
+                is_destructor: false,
+                child_interface: None,
+                arg_interfaces: &[],
+            },
+            MessageDesc {
+                name: "unset_radius",
+                signature: &[],
+                since: 1,
+                is_destructor: false,
+                child_interface: None,
+                arg_interfaces: &[],
+            },
+            MessageDesc {
+                name: "set_padding",
+                signature: &[ArgumentType::Int; 4],
+                since: 1,
+                is_destructor: false,
+                child_interface: None,
+                arg_interfaces: &[],
+            },
+            MessageDesc {
+                name: "unset_padding",
+                signature: &[],
+                since: 1,
+                is_destructor: false,
+                child_interface: None,
+                arg_interfaces: &[],
+            },
+        ],
+        events: &[],
+        c_ptr: None,
+    };
+
+    /// `cosmic_corner_radius_manager_v1`, version 2: the version that
+    /// creates objects for layer surfaces.
+    pub(super) static CORNER_RADIUS_MANAGER_INTERFACE: Interface = Interface {
+        name: "cosmic_corner_radius_manager_v1",
+        version: 2,
+        requests: &[
+            MessageDesc {
+                name: "destroy",
+                signature: &[],
+                since: 1,
+                is_destructor: true,
+                child_interface: None,
+                arg_interfaces: &[],
+            },
+            MessageDesc {
+                name: "get_corner_radius",
+                signature: &[ArgumentType::NewId, ArgumentType::Object(AllowNull::No)],
+                since: 1,
+                is_destructor: false,
+                child_interface: Some(&CORNER_RADIUS_TOPLEVEL_INTERFACE),
+                arg_interfaces: &[&XDG_TOPLEVEL_INTERFACE],
+            },
+            MessageDesc {
+                name: "get_corner_radius_surface",
+                signature: &[ArgumentType::NewId, ArgumentType::Object(AllowNull::No)],
+                since: 2,
+                is_destructor: false,
+                child_interface: Some(&CORNER_RADIUS_TOPLEVEL_INTERFACE),
+                arg_interfaces: &[&XDG_SURFACE_INTERFACE],
+            },
+            MessageDesc {
+                name: "get_corner_radius_layer",
+                signature: &[ArgumentType::NewId, ArgumentType::Object(AllowNull::No)],
+                since: 2,
+                is_destructor: false,
+                child_interface: Some(&CORNER_RADIUS_LAYER_INTERFACE),
+                arg_interfaces: &[&ZWLR_LAYER_SURFACE_V1_INTERFACE],
+            },
+        ],
+        events: &[],
+        c_ptr: None,
+    };
+
+    /// The corner-radius manager, `cosmic_corner_radius_manager_v1`.
+    #[derive(Clone, Debug)]
+    pub(super) struct CosmicCornerRadiusManagerV1 {
+        id: ObjectId,
+        version: u32,
+        data: Option<Arc<dyn ObjectData>>,
+        backend: WeakBackend,
+    }
+
+    /// What the manager is asked: the one request Airlock sends.
+    #[derive(Debug, Clone)]
+    pub(super) enum ManagerRequest {
+        /// `get_corner_radius_layer` (since 2).
+        GetCornerRadiusLayer { layer: ZwlrLayerSurfaceV1 },
+    }
+
+    /// The manager has no events.
+    #[derive(Debug)]
+    pub(super) enum ManagerEvent {}
+
+    impl Proxy for CosmicCornerRadiusManagerV1 {
+        type Request<'request> = ManagerRequest;
+        type Event = ManagerEvent;
+
+        fn interface() -> &'static Interface {
+            &CORNER_RADIUS_MANAGER_INTERFACE
+        }
+
+        fn id(&self) -> ObjectId {
+            self.id.clone()
+        }
+
+        fn version(&self) -> u32 {
+            self.version
+        }
+
+        fn data<U: Send + Sync + 'static>(&self) -> Option<&U> {
+            self.data
+                .as_ref()
+                .and_then(|arc| arc.data_as_any().downcast_ref::<U>())
+        }
+
+        fn object_data(&self) -> Option<&Arc<dyn ObjectData>> {
+            self.data.as_ref()
+        }
+
+        fn backend(&self) -> &WeakBackend {
+            &self.backend
+        }
+
+        fn send_request(&self, req: Self::Request<'_>) -> Result<(), InvalidId> {
+            let conn = Connection::from_backend(self.backend.upgrade().ok_or(InvalidId)?);
+            let id = conn.send_request(self, req, None)?;
+            debug_assert!(id.is_null());
+            Ok(())
+        }
+
+        fn send_constructor<I: Proxy>(
+            &self,
+            req: Self::Request<'_>,
+            data: Arc<dyn ObjectData>,
+        ) -> Result<I, InvalidId> {
+            let conn = Connection::from_backend(self.backend.upgrade().ok_or(InvalidId)?);
+            let id = conn.send_request(self, req, Some(data))?;
+            Proxy::from_id(&conn, id)
+        }
+
+        fn from_id(conn: &Connection, id: ObjectId) -> Result<Self, InvalidId> {
+            if !same_interface(id.interface(), Self::interface()) && !id.is_null() {
+                return Err(InvalidId);
+            }
+            let version = conn
+                .object_info(id.clone())
+                .map(|info| info.version)
+                .unwrap_or(0);
+            let data = conn.get_object_data(id.clone()).ok();
+            let backend = conn.backend().downgrade();
+            Ok(Self {
+                id,
+                data,
+                version,
+                backend,
+            })
+        }
+
+        fn inert(backend: WeakBackend) -> Self {
+            Self {
+                id: ObjectId::null(),
+                data: None,
+                version: 0,
+                backend,
+            }
+        }
+
+        fn parse_event(
+            _conn: &Connection,
+            msg: Message<ObjectId, OwnedFd>,
+        ) -> Result<(Self, Self::Event), DispatchError> {
+            Err(DispatchError::BadMessage {
+                sender_id: msg.sender_id,
+                interface: Self::interface().name,
+                opcode: msg.opcode,
+            })
+        }
+
+        fn write_request<'a>(
+            &self,
+            conn: &Connection,
+            msg: Self::Request<'a>,
+        ) -> Result<
+            (
+                Message<ObjectId, BorrowedFd<'a>>,
+                Option<(&'static Interface, u32)>,
+            ),
+            InvalidId,
+        > {
+            match msg {
+                ManagerRequest::GetCornerRadiusLayer { layer } => {
+                    let my_info = conn.object_info(self.id())?;
+                    let child = Some((CosmicCornerRadiusLayerV1::interface(), my_info.version));
+                    let args = smallvec::SmallVec::from_vec(vec![
+                        Argument::NewId(ObjectId::null()),
+                        Argument::Object(Proxy::id(&layer)),
+                    ]);
+                    Ok((
+                        Message {
+                            sender_id: self.id.clone(),
+                            opcode: 3,
+                            args,
+                        },
+                        child,
+                    ))
+                }
+            }
+        }
+    }
+
+    impl CosmicCornerRadiusManagerV1 {
+        /// `get_corner_radius_layer` (since 2): the layer surface's
+        /// corner-radius object.
+        pub(super) fn get_corner_radius_layer<
+            U: Send + Sync + 'static,
+            D: Dispatch<CosmicCornerRadiusLayerV1, U> + 'static,
+        >(
+            &self,
+            layer: &ZwlrLayerSurfaceV1,
+            qh: &QueueHandle<D>,
+            udata: U,
+        ) -> CosmicCornerRadiusLayerV1 {
+            self.send_constructor(
+                ManagerRequest::GetCornerRadiusLayer {
+                    layer: layer.clone(),
+                },
+                qh.make_data::<CosmicCornerRadiusLayerV1, U>(udata),
+            )
+            .unwrap_or_else(|_| Proxy::inert(self.backend.clone()))
+        }
+    }
+
+    /// A layer surface's corner-radius object,
+    /// `cosmic_corner_radius_layer_v1`.
+    #[derive(Clone, Debug)]
+    pub(super) struct CosmicCornerRadiusLayerV1 {
+        id: ObjectId,
+        version: u32,
+        data: Option<Arc<dyn ObjectData>>,
+        backend: WeakBackend,
+    }
+
+    /// What the corner-radius object is asked: the two requests Airlock
+    /// sends.
+    #[derive(Debug, Clone)]
+    pub(super) enum LayerRequest {
+        /// `destroy`.
+        Destroy,
+        /// `set_radius`: the four corners, in logical pixels.
+        SetRadius {
+            top_left: u32,
+            top_right: u32,
+            bottom_right: u32,
+            bottom_left: u32,
+        },
+    }
+
+    /// The corner-radius object has no events.
+    #[derive(Debug)]
+    pub(super) enum LayerEvent {}
+
+    impl Proxy for CosmicCornerRadiusLayerV1 {
+        type Request<'request> = LayerRequest;
+        type Event = LayerEvent;
+
+        fn interface() -> &'static Interface {
+            &CORNER_RADIUS_LAYER_INTERFACE
+        }
+
+        fn id(&self) -> ObjectId {
+            self.id.clone()
+        }
+
+        fn version(&self) -> u32 {
+            self.version
+        }
+
+        fn data<U: Send + Sync + 'static>(&self) -> Option<&U> {
+            self.data
+                .as_ref()
+                .and_then(|arc| arc.data_as_any().downcast_ref::<U>())
+        }
+
+        fn object_data(&self) -> Option<&Arc<dyn ObjectData>> {
+            self.data.as_ref()
+        }
+
+        fn backend(&self) -> &WeakBackend {
+            &self.backend
+        }
+
+        fn send_request(&self, req: Self::Request<'_>) -> Result<(), InvalidId> {
+            let conn = Connection::from_backend(self.backend.upgrade().ok_or(InvalidId)?);
+            let id = conn.send_request(self, req, None)?;
+            debug_assert!(id.is_null());
+            Ok(())
+        }
+
+        fn send_constructor<I: Proxy>(
+            &self,
+            _req: Self::Request<'_>,
+            _data: Arc<dyn ObjectData>,
+        ) -> Result<I, InvalidId> {
+            Err(InvalidId)
+        }
+
+        fn from_id(conn: &Connection, id: ObjectId) -> Result<Self, InvalidId> {
+            if !same_interface(id.interface(), Self::interface()) && !id.is_null() {
+                return Err(InvalidId);
+            }
+            let version = conn
+                .object_info(id.clone())
+                .map(|info| info.version)
+                .unwrap_or(0);
+            let data = conn.get_object_data(id.clone()).ok();
+            let backend = conn.backend().downgrade();
+            Ok(Self {
+                id,
+                data,
+                version,
+                backend,
+            })
+        }
+
+        fn inert(backend: WeakBackend) -> Self {
+            Self {
+                id: ObjectId::null(),
+                data: None,
+                version: 0,
+                backend,
+            }
+        }
+
+        fn parse_event(
+            _conn: &Connection,
+            msg: Message<ObjectId, OwnedFd>,
+        ) -> Result<(Self, Self::Event), DispatchError> {
+            Err(DispatchError::BadMessage {
+                sender_id: msg.sender_id,
+                interface: Self::interface().name,
+                opcode: msg.opcode,
+            })
+        }
+
+        fn write_request<'a>(
+            &self,
+            _conn: &Connection,
+            msg: Self::Request<'a>,
+        ) -> Result<
+            (
+                Message<ObjectId, BorrowedFd<'a>>,
+                Option<(&'static Interface, u32)>,
+            ),
+            InvalidId,
+        > {
+            let (opcode, args) = match msg {
+                LayerRequest::Destroy => (0, smallvec::SmallVec::new()),
+                LayerRequest::SetRadius {
+                    top_left,
+                    top_right,
+                    bottom_right,
+                    bottom_left,
+                } => (
+                    1,
+                    smallvec::SmallVec::from_vec(vec![
+                        Argument::Uint(top_left),
+                        Argument::Uint(top_right),
+                        Argument::Uint(bottom_right),
+                        Argument::Uint(bottom_left),
+                    ]),
+                ),
+            };
+            Ok((
+                Message {
+                    sender_id: self.id.clone(),
+                    opcode,
+                    args,
+                },
+                None,
+            ))
+        }
+    }
+
+    impl CosmicCornerRadiusLayerV1 {
+        /// `destroy`, a destructor: the corner radius is unset on the next
+        /// commit.
+        pub(super) fn destroy(&self) {
+            let _ = self.send_request(LayerRequest::Destroy);
+        }
+
+        /// `set_radius`: the card's radius on its four corners, in
+        /// logical pixels, the units the protocol names.
+        pub(super) fn set_radius(
+            &self,
+            top_left: u32,
+            top_right: u32,
+            bottom_right: u32,
+            bottom_left: u32,
+        ) {
+            let _ = self.send_request(LayerRequest::SetRadius {
+                top_left,
+                top_right,
+                bottom_right,
+                bottom_left,
+            });
+        }
     }
 }
 
@@ -507,6 +1147,21 @@ pub(crate) struct App {
     /// (`SeatHandler::new_capability`) so the overlay can set its hand
     /// cursor on entry.
     shape_device: Option<WpCursorShapeDeviceV1>,
+    /// The background-effect manager (`ext_background_effect_manager_v1`),
+    /// when the compositor offers it: an optional protocol like the
+    /// cursor-shape manager (cosmic-glass, 2026-11-29). `None` carries
+    /// "no blur protocol": no request is ever sent, the session never
+    /// fails, and the daemon keeps the card solid.
+    blur_manager: Option<ExtBackgroundEffectManagerV1>,
+    /// Whether the manager answered with the blur capability, cached
+    /// from its `capabilities` event: a compositor can offer the protocol
+    /// and still be unable to blur.
+    blur_capable: bool,
+    /// The corner-radius manager (`cosmic_corner_radius_manager_v1` at
+    /// version 2), when the compositor offers that version: optional
+    /// like the blur manager. `None` carries "no corner protocol": the
+    /// binding is [`corner_radius`], and without it the card is solid.
+    corner_manager: Option<corner_radius::CosmicCornerRadiusManagerV1>,
     /// Last shift state the seat reported, for classifying Tab presses.
     shift_held: bool,
     /// Last Ctrl state the seat reported, for classifying digit presses.
@@ -527,6 +1182,12 @@ pub(crate) struct App {
     /// Pointer inputs queued by the pointer handler during dispatch;
     /// drained beside the gesture inputs.
     pointer_inputs: Vec<PointerInput>,
+    /// The scroll bar drag's carry while the left button is held on the
+    /// bar (list-scroll, 2026-11-29): the pointer's logical distance from
+    /// the grabbed thumb's top, captured at the press so the thumb never
+    /// jumps under the cursor. `None` while no drag stands; a release, a
+    /// leave, or a lost card forgets it.
+    drag: Option<f64>,
     /// Sub-notch wheel position in `value120` units, carried across
     /// pointer frames so a notch split over several deltas still steps
     /// exactly once (see [`ui::wheel_notches`]).
@@ -932,14 +1593,41 @@ impl PointerHandler for App {
                         .push(PointerInput::Hover { row, handle });
                 }
                 PointerEventKind::Motion { .. } => {
-                    let (row, handle) = self.overlay_row_handle_at(event.position);
-                    self.pointer_inputs
-                        .push(PointerInput::Hover { row, handle });
+                    // A held bar drag owns the motion (list-scroll,
+                    // 2026-11-29): the pointer carries the thumb, the
+                    // live model maps its top onto a whole window, and no
+                    // hover runs underneath (a crossing would move the
+                    // selection, and that ends the roll). A drag whose
+                    // bar is gone (the card left) is forgotten and the
+                    // motion reads as a hover again.
+                    if let Some(grab) = self.drag {
+                        match self.overlay_scroll_start_at(event.position, grab) {
+                            Some(start) => {
+                                self.pointer_inputs.push(PointerInput::Scroll { start });
+                                if let Some(overlay) = self.overlay.as_mut() {
+                                    overlay.touch();
+                                }
+                            }
+                            None => {
+                                self.drag = None;
+                                let (row, handle) = self.overlay_row_handle_at(event.position);
+                                self.pointer_inputs
+                                    .push(PointerInput::Hover { row, handle });
+                            }
+                        }
+                    } else {
+                        let (row, handle) = self.overlay_row_handle_at(event.position);
+                        self.pointer_inputs
+                            .push(PointerInput::Hover { row, handle });
+                    }
                 }
                 // A leave forgets the row without selecting: the next
                 // entry into a row is a crossing again, so returning to
-                // the row the pointer just left re-asserts intent.
+                // the row the pointer just left re-asserts intent. A held
+                // drag cannot outlive the pointer leaving the card: its
+                // carry goes with the row.
                 PointerEventKind::Leave { .. } => {
+                    self.drag = None;
                     self.pointer_inputs.push(PointerInput::Hover {
                         row: None,
                         handle: None,
@@ -947,21 +1635,51 @@ impl PointerHandler for App {
                 }
                 // A press carries the seat's last-known position, so the
                 // click lands where the cursor is, addressing the handle
-                // captured at the press. The `close-window` split comes
-                // first: a press inside the hovered row's × zone closes
-                // that row's window; any other press on a content row
+                // captured at the press. The bar's grab comes first
+                // (list-scroll, 2026-11-29): a press inside the thumb's
+                // zone begins a drag and is never a click or a close.
+                // Then the `close-window` split: a press inside a
+                // row's × zone closes that row's windows (an app row's
+                // whole app). Then the disclosure split: a press on a
+                // parent row's caret toggles its group and never
+                // activates. Any other press on a content row
                 // activates. Non-left buttons, presses not on any row,
                 // and presses on continuation rows (no handle) mean
                 // nothing to the switcher.
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                    if let Some(handle) = self.overlay_close_target_at(event.position) {
-                        self.pointer_inputs.push(PointerInput::Close { handle });
+                    if let Some(grab) = self.overlay_scrollbar_grab_at(event.position) {
+                        self.drag = Some(grab);
+                        self.pointer_inputs.push(PointerInput::DragStart);
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.touch();
+                        }
+                    } else if let Some((handle, app)) = self.overlay_close_target_at(event.position)
+                    {
+                        self.pointer_inputs
+                            .push(PointerInput::Close { handle, app });
+                    } else if let Some(row) = self.overlay_caret_target_at(event.position) {
+                        // The disclosure caret (disclosure, 2026-11-30):
+                        // a parent row's own glyph toggles its group;
+                        // every other press on the row still activates.
+                        self.pointer_inputs.push(PointerInput::Disclose { row });
                     } else if let (_, Some(handle)) = self.overlay_row_handle_at(event.position) {
                         self.pointer_inputs.push(PointerInput::Click { handle });
                     }
                 }
+                // The release ends a bar drag (list-scroll, 2026-11-29):
+                // the session keeps the selection and window the drag
+                // left, and the carry is forgotten so the next press
+                // starts fresh.
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    if self.drag.take().is_some() {
+                        self.pointer_inputs.push(PointerInput::DragEnd);
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.touch();
+                        }
+                    }
+                }
                 PointerEventKind::Axis { time, vertical, .. } => {
-                    // One Wheel input per whole notch, the vertical axis
+                    // One input per whole notch, the vertical axis
                     // only. v120 first, its sub-notch remainder carried
                     // into the next event so a notch split across deltas
                     // (60+60, a touchpad's stream) steps exactly once;
@@ -986,14 +1704,26 @@ impl PointerHandler for App {
                         };
                         if !ui::notch_is_echo(direction, time, self.last_notch) {
                             self.last_notch = Some((direction, time));
-                            for _ in 0..notches.unsigned_abs() {
-                                self.pointer_inputs.push(PointerInput::Wheel(direction));
+                            // The echo rule read, a click's meaning is the
+                            // live card's (list-scroll revision,
+                            // 2026-11-30): a tall card that truncates
+                            // rolls by the event's whole notches, a tall
+                            // card that fits has nothing to roll, and the
+                            // strip steps once per click as before.
+                            if self.overlay_rolls() {
+                                self.pointer_inputs.push(PointerInput::Roll {
+                                    rows: notches as isize * ui::WHEEL_ROWS_PER_NOTCH,
+                                });
+                            } else {
+                                for _ in 0..notches.unsigned_abs() {
+                                    self.pointer_inputs.push(PointerInput::Wheel(direction));
+                                }
                             }
                         }
                     }
                 }
-                // Releases, non-left presses, and axis stops carry no
-                // switcher meaning.
+                // Releases of other buttons, non-left presses, and axis
+                // stops carry no switcher meaning.
                 _ => {}
             }
         }
@@ -1140,6 +1870,83 @@ impl cctk::wayland_client::Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for App
     }
 }
 
+// The blur protocol's proxies (cosmic-glass, 2026-11-29). sctk 0.20 has
+// no delegate macro for either interface, so both are hand-written like
+// the shortcuts-inhibit pair above. The manager's one event is its
+// capabilities; the surface object has none.
+impl cctk::wayland_client::Dispatch<ExtBackgroundEffectManagerV1, ()> for App {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtBackgroundEffectManagerV1,
+        event: blur_manager::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let blur_manager::Event::Capabilities { flags } = event {
+            state.blur_capable = blur_capable(flags);
+        }
+    }
+}
+
+impl cctk::wayland_client::Dispatch<ExtBackgroundEffectSurfaceV1, ()> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtBackgroundEffectSurfaceV1,
+        _event: blur_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // This interface has no events.
+    }
+}
+
+// Each blur region is a `wl_region`, created and destroyed with the
+// request that carries it. The interface has no events.
+impl cctk::wayland_client::Dispatch<cctk::wayland_client::protocol::wl_region::WlRegion, ()>
+    for App
+{
+    fn event(
+        _state: &mut Self,
+        _proxy: &cctk::wayland_client::protocol::wl_region::WlRegion,
+        _event: cctk::wayland_client::protocol::wl_region::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // This interface has no events.
+    }
+}
+
+// The corner-radius binding's two objects (cosmic-glass, 2026-11-29), the
+// same shape: neither has events.
+impl cctk::wayland_client::Dispatch<corner_radius::CosmicCornerRadiusManagerV1, ()> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &corner_radius::CosmicCornerRadiusManagerV1,
+        _event: corner_radius::ManagerEvent,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // This interface has no events.
+    }
+}
+
+impl cctk::wayland_client::Dispatch<corner_radius::CosmicCornerRadiusLayerV1, ()> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &corner_radius::CosmicCornerRadiusLayerV1,
+        _event: corner_radius::LayerEvent,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // This interface has no events.
+    }
+}
+
 impl App {
     /// Unmaps the overlay if one is up. Dropping the layer surface is the
     /// unmap: its `Drop` destroys the role object.
@@ -1188,19 +1995,73 @@ impl App {
             .and_then(|card| card.model.rows.get(row)?.handle)
     }
 
-    /// The window a press at `position` closes (`close-window`): the
-    /// ×-zone hit-test evaluated against the live model at event
-    /// receipt, the same (x, y, scale) the row hit-test uses, so the
-    /// zone is exactly what the user saw (a vertical row's hint band, a
-    /// horizontal tile's top-right corner), resolved to the row's own
-    /// handle. `None` off the zone, on a header or continuation row, or
-    /// with no card shown: the press falls through to ordinary activation.
-    fn overlay_close_target_at(&self, position: (f64, f64)) -> Option<Handle> {
+    /// The card row whose disclosure caret contains `position`
+    /// (disclosure, 2026-11-30): the caret column the last paint
+    /// recorded, tested against the same model and scale the press
+    /// addressed, so the target is exactly the mark the user saw and a
+    /// caret the paint clipped is no target at all. `None` off the
+    /// column, on every row without a caret, and with no card shown:
+    /// the press falls through to ordinary activation.
+    fn overlay_caret_target_at(&self, position: (f64, f64)) -> Option<usize> {
+        let card = self.overlay.as_ref()?.card()?;
+        let (x, y) = position;
+        let scale = card.scale as f64;
+        card.model
+            .caret_zone_at(&card.caret_left, x * scale, y * scale, card.scale)
+    }
+
+    /// The close request a press at `position` carries (`close-window`,
+    /// `group-close`): the ×-zone hit-test evaluated against the live
+    /// model at event receipt, the same (x, y, scale) the row hit-test
+    /// uses, so the zone is exactly what the user saw (a vertical row's
+    /// hint band, a horizontal tile's top-right corner), resolved to
+    /// the row's own handle and whether it is an app row. `None` off
+    /// the zone, on a continuation row, or with no card shown: the
+    /// press falls through to ordinary activation.
+    fn overlay_close_target_at(&self, position: (f64, f64)) -> Option<(Handle, bool)> {
         let card = self.overlay.as_ref()?.card()?;
         let (x, y) = position;
         let scale = card.scale as f64;
         let row = card.model.close_zone_at(x * scale, y * scale, card.scale)?;
-        self.overlay_row_handle(row)
+        card.model.close_target(row)
+    }
+
+    /// The scroll bar's grab at a press on `position` (list-scroll,
+    /// 2026-11-29): the pointer's logical distance into the thumb, when
+    /// the live model's bar answers the hit test. `None` with no bar,
+    /// off it, or before the card arrives: the press falls through to
+    /// the ordinary row targets.
+    fn overlay_scrollbar_grab_at(&self, position: (f64, f64)) -> Option<f64> {
+        let card = self.overlay.as_ref()?.card()?;
+        let (x, y) = position;
+        let scale = card.scale as f64;
+        if !card.model.scrollbar_at(x * scale, y * scale, card.scale) {
+            return None;
+        }
+        let thumb_top = card.model.scrollbar?.thumb.1 as f64;
+        Some((y - thumb_top).max(0.0))
+    }
+
+    /// Whether a wheel click rolls the live card (list-scroll revision,
+    /// 2026-11-30). With no card up it is `false`: the step the boundary
+    /// queues then finds nothing open to step.
+    fn overlay_rolls(&self) -> bool {
+        self.overlay
+            .as_ref()
+            .and_then(|overlay| overlay.card())
+            .is_some_and(|card| card.model.rolls())
+    }
+
+    /// The window a held drag names at `position` (list-scroll revision,
+    /// 2026-11-30): the live model's bar maps the carried thumb top
+    /// (`y − grab offset`, the pointer's own carry) onto the nearest
+    /// whole window. `None` when no bar stands, so a card that left
+    /// mid-drag ends it.
+    fn overlay_scroll_start_at(&self, position: (f64, f64), grab: f64) -> Option<usize> {
+        let card = self.overlay.as_ref()?.card()?;
+        let bar = card.model.scrollbar?;
+        let thumb_top = (position.1 - grab).round().max(0.0) as u32;
+        Some(bar.start_at(thumb_top))
     }
 
     /// The window the live model's Nth *level-1* entry (0-based)
@@ -1314,8 +2175,95 @@ pub struct Overlay {
     output: Option<WlOutput>,
     /// Size granted by the compositor; `None` until the first configure.
     size: Option<(u32, u32)>,
+    /// The requests a glass overlay asks its compositor for
+    /// (cosmic-glass, 2026-11-29): `Some` exactly when the session bound
+    /// both managers. Nothing is asked until an update says the card is
+    /// frosted; the first such update creates the two objects, and the
+    /// drop destroys them.
+    glass: Option<Glass>,
     close_at: Instant,
     hard_close_at: Instant,
+}
+
+/// A glass overlay's requests (cosmic-glass, 2026-11-29): what they need
+/// from the session, cloned at open, and what has been asked.
+struct Glass {
+    /// The session's background-effect manager: creates the effect
+    /// object.
+    blur_manager: ExtBackgroundEffectManagerV1,
+    /// The session's corner-radius manager: creates the corner-radius
+    /// object.
+    corner_manager: corner_radius::CosmicCornerRadiusManagerV1,
+    /// The surface's effect object, created by the first update of a
+    /// frosted card: `None` until then and on a card that stays solid.
+    effect: Option<ExtBackgroundEffectSurfaceV1>,
+    /// The surface's corner-radius object, on the same terms as the
+    /// effect object.
+    corners: Option<corner_radius::CosmicCornerRadiusLayerV1>,
+    /// The compositor, for the `wl_region` every blur region is.
+    compositor: CompositorState,
+    /// The queue handle the created objects are bound to.
+    qh: QueueHandle<App>,
+    /// What has been asked so far.
+    plan: GlassPlan,
+}
+
+impl Glass {
+    /// Sends one planned request for the overlay's `surface` and its
+    /// `layer` object.
+    fn send(
+        &mut self,
+        request: GlassRequest,
+        surface: &WlSurface,
+        layer: &cctk::sctk::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    ) {
+        match request {
+            GlassRequest::GetEffect => {
+                self.effect = Some(
+                    self.blur_manager
+                        .get_background_effect(surface, &self.qh, ()),
+                );
+            }
+            GlassRequest::Blur { width, height } => {
+                // The request has copy semantics: the compositor takes
+                // the region with it, so the object is destroyed at once.
+                let region = self.compositor.wl_compositor().create_region(&self.qh, ());
+                region.add(0, 0, extent(width), extent(height));
+                if let Some(effect) = &self.effect {
+                    effect.set_blur_region(Some(&region));
+                }
+                region.destroy();
+            }
+            GlassRequest::GetCorners => {
+                self.corners = Some(self.corner_manager.get_corner_radius_layer(
+                    layer,
+                    &self.qh,
+                    (),
+                ));
+            }
+            GlassRequest::Radius { corners } => {
+                if let Some(object) = &self.corners {
+                    object.set_radius(corners[0], corners[1], corners[2], corners[3]);
+                }
+            }
+            GlassRequest::DestroyCorners => {
+                if let Some(object) = self.corners.take() {
+                    object.destroy();
+                }
+            }
+            GlassRequest::DestroyEffect => {
+                if let Some(effect) = self.effect.take() {
+                    effect.destroy();
+                }
+            }
+        }
+    }
+}
+
+/// A card extent as the `i32` a region takes: the whole range when a
+/// size is past what a surface could show, never a wrap.
+fn extent(pixels: u32) -> i32 {
+    i32::try_from(pixels).unwrap_or(i32::MAX)
 }
 
 /// Everything the overlay paints once its first update has arrived. The
@@ -1337,6 +2285,12 @@ struct Card {
     mode: ui::KeyMode,
     /// Device pixels per logical pixel this card renders at.
     scale: u32,
+    /// The disclosure caret each row painted, logical x where its
+    /// target begins (disclosure, 2026-11-30): filled by the last
+    /// [`Overlay::draw`], empty until then, one entry per row, `None`
+    /// where no caret painted. The pointer hit-tests this record, so
+    /// the target is always the mark the user saw.
+    caret_left: Vec<Option<u32>>,
 }
 
 /// Everything a new overlay borrows from the live session.
@@ -1347,6 +2301,12 @@ pub struct OverlayEnv<'a> {
     pub seat: &'a wl_seat::WlSeat,
     pub qh: &'a QueueHandle<App>,
     pub output: Option<&'a WlOutput>,
+    /// The session's background-effect manager, when it bound one.
+    pub blur_manager: Option<&'a ExtBackgroundEffectManagerV1>,
+    /// The session's corner-radius manager, when it bound one. Private
+    /// like the binding's own types: only this module builds an
+    /// [`OverlayEnv`].
+    corner_manager: Option<&'a corner_radius::CosmicCornerRadiusManagerV1>,
 }
 
 impl Overlay {
@@ -1367,6 +2327,8 @@ impl Overlay {
             seat,
             qh,
             output,
+            blur_manager,
+            corner_manager,
         } = env;
         let surface = compositor.create_surface(qh);
         let layer = layer_shell.create_layer_surface(
@@ -1398,23 +2360,38 @@ impl Overlay {
             card: None,
             output: None,
             size: None,
+            glass: blur_manager.cloned().zip(corner_manager.cloned()).map(
+                |(blur_manager, corner_manager)| Glass {
+                    blur_manager,
+                    corner_manager,
+                    effect: None,
+                    corners: None,
+                    compositor: compositor.clone(),
+                    qh: qh.clone(),
+                    plan: GlassPlan::default(),
+                },
+            ),
             close_at: now + ui::CLOSE_AFTER,
             hard_close_at: now + ui::HARD_CLOSE,
         }
     }
 
     /// Swaps in the card `model` in the colors of `palette` under the text
-    /// `decision`, at the render `scale`. The first update stores all of
-    /// it, declares the buffer scale before any buffer attaches, creates
-    /// the shared-memory pool at `scale ×` the model and requests the
-    /// card's size, which draws on the next configure. Same-sized redraws
-    /// happen immediately; a size change goes through `set_size` + commit
-    /// and draws on the next configure.
+    /// `decision`, at the render `scale`, frosted or solid as `frosted`
+    /// says. The first update stores all of it, declares the buffer scale
+    /// before any buffer attaches, creates the shared-memory pool at
+    /// `scale ×` the model and requests the card's size, which draws on
+    /// the next configure. Same-sized redraws happen immediately; a size
+    /// change goes through `set_size` + commit and draws on the next
+    /// configure. A frosted card's blur region and corner radius are
+    /// requested before whichever commit follows (cosmic-glass,
+    /// 2026-11-29): both are double-buffered state, so they land with the
+    /// commit that shows the card.
     ///
     /// Returns whether the overlay is still mapped: a pool that cannot be
     /// created is logged, and the caller drops the overlay so the gesture
     /// keeps cycling blind, the outcome a failed surface creation has.
-    // Seven inputs: the card's five frozen properties, the text system the
+    // Eight inputs: the card's six frozen properties, the text system the
     // first same-size redraw paints through, and the shm only the first
     // update reads for the pool. A bundle would rename the seam without
     // shrinking it.
@@ -1426,6 +2403,7 @@ impl Overlay {
         text: crate::text::TextDecision,
         mode: ui::KeyMode,
         scale: u32,
+        frosted: bool,
         system: &mut crate::text::TextSystem,
         shm: &Shm,
     ) -> bool {
@@ -1446,20 +2424,44 @@ impl Overlay {
         let unchanged = self.size == Some((model.width, model.height));
         self.close_at = Instant::now() + ui::CLOSE_AFTER;
         let (width, height) = (model.width, model.height);
+        let rows = model.rows.len();
+        let radius = model.profile.radius;
         self.card = Some(Card {
             model,
             palette,
             text,
             mode,
             scale,
+            caret_left: Vec::new(),
         });
+        self.request_glass(frosted, width, height, radius);
         if !first && unchanged {
             self.draw(system);
         } else {
+            // One line when the card opens or changes size. A same-size
+            // redraw is every step of a gesture, so a line per redraw is
+            // an unbuffered write on the input path.
+            eprintln!("airlock daemon: overlay updated ({rows} rows)");
             self.layer.set_size(width, height);
             self.layer.commit();
         }
         true
+    }
+
+    /// Asks the compositor for a frosted card's blur and its corners, as
+    /// [`GlassPlan`] says: nothing on a session that did not bind both
+    /// managers, and nothing from a card that is solid.
+    fn request_glass(&mut self, frosted: bool, width: u32, height: u32, radius: u32) {
+        let Some(glass) = self.glass.as_mut().filter(|_| frosted) else {
+            return;
+        };
+        let (surface, layer) = match self.layer.kind() {
+            SurfaceKind::Wlr(layer) => (self.layer.wl_surface(), layer),
+            _ => return,
+        };
+        for request in glass.plan.update(frosted, width, height, radius) {
+            glass.send(request, surface, layer);
+        }
     }
 
     /// Applies a configure: remember the granted size and draw. A zero
@@ -1515,7 +2517,7 @@ impl Overlay {
         let Some((width, height)) = self.size else {
             return;
         };
-        let (Some(card), Some(pool)) = (self.card.as_ref(), self.pool.as_mut()) else {
+        let (Some(card), Some(pool)) = (self.card.as_mut(), self.pool.as_mut()) else {
             return;
         };
         // Buffers carry device pixels: logical size × render scale.
@@ -1530,7 +2532,7 @@ impl Overlay {
             eprintln!("airlock daemon: overlay buffer allocation failed");
             return;
         };
-        ui::render(
+        let caret_left = ui::render(
             &card.model,
             canvas,
             bw,
@@ -1540,6 +2542,9 @@ impl Overlay {
             &card.palette,
             ui::text_backend(&card.text, system),
         );
+        // The pointer's caret targets follow the paint: a press addresses
+        // the marks this frame drew, never a title layout re-derived.
+        card.caret_left = caret_left;
         let surface = self.layer.wl_surface();
         surface.damage_buffer(0, 0, bw as i32, bh as i32);
         if let Err(err) = buffer.attach_to(surface) {
@@ -1554,9 +2559,20 @@ impl Drop for Overlay {
     /// Sends the inhibitor's destroy request: dropping the proxy alone does
     /// not uninhibit, and a leaked inhibitor would keep the compositor
     /// swallowing its own keyboard shortcuts after the overlay is gone.
-    /// The layer surface (and the unmap) follows in field drops.
+    /// A glass overlay then releases its corner object and its effect
+    /// object, in that order, before the surface they shape goes: the
+    /// blur leaves with the card. The layer surface (and the unmap)
+    /// follows in field drops.
     fn drop(&mut self) {
         self.inhibitor.destroy();
+        let Some(glass) = self.glass.as_mut() else {
+            return;
+        };
+        if let SurfaceKind::Wlr(layer) = self.layer.kind() {
+            for request in glass.plan.teardown() {
+                glass.send(request, self.layer.wl_surface(), layer);
+            }
+        }
     }
 }
 
@@ -1632,6 +2648,18 @@ impl Session {
         // `wp_cursor_shape_v1` keeps the cursor it was showing, and every
         // shape request is skipped (`None` carries that contract).
         let cursor_shapes = CursorShapeManager::bind(&globals, &qh).ok();
+        // The blur manager is optional the same way (cosmic-glass,
+        // 2026-11-29): a compositor without `ext_background_effect_v1`
+        // binds `None`, and the daemon's resolution keeps the card solid.
+        let blur_manager = globals
+            .bind::<ExtBackgroundEffectManagerV1, App, ()>(&qh, 1..=1, ())
+            .ok();
+        // The corner-radius manager only helps at version 2, the version
+        // that creates objects for layer surfaces: a compositor offering
+        // version 1 alone binds `None`, and the card is solid.
+        let corner_manager = globals
+            .bind::<corner_radius::CosmicCornerRadiusManagerV1, App, ()>(&qh, 2..=2, ())
+            .ok();
 
         let toplevel_manager_state =
             toplevel_manager_state.expect("check_protocols verified the manager global");
@@ -1651,6 +2679,9 @@ impl Session {
             pointer: None,
             cursor_shapes,
             shape_device: None,
+            blur_manager,
+            blur_capable: false,
+            corner_manager,
             shift_held: false,
             ctrl_held: false,
             alt_held: false,
@@ -1658,6 +2689,7 @@ impl Session {
             text: crate::text::TextSystem::empty(),
             gesture_inputs: Vec::new(),
             pointer_inputs: Vec::new(),
+            drag: None,
             wheel_residual: 0,
             last_notch: None,
             registry_state,
@@ -1977,6 +3009,8 @@ impl Session {
             seat: &seat,
             qh: &qh,
             output,
+            blur_manager: self.app.blur_manager.as_ref(),
+            corner_manager: self.app.corner_manager.as_ref(),
         });
         eprintln!("airlock daemon: overlay surface opened");
         self.app.overlay = Some(overlay);
@@ -2043,6 +3077,17 @@ impl Session {
         }
     }
 
+    /// What this session's compositor offers the glass card, read once
+    /// at open beside the palette and frozen with it: each part from its
+    /// real binding. All false is the solid card.
+    pub fn glass_support(&self) -> GlassSupport {
+        glass_support_from(
+            self.app.blur_manager.is_some(),
+            self.app.blur_capable,
+            self.app.corner_manager.is_some(),
+        )
+    }
+
     /// The logical width a monitor reported: what `columns = "auto"`
     /// resolves its tile budget against and what a pixel `width` past it
     /// clamps to. `None` when the monitor has reported none (the caller
@@ -2071,7 +3116,8 @@ impl Session {
 
     /// Refreshes the mapped overlay with `model` in the card colors of
     /// `palette` under the text `decision`, at the session's frozen
-    /// `scale`. Update-only: the surface is opened by
+    /// `scale`, asking the compositor to blur behind it when `frosted`.
+    /// Update-only: the surface is opened by
     /// [`Session::overlay_open`] before anything is drawn, and a press
     /// with no surface up draws nothing. A pool that cannot be created
     /// drops the overlay, so the press keeps cycling focus.
@@ -2082,6 +3128,7 @@ impl Session {
         text: crate::text::TextDecision,
         mode: ui::KeyMode,
         scale: u32,
+        frosted: bool,
     ) {
         // The overlay and its text system are sibling fields: borrow
         // them together so a refresh draws through the decision it
@@ -2095,11 +3142,7 @@ impl Session {
                 ..
             } = &mut self.app;
             if let Some(overlay) = overlay.as_mut() {
-                mapped = overlay.update(model, palette, text, mode, scale, system, shm);
-                if mapped {
-                    let rows = overlay.card().map_or(0, |card| card.model.rows.len());
-                    eprintln!("airlock daemon: overlay updated ({rows} rows)");
-                }
+                mapped = overlay.update(model, palette, text, mode, scale, frosted, system, shm);
             }
         }
         if !mapped {
@@ -2619,5 +3662,304 @@ mod tests {
         assert_eq!(logical_width_from(None), None);
         assert_eq!(logical_width_from(Some((0, 1080))), None);
         assert_eq!(logical_width_from(Some((-1920, 1080))), None);
+    }
+
+    // --- the glass requests (cosmic-glass G4, G5) ---------------------------
+
+    use GlassRequest::{Blur, DestroyCorners, DestroyEffect, GetCorners, GetEffect, Radius};
+
+    #[test]
+    fn the_whole_life_of_a_frosted_overlay_asks_in_order_and_tears_down() {
+        // The recorded list, the fake the real overlay's proxies stand in
+        // for: the first update asks for both objects once, the whole card
+        // as its blur region and its radius on four corners; a same-sized
+        // redraw asks nothing; a resize re-sends the region and the radius;
+        // a radius change alone re-sends the radius; the drop destroys the
+        // corner object, then the effect object.
+        //
+        // The card is 316 × 584 logical px and the numbers are its own:
+        // the region is surface-local and the radius "given in logical
+        // space", both apart from whatever render scale the buffer has.
+        let mut plan = GlassPlan::default();
+        let mut log = Vec::new();
+        log.extend(plan.update(true, 316, 584, 12));
+        log.extend(plan.update(true, 316, 584, 12));
+        log.extend(plan.update(true, 316, 420, 12));
+        log.extend(plan.update(true, 316, 420, 8));
+        log.extend(plan.teardown());
+        assert_eq!(
+            log,
+            vec![
+                GetEffect,
+                Blur {
+                    width: 316,
+                    height: 584,
+                },
+                GetCorners,
+                Radius { corners: [12; 4] },
+                Blur {
+                    width: 316,
+                    height: 420,
+                },
+                Radius { corners: [12; 4] },
+                Radius { corners: [8; 4] },
+                DestroyCorners,
+                DestroyEffect,
+            ]
+        );
+        assert!(plan.teardown().is_empty(), "each object is destroyed once");
+    }
+
+    #[test]
+    fn a_solid_card_asks_nothing_and_destroys_nothing() {
+        let mut plan = GlassPlan::default();
+        assert!(plan.update(false, 316, 584, 12).is_empty());
+        assert!(plan.update(false, 500, 584, 8).is_empty());
+        assert!(plan.teardown().is_empty(), "nothing was created");
+    }
+
+    #[test]
+    fn a_card_that_starts_solid_and_later_frosts_is_asked_for_in_order() {
+        // A decision that lands after the first update still asks for both
+        // objects before any region or radius.
+        let mut plan = GlassPlan::default();
+        assert!(plan.update(false, 316, 584, 12).is_empty());
+        assert_eq!(
+            plan.update(true, 316, 584, 12),
+            vec![
+                GetEffect,
+                Blur {
+                    width: 316,
+                    height: 584,
+                },
+                GetCorners,
+                Radius { corners: [12; 4] },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_radius_past_the_protocol_s_bound_is_clamped() {
+        // The layer protocol raises `radius_too_large`, a protocol error
+        // that would end the session, when a value exceeds half its
+        // dimension: a 12 px radius on a 20 px wide card is sent as 10.
+        let mut plan = GlassPlan::default();
+        assert_eq!(
+            plan.update(true, 20, 40, 12),
+            vec![
+                GetEffect,
+                Blur {
+                    width: 20,
+                    height: 40,
+                },
+                GetCorners,
+                Radius { corners: [10; 4] },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_blur_bit_is_read_from_known_and_unknown_capability_flags() {
+        use blur_manager::Capability;
+        assert!(!blur_capable(WEnum::Value(Capability::empty())));
+        assert!(blur_capable(WEnum::Value(Capability::Blur)));
+        // A newer compositor's extra bit makes the value unknown to this
+        // binding; the blur bit still counts.
+        assert!(blur_capable(WEnum::Unknown(1)));
+        assert!(blur_capable(WEnum::Unknown(0x81)));
+        assert!(!blur_capable(WEnum::Unknown(0x80)));
+        assert!(!blur_capable(WEnum::Unknown(0)));
+    }
+
+    #[test]
+    fn glass_support_needs_the_manager_its_bit_and_the_corner_manager() {
+        for (blur, capable, corners) in [
+            (false, false, false),
+            (false, false, true),
+            (false, true, false),
+            (false, true, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            assert_eq!(
+                glass_support_from(blur, capable, corners),
+                GlassSupport {
+                    blur,
+                    corners,
+                    capability: blur && capable,
+                },
+                "blur {blur} capable {capable} corners {corners}"
+            );
+        }
+        // Only one combination is the frosted card's.
+        assert_eq!(
+            glass_support_from(true, true, true),
+            GlassSupport {
+                blur: true,
+                corners: true,
+                capability: true,
+            }
+        );
+    }
+
+    // --- the hand-written binding against the XML ---------------------------
+
+    use ArgumentType::{Int, NewId, Object, Uint};
+    use cctk::wayland_client::backend::protocol::{AllowNull, ArgumentType, Interface};
+    use corner_radius::{
+        CORNER_RADIUS_LAYER_INTERFACE, CORNER_RADIUS_MANAGER_INTERFACE,
+        CORNER_RADIUS_TOPLEVEL_INTERFACE, CosmicCornerRadiusLayerV1, CosmicCornerRadiusManagerV1,
+    };
+
+    /// One interface as the XML states it: its name, its version, and
+    /// each request by name, destructor flag and argument types in
+    /// order.
+    struct XmlInterface {
+        name: &'static str,
+        version: u32,
+        requests: &'static [(&'static str, bool, &'static [ArgumentType])],
+    }
+
+    /// Compares a hand-written table with the XML's values.
+    fn assert_follows_the_xml(interface: &Interface, xml: &XmlInterface) {
+        assert_eq!(interface.name, xml.name);
+        assert_eq!(interface.version, xml.version);
+        assert!(interface.events.is_empty(), "{} has no events", xml.name);
+        let described: Vec<_> = interface
+            .requests
+            .iter()
+            .map(|request| (request.name, request.is_destructor, request.signature))
+            .collect();
+        let quoted: Vec<_> = xml
+            .requests
+            .iter()
+            .map(|(name, destructor, signature)| (*name, *destructor, *signature))
+            .collect();
+        assert_eq!(described, quoted, "{} requests", xml.name);
+    }
+
+    /// `cosmic_corner_radius_manager_v1` as cosmic-protocols `main`
+    /// states it (`unstable/cosmic-corner-radius-unstable-v1.xml`):
+    /// version 2, four requests, the first a destructor.
+    const XML_MANAGER: XmlInterface = XmlInterface {
+        name: "cosmic_corner_radius_manager_v1",
+        version: 2,
+        requests: &[
+            ("destroy", true, &[]),
+            ("get_corner_radius", false, &[NewId, Object(AllowNull::No)]),
+            (
+                "get_corner_radius_surface",
+                false,
+                &[NewId, Object(AllowNull::No)],
+            ),
+            (
+                "get_corner_radius_layer",
+                false,
+                &[NewId, Object(AllowNull::No)],
+            ),
+        ],
+    };
+
+    /// `cosmic_corner_radius_layer_v1` as the same XML states it:
+    /// version 1, five requests, the first a destructor.
+    const XML_LAYER: XmlInterface = XmlInterface {
+        name: "cosmic_corner_radius_layer_v1",
+        version: 1,
+        requests: &[
+            ("destroy", true, &[]),
+            ("set_radius", false, &[Uint, Uint, Uint, Uint]),
+            ("unset_radius", false, &[]),
+            ("set_padding", false, &[Int, Int, Int, Int]),
+            ("unset_padding", false, &[]),
+        ],
+    };
+
+    /// The XML's third interface, the toplevel object: Airlock never
+    /// creates one, but the manager's first two constructors do.
+    const XML_TOPLEVEL: XmlInterface = XmlInterface {
+        name: "cosmic_corner_radius_toplevel_v1",
+        version: 1,
+        requests: &[
+            ("destroy", true, &[]),
+            ("set_radius", false, &[Uint, Uint, Uint, Uint]),
+            ("unset_radius", false, &[]),
+        ],
+    };
+
+    #[test]
+    fn the_manager_interface_follows_the_xml() {
+        assert_follows_the_xml(&CORNER_RADIUS_MANAGER_INTERFACE, &XML_MANAGER);
+    }
+
+    #[test]
+    fn the_layer_interface_follows_the_xml() {
+        assert_follows_the_xml(&CORNER_RADIUS_LAYER_INTERFACE, &XML_LAYER);
+    }
+
+    #[test]
+    fn the_toplevel_interface_follows_the_xml() {
+        assert_follows_the_xml(&CORNER_RADIUS_TOPLEVEL_INTERFACE, &XML_TOPLEVEL);
+    }
+
+    #[test]
+    fn the_manager_s_constructors_name_their_children_and_arguments() {
+        // The XML gives each constructor a `new_id` of one interface for
+        // one `object` argument of another; the table carries both, so
+        // the backend creates the right object and checks the argument.
+        let requests = CORNER_RADIUS_MANAGER_INTERFACE.requests;
+        let children: Vec<_> = requests
+            .iter()
+            .map(|request| request.child_interface.map(|child| child.name))
+            .collect();
+        assert_eq!(
+            children,
+            [
+                None,
+                Some("cosmic_corner_radius_toplevel_v1"),
+                Some("cosmic_corner_radius_toplevel_v1"),
+                Some("cosmic_corner_radius_layer_v1"),
+            ]
+        );
+        let arguments: Vec<Vec<&str>> = requests
+            .iter()
+            .map(|request| {
+                request
+                    .arg_interfaces
+                    .iter()
+                    .map(|interface| interface.name)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                vec![],
+                vec!["xdg_toplevel"],
+                vec!["xdg_surface"],
+                vec!["zwlr_layer_surface_v1"],
+            ]
+        );
+        let since: Vec<u32> = requests.iter().map(|request| request.since).collect();
+        assert_eq!(
+            since,
+            [1, 1, 2, 2],
+            "the two since-2 requests are version 2's"
+        );
+    }
+
+    #[test]
+    fn the_binding_s_proxies_expose_the_hand_written_tables() {
+        assert_eq!(
+            CosmicCornerRadiusManagerV1::interface().name,
+            "cosmic_corner_radius_manager_v1"
+        );
+        assert_eq!(CosmicCornerRadiusManagerV1::interface().version, 2);
+        assert_eq!(
+            CosmicCornerRadiusLayerV1::interface().name,
+            "cosmic_corner_radius_layer_v1"
+        );
+        assert_eq!(CosmicCornerRadiusLayerV1::interface().version, 1);
     }
 }

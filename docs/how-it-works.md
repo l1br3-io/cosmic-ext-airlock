@@ -29,11 +29,13 @@ with the cursor. Wherever the pointer rests when the overlay appears,
 including where the card itself appears, it selects nothing.
 
 **Clicking** a row focuses that window and dismisses the overlay: the
-same outcome as releasing **Alt**. Resting the pointer on a window row
-reveals a small **×** badge on the row's icon; clicking that closes the
-window instead (see
-[Closing windows](#closing-windows)). The **scroll wheel** steps the
-list one row per notch, forward or back, wrapping like **Tab**. A slow
+same outcome as releasing **Alt**. Resting the pointer on a row reveals
+a small **×** badge on the row's icon; clicking that closes what the row
+addresses instead (on an app row, every window of the app; see
+[Closing windows](#closing-windows)). The **scroll wheel** moves the
+list one row per click when it is longer than the card, forward or
+back, and does nothing when the card shows all of it; it never moves
+the highlight (see [The card](#the-card)). A slow
 scan never times the overlay out.
 
 ## The frozen list
@@ -54,9 +56,10 @@ Committing an entry activates that app's most recently used window.
 
 The keys re-bind to the tree, one walk:
 
-- **Tab**, **↑/↓**, and the **wheel** are the same linear step: one
+- **Tab** and **↑/↓** are the same linear step: one
   visible row at a time, wrapping, through entries, leaves, and the
-  windows of expanded groups alike.
+  windows of expanded groups alike. The wheel rolls the list and
+  leaves the highlight where it is.
 - A collapsed group contributes only its entry.
 - **→** expands and enters, landing one past the window you just left
   when it is your own app.
@@ -65,8 +68,12 @@ The keys re-bind to the tree, one walk:
 - **Ctrl+N** activates the Nth app entry's window.
 
 The pointer picks rows like the keyboard does, expanded entries
-included. The frozen-list rule holds for the tree: the window set
-never changes mid-gesture, only what stands expanded. The full table,
+included. Clicking an entry's caret toggles its group: the first
+window appears and the card rolls just enough to show it. The entry
+keeps the selection, and only the caret's own column does this; the
+rest of the row still activates the app's most recently used window.
+The frozen-list rule holds for the tree: the window set never changes
+mid-gesture, only what stands expanded. The full table,
 including how a fast tap lands, lives in
 [settings.md](settings.md#grouping).
 
@@ -78,7 +85,7 @@ rows, and each keystroke narrows the card to the windows whose title
 or application name contains it, case-insensitive. The selection
 lands on the first match.
 
-- **Tab**, the arrows, and the wheel step the matches.
+- **Tab** and the arrows step the matches; the wheel rolls them.
 - **Enter** or releasing **Alt** switches to the selected one.
 - **Backspace** erases the last character; on an empty query it does
   nothing.
@@ -111,22 +118,30 @@ Windows close from the card without leaving the gesture.
   icon's top-right corner; the horizontal band and grouped strip paint
   the same badge on their tiles, so the pointer affordance is identical
   in either layout and the rest of the row or tile still activates.
+- Clicking the **×** on an app row closes every live window of that
+  app, each by the same polite close request a window row sends. There
+  is no confirmation step: an app with unsaved work still asks on its
+  own. Alt+minus on the app row still closes one window, the app's most
+  recent.
 
-Every row closes exactly what it activates: a group entry closes its
-app's most recently used window, a query row closes the window it
-shows.
+A window row closes exactly what it activates: a leaf or child row
+closes its window, a query row the window it shows. An app row's close
+is the one place a row closes more than it activates, and its windows
+go together, in most-recent order.
 
 After each close the selection moves to the next visible row,
-wrapping, if it rested on the closing window. The card stays up, so
-one held gesture can prune a stack of windows: Alt+minus, Alt+minus,
-then Tab to what survives. Closing the last eligible window dismisses
-the overlay.
+wrapping, if it rested on a closing window. An app row's close moves
+the selection past the whole group. The card stays up, so one held
+gesture can prune a stack of windows: Alt+minus, Alt+minus, then Tab to
+what survives, or one click on an app row to close the app. Closing the
+last eligible window dismisses the overlay.
 
-The × is the pointer's affordance on window rows and tiles only: never
-group entries, app tiles, or the `…` rows. Alt+minus works in every
-mode, and through a standing query. A window someone else closes
-mid-gesture drops off the card the same way, and closing never adds one
-back: the frozen-list rule holds.
+The × is the pointer's affordance on every row with a window: window
+rows and tiles, app rows and app tiles, never the `…` rows. A refused
+close keeps the windows that stayed open on the card. Alt+minus works
+in every mode, and through a standing query. A window someone else
+closes mid-gesture drops off the card the same way, and closing never
+adds one back: the frozen-list rule holds.
 
 ## The card
 
@@ -145,6 +160,18 @@ card. The `theme` setting picks
 the card; `auto`, the default, follows the desktop's dark/light
 preference. See [settings.md](settings.md#theme).
 
+A list longer than the card shows a window of it between `…` rows at
+the truncated edges, with a small scroll bar in its own column along
+the card's right edge. The thumb shows which part of the list is on the
+card and how much of it is hidden, and it moves when the list moves.
+Dragging the thumb, or rolling the wheel, slides the list in whole
+rows and leaves the highlight on its window, so the highlighted row
+can scroll out of view. Enter still switches to it, and the next Tab
+brings it back before stepping on. The bar appears only while the list
+hides rows, only on the tall card, and `scrollbar = false` hides it
+(the wheel keeps rolling). See
+[settings.md](settings.md#scrollbar).
+
 The `layout = "horizontal"` setting trades the column for a wide,
 short **band**: the same windows as compact, icon-only tiles, each
 tile the app icon with its chord's digit, under one caption that
@@ -156,9 +183,10 @@ outgrows the strip.
   address rows.
 
 The `columns` setting sizes it: two-thirds of the invoking output
-(`"auto"`, the default) or a pinned 3 to 12 tiles. Either way `width`
-and `min-width` can hold it at a floor — `"auto"` (the default,
-content-sized), `"100%"` for the whole output, or a pixel count. See
+(`"auto"`, the default) or a pinned 3 to 12 tiles. Either way the card
+is at least 512 px wide, and `width` and `min-width` raise that floor:
+`"auto"` (the default) adds no floor above it, `"100%"` spans the whole
+output, and a pixel count sets the number. See
 [settings.md](settings.md#layout) and [settings.md](settings.md#width).
 
 ## Workspace scoping

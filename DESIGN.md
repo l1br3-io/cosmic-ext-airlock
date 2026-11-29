@@ -106,7 +106,9 @@ painted.
   polarity, three derived fills (20% band, 18/22% hairline, 55%
   muted)
 - No shadows, no blur, no fade — the 1-px hairline is the only
-  card/backdrop separation this renderer has
+  card/backdrop separation this renderer has; the compositor's own blur
+  behind the frosted card is the one exception (re-decided 2026-11-29,
+  the Near-Opaque Contract's exception)
 - An 8-px grid stepped by the desktop's density (Compact 4 / Standard
   8 / Spacious 12), rows icon-driven at 40/48/56 px
 - One text weight (Regular), one glyph vocabulary, real Unicode
@@ -120,19 +122,28 @@ system. A custom `card`/`text` pair recomputes the three derived fills
 by the same blends and is rejected whole below WCAG 2.2 AA (4.5:1) for
 12-px text.
 
+Re-decided 2026-11-29: the card's two colors follow the desktop theme
+by default. The fill is the theme's `background.base` and the ink its
+`background.on`, for the polarity the `theme` key resolves, and the two
+anchors below are the fallback: what the card paints when no theme
+store is readable or the followed pair measures under the same 4.5:1
+floor, with one log line. The blend system is unchanged. A followed
+pair derives its band, hairline, and muted fills by the same blends as
+a picked one, and a custom pair still pins the card.
+
 ### Primary
 
 - **Lock-Chamber Charcoal** (#1E2126, alpha 0xFA): the dark card's
-  fill — the near-opaque chamber. Doubles as the light card's ink
-  (#1E2126, alpha 0xFF there): the two polarities are each other's
-  inverse.
+  fallback fill — the near-opaque chamber. Doubles as the light card's
+  fallback ink (#1E2126, alpha 0xFF there): the two polarities are each
+  other's inverse.
 
 ### Neutral
 
-- **Hatch White** (#F2F4F8): the dark card's ink — titles, glyphs,
-  hint digits, the close badge's ×.
-- **Warm Airlock Cream** (#F7F4F0, alpha 0xFA): the light card's fill,
-  a warm paper white.
+- **Hatch White** (#F2F4F8): the dark card's fallback ink — titles,
+  glyphs, hint digits, the close badge's ×.
+- **Warm Airlock Cream** (#F7F4F0, alpha 0xFA): the light card's
+  fallback fill, a warm paper white.
 - **Chamber Band** (#484B50): the dark card's selection fill — ink at
   20% over the fill, GNOME's `:selected` formula. A neutral lift that
   reads on both polarities without borrowing the user's accent.
@@ -152,6 +163,15 @@ by the same blends and is rejected whole below WCAG 2.2 AA (4.5:1) for
 **The Near-Opaque Contract.** Fill alphas are ≥ 0xFA, asserted at
 compile time. Translucency on this renderer means wallpaper bleed; a
 new color states what it does on both polarities or it doesn't ship.
+
+Re-decided 2026-11-29: one written exception, the followed glass card.
+When the desktop's "Frosted system interface" is on, the card takes the
+desktop's own see-through level on its fills and the compositor blurs
+what is behind it, rounded to the card's corners. The level is never
+Airlock's (there is no key for it), the card is solid without that blur,
+and the contract keeps the solid card whole: its constants and their
+compile-time assert are untouched. Raw translucency, a see-through fill
+with no blur behind it, stays refused.
 
 **The Two-Chosen-Colors Rule.** A palette is two picked colors and a
 polarity; the band, hairline, and muted fills are always computed
@@ -196,13 +216,13 @@ rather than widening the title band.
 ## Layout
 
 The card is a single column of at most `rows` windows (default 8,
-3–10; the `…` ellipsis rows ride on top of that budget). Content-sized
-by default; `width`/`min-width` set optional floors (`"100%"` spans
-the invoking output, a % or px count floors it), and the card grows to
-the larger of floor and content so a title never clips. The height
-budget fits 720 px (`CARD_FIT_PX`) — at Spacious density or large
-`font_size` the rows budget auto-clamps with one diagnostic; the fit
-is guaranteed by construction.
+3–10; the `…` ellipsis rows ride on top of that budget). It is at
+least 512 px wide on both presentations; `width`/`min-width` raise
+that floor (`"100%"` spans the invoking output, a % or px count sets
+the number), and the card grows to the larger of floor and content so
+a title never clips. The height budget fits 720 px (`CARD_FIT_PX`) —
+at Spacious density or large `font_size` the rows budget auto-clamps
+with one diagnostic; the fit is guaranteed by construction.
 
 Three presentations share one geometry:
 
@@ -282,8 +302,9 @@ the card is decoration.
 
 - 64-px cell, 48-px icon, title clamped beneath, 8-px gaps; a `…`
   tile at the truncated edge; the band scrolls just enough as the
-  selection steps past it. Ctrl+1..9, hover, click, and the wheel
-  address tiles exactly as they address rows.
+  selection steps past it. Ctrl+1..9, hover, and click address tiles
+  exactly as they address rows; the wheel steps the band's tiles, and
+  is a roll, not a step, on the tall card.
 
 ### Close badge
 
@@ -306,6 +327,23 @@ the card is decoration.
 
 - `Ctrl+N` positions 1–9 in muted ink, right-aligned band; the glue
   between glance and commit.
+
+### Scroll bar
+
+- **When:** the tall card only, and only while the list hides rows
+  behind an `…`; a list that fits paints nothing
+- **Shape:** one 4-px thumb, 16-px minimum length, pill ends (2-px
+  radius), in its own 20-px column added to the card's right edge while
+  the bar paints; the content column keeps its offsets (band, titles,
+  hints, `…` center) and the column addresses no row
+- **Ink:** muted, the hint digits' color, on both polarities; no
+  track, no groove, no motion
+- **Behavior:** the thumb's top follows the window (the list's first
+  rows at the track's top, its last at the bottom) and moves only when
+  the list moves; dragging the thumb, or a wheel click, rolls the list
+  in whole rows and never moves the highlight, so a rolled card can
+  show no selection band until the next Tab brings the highlight back;
+  a press on the bar is never a row click
 
 ## Do's and Don'ts
 

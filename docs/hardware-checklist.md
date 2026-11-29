@@ -70,16 +70,20 @@ the presses below exercise the installed binary.
       clicked row
 - [ ] A click with the cursor off the card changes nothing; Alt release
       still commits the selection
-- [ ] The wheel steps the list one row per notch, both directions,
-      wrapping at the ends; a same-app overlay wheels within its own
-      filtered list
-- [ ] Rapid multi-notch flicks land exactly one row per detent — a
+- [ ] On the tall card, the wheel rolls the list one row per click, both
+      directions, and the highlight stays on its window; a same-app
+      overlay rolls within its own filtered list; on a list that fits
+      the card the wheel does nothing (the horizontal band is the one
+      layout where the wheel steps: see Layout)
+- [ ] Rapid multi-notch flicks roll exactly one row per detent — a
       detent's machine-made echo (virtualized mice in the COSMIC VM were
-      observed delivering one click twice, 1 ms apart) steps nothing,
-      while real repeats tens of ms apart all step
+      observed delivering one click twice, 1 ms apart) rolls nothing,
+      while real repeats tens of ms apart all roll; a fast flick does
+      not leave the card working through a backlog after the fingers
+      stop
 - [ ] A high-resolution wheel or trackpad scroll (deltas split below one
-      notch) advances the selection linearly — total rotation, not per
-      frame speed, decides the steps; slow and flicks agree
+      click) rolls linearly — total rotation, not per
+      frame speed, decides the rows; slow and flicks agree
 - [ ] A slow mouse scan holds the overlay open (no 2 s idle close); the
       30 s hard close still applies
 - [ ] The cursor stays visible over the card
@@ -194,6 +198,22 @@ the presses below exercise the installed binary.
       (2026-11-07); the icons still carry the row, the title confirms
 - [ ] A 48+-character title truncates with `…`; an untitled window shows
       `(untitled)`
+- [ ] `show_hint_numbers = false`
+      ([settings](settings.md)): the next Alt+Tab shows no Ctrl+N digits
+      on the tall card, flat and grouped, and no digit badges on the
+      horizontal band; the tall card is narrower beside a long title,
+      the band's tiles keep their size and spacing, and Ctrl+1 still
+      switches to the first entry
+- [ ] `max-width = 600` with a long-title list: the tall card is exactly
+      600 px wide and its titles end in `…`; `max-width = "50%"` sizes
+      the card to that share of each monitor; `max-width = 400` keeps
+      the 512 px minimum and the daemon log says the floor wins; on the
+      band, `columns = 12` with `max-width = 600` still paints the same
+      twelve tiles (screenshot the tall card)
+- [ ] `max-width = "600px"` beside another edited key: the next Alt+Tab
+      applies both and the tall card is exactly 600 px wide, as with the
+      bare number; `"600 px"` names `max-width` in a diagnostic and the
+      last-good settings hold
 
 ### Rows (list density)
 
@@ -214,6 +234,44 @@ the presses below exercise the installed binary.
       matches the card before windowing: same height, no `…` rows
 - [ ] Same-app cycling (Alt+\`) on one app with more than `rows`
       windows open windows the same way
+
+### Scroll bar (long list)
+
+Run this section on a release build or the optimized dev image: the
+debug image cannot show the gesture at speed.
+
+- [ ] With 20+ windows and the default `rows = 8`, the tall card paints
+      a thumb in its own 20-px column at the right edge, clear of the
+      selection band, over both themes and both wallpapers; a card whose
+      list fits paints none and keeps its width
+- [ ] Tab through more rows than the card shows: the thumb stays still
+      while the highlight walks the card, and moves each time the list
+      scrolls
+- [ ] Drag the thumb to the list's tail: the rows slide under it, the
+      `…` row above updates, the thumb follows the pointer, and no row
+      is highlighted; drag back to the head and the highlight is on the
+      same window as before
+- [ ] Roll the wheel one click each way, over the rows and then over
+      the bar: the list moves one row and the highlight does not; a
+      click past either end moves nothing
+- [ ] With the highlight out of view, press Tab: the list jumps back
+      and the highlight is on the first content row (it was above the
+      card) or the last (below it); with it out of view, let go of Alt:
+      the highlighted window focuses
+- [ ] Press in the bar's column outside the thumb: nothing happens (no
+      switch, no close)
+- [ ] Hold the drag still past two seconds with Alt held: the card
+      stays up
+- [ ] `scrollbar = false`: no bar paints, the card is 20 px narrower,
+      a press at the card's right edge does nothing (no switch, no
+      close), and the wheel still rolls the list
+- [ ] `grouping = true`: the bar covers the tree's visible rows, and a
+      drag to the tail leaves the tree's selection where it was; type a
+      character: the list jumps back to the match
+- [ ] `show_hint_numbers = false`: the bar keeps its place and the
+      digits' band is gone (screenshot each)
+- [ ] `layout = "horizontal"`: no bar, and the wheel still steps the
+      tiles as before
 
 ### Layout (the horizontal card)
 
@@ -342,6 +400,43 @@ the presses below exercise the installed binary.
 - [ ] Re-measure daemon RSS (section 7) — unchanged from the reference
       row
 
+### Glass (frosted card)
+
+Needs a COSMIC session whose compositor offers the blur protocol and
+the corner-radius protocol at version 2 (the cosmic-comp installed on
+the development desktop does, read 2026-11-29). Anywhere else every step
+reads `glass off: no … protocol` and the card is solid: the correct
+fallback, not a failure.
+
+- [ ] With **Frosted system interface** on in COSMIC Settings
+      (Appearance) and `glass` unset: Alt+Tab paints a see-through card
+      with blur behind it, and the daemon log carries one
+      ``glass on: the desktop's system interface is frosted`` line per
+      gesture
+- [ ] The blur is rounded to the card's corners at 100% scale: no
+      blurred square past a corner, no visible seam between the card's
+      own anti-aliased arc and the blur's edge (screenshot a corner,
+      zoomed)
+- [ ] The same at 200% scale (screenshot a corner, zoomed)
+- [ ] Switch **Frosted system interface** off: the next Alt+Tab paints
+      the solid card and the log says ``glass off: the desktop``; a flip
+      mid-gesture does not repaint the open card
+- [ ] `glass = "on"` with the toggle off: the next Alt+Tab is frosted
+      (``glass on: forced by `glass```)
+- [ ] `glass = "off"` with the toggle on: the next Alt+Tab is solid
+      (``glass off: the setting``)
+- [ ] A `card`/`text` pair with `glass = "on"` and the toggle on: solid
+      (``glass off: a custom `card`/`text` pair``)
+- [ ] Move the glass opacity slider in COSMIC Settings: the next Alt+Tab
+      is see-through at the new level
+- [ ] Edit `glass` while the daemon runs: the next press reflects it, no
+      restart
+- [ ] Release the gesture: the blur leaves with the card, nothing stays
+      blurred where it was
+- [ ] Regression: the warm-press round-trip (section 7) is unchanged,
+      and Tab / Shift+Tab / arrows / Enter / Escape / pointer input /
+      Alt release behave exactly as before on the frosted card
+
 ### Grouping (app tree)
 
 - [ ] Set `grouping = true` on a workspace with 3+ apps — one
@@ -350,10 +445,11 @@ the presses below exercise the installed binary.
       rows, each entry carrying window-count pips below the app name and
       an inline right-pointing caret, each row's Ctrl+N key shown as a
       bare digit at the right edge (children show none)
-- [ ] Tab / Shift+Tab, ↑/↓, and the wheel are one linear walk over the
+- [ ] Tab / Shift+Tab and ↑/↓ are one linear walk over the
       visible rows, wrapping: entries, leaves, and expanded groups'
       windows together; the walk lands on an expanded entry like any
-      row; Alt+W does nothing
+      row; the wheel rolls the list and moves no selection; Alt+W does
+      nothing
 - [ ] → on an entry expands it and enters — landing one past the window
       you just left when it is your own app — and the caret turns
       down; ← on a child returns to the entry with the group still
@@ -386,6 +482,13 @@ the presses below exercise the installed binary.
       sequence; Ctrl+N and the pointer are inert on the dots
 - [ ] Pointer on the tree: hover and click select rows — an expanded
       entry commits its front window like any row
+- [ ] Click a collapsed entry's caret: the group expands, the caret
+      turns down, the entry keeps the selection, and the first child
+      shows (a tail group rolls up just enough for it); clicking the
+      caret again collapses it; clicking anywhere else on the row
+      still commits the app's front window; a long title that clips
+      the caret leaves no target; with a query standing there is no
+      caret to click
 - [ ] `grouping = false` regression: the flat card and every key behave
       exactly as before
 - [ ] Edit `grouping` while the daemon runs: the next Alt+Tab uses it;
@@ -405,7 +508,8 @@ the presses below exercise the installed binary.
       windows — collapsed groups' windows match all the same; clearing
       the query restores the tree with the kept window selected
 - [ ] Alt+\` (same-app): typing filters within that app's windows
-- [ ] Tab / arrows / wheel step the matches only; Enter and Alt-release
+- [ ] Tab / arrows step the matches only, and the wheel rolls them;
+      Enter and Alt-release
       commit the selected match
 - [ ] Ctrl+N still instant-commits over the filtered rows; plain digits
       type
@@ -436,22 +540,28 @@ the presses below exercise the installed binary.
       recomposes (the count pips follow the count, saturating at three;
       the entry itself goes when its last window closes)
 - [ ] Expanded group: the × badge reveals on a child row's icon under
-      the pointer — never on the entry itself — and clicking a child's
-      × closes that window
-- [ ] The × reveals only while the pointer rests on a window row's
-      icon; the row's key-hint band stays put (the chord no longer
-      yields), and headers, `…` rows, and the pointerless card never
-      show the badge
+      the pointer, and clicking a child's × closes that window
+- [ ] `grouping = true`, app row: give one app three windows (a
+      terminal with a running process among them), hover its entry and
+      click its ×: all three close in one click with no confirmation
+      step, and the terminal shows its own confirmation before it goes;
+      the card recomposes and the selection sits on the next app.
+      Alt+minus on the same app row closes one window, the front one
+- [ ] The × reveals only while the pointer rests on a row's icon; the
+      row's key-hint band stays put (the chord no longer yields), and
+      the `…` rows and the pointerless card never show the badge
 - [ ] Click split: a click on the × badge closes; a click anywhere else
       on the row (including the rest of the icon) activates as before
 - [ ] Regression, `show_workspace = true` on the vertical card: the ×
       reveals below the workspace label and a click on the badge still
       closes — never activates — the row it sits on
 - [ ] Horizontal band and grouped strip: the same × badge reveals on a
-      hovered window tile's icon at its top-right corner, clicking the
-      badge closes that tile's window, and clicking the rest of the
-      icon still activates; app tiles never show the × (Alt+minus still
-      closes their front window), and the `…` tile never shows it
+      hovered tile's icon at its top-right corner, clicking the badge
+      closes what the tile addresses (a window tile's window, an app
+      tile's whole app), and clicking the rest of the icon still
+      activates; an app tile's × closes all its windows in one click,
+      its Alt+minus still closes the front window, and the `…` tile
+      never shows the badge
 - [ ] With a standing query: closing a match narrows the card within
       the matches; the query survives the close
 - [ ] A window someone else closes mid-gesture drops off the card the

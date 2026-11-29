@@ -1317,6 +1317,143 @@ fn uninstall_keeps_a_user_edited_config_and_names_it() {
     );
 }
 
+// --- `airlock config`: the create step and the launch (config-command
+// spec, 2026-11-29) ---
+
+/// An exit status shaped the way a child process reports one.
+fn exit_status(code: i32) -> std::process::ExitStatus {
+    use std::os::unix::process::ExitStatusExt as _;
+    std::process::ExitStatus::from_raw(code << 8)
+}
+
+#[test]
+fn ensure_config_leaves_an_existing_file_untouched() {
+    let dir = TempDir::new("ensure-existing");
+    let locations = locations_for(dir.path());
+    let user_config = "rows = 5\n# the user's own\n";
+    write_file(&locations.config, user_config);
+
+    ensure_config(&locations).expect("an existing file is fine");
+
+    assert_eq!(
+        fs::read(&locations.config).expect("still there"),
+        user_config.as_bytes(),
+        "the user's bytes are not the command's to rewrite"
+    );
+}
+
+#[test]
+fn ensure_config_writes_the_starter_and_its_directory_when_missing() {
+    let dir = TempDir::new("ensure-fresh");
+    let locations = locations_for(dir.path());
+    assert!(
+        !locations.config.parent().expect("config parent").exists(),
+        "the fixture starts without the config directory"
+    );
+
+    ensure_config(&locations).expect("the starter is written");
+
+    assert_eq!(
+        fs::read(&locations.config).expect("starter written"),
+        DEFAULT_CONFIG
+    );
+}
+
+#[test]
+fn ensure_config_is_a_no_op_after_the_first_call() {
+    let dir = TempDir::new("ensure-twice");
+    let locations = locations_for(dir.path());
+
+    ensure_config(&locations).expect("first call writes the starter");
+    ensure_config(&locations).expect("second call leaves it");
+
+    assert_eq!(
+        fs::read(&locations.config).expect("starter present"),
+        DEFAULT_CONFIG,
+        "the starter is written once and then left alone"
+    );
+}
+
+#[test]
+fn open_with_is_ok_after_the_launcher_exits_zero() {
+    let path = Path::new("/tmp/airlock-config.toml");
+    let mut launched = None;
+
+    let result = open_with(path, |given| {
+        launched = Some(given.to_owned());
+        Ok(exit_status(0))
+    });
+
+    assert_eq!(result, Ok(()), "exit status 0 is success");
+    assert_eq!(
+        launched.as_deref(),
+        Some(path.as_os_str()),
+        "the launcher receives the config path"
+    );
+}
+
+#[test]
+fn open_with_names_the_path_when_the_launcher_exits_nonzero() {
+    let path = Path::new("/tmp/airlock-config.toml");
+
+    let result = open_with(path, |_| Ok(exit_status(1)));
+
+    assert_eq!(
+        result,
+        Err(format!(
+            "no application opens {}; open it with your text editor",
+            path.display()
+        ))
+    );
+}
+
+#[test]
+fn open_with_names_the_path_when_the_launcher_cannot_spawn() {
+    let path = Path::new("/tmp/airlock-config.toml");
+
+    let result = open_with(path, |_| {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    });
+
+    assert_eq!(
+        result,
+        Err(format!(
+            "no application opens {}; open it with your text editor",
+            path.display()
+        ))
+    );
+}
+
+#[test]
+fn the_launcher_command_is_gio_open_with_the_path_as_one_argument() {
+    let path = Path::new("/tmp/airlock config.toml");
+
+    let command = gio_command(path);
+
+    assert_eq!(command.get_program(), OsStr::new("gio"));
+    let args: Vec<&OsStr> = command.get_args().collect();
+    assert_eq!(
+        args,
+        [OsStr::new("open"), path.as_os_str()],
+        "a path holding a space stays one argument, and no shell sees it"
+    );
+}
+
+#[test]
+fn the_fallback_launcher_command_is_xdg_open_with_the_path_as_one_argument() {
+    let path = Path::new("/tmp/airlock config.toml");
+
+    let command = open_command(path);
+
+    assert_eq!(command.get_program(), OsStr::new("xdg-open"));
+    let args: Vec<&OsStr> = command.get_args().collect();
+    assert_eq!(
+        args,
+        [path.as_os_str()],
+        "a path holding a space stays one argument, and no shell sees it"
+    );
+}
+
 #[test]
 fn run_at_uninstall_without_files_reports_not_installed() {
     let dir = TempDir::new("absent");

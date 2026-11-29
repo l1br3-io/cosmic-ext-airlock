@@ -11,12 +11,17 @@ use std::path::{Path, PathBuf};
 
 use crate::switcher::{Scope, Workspace, WorkspaceId, shares_monitor_set};
 use crate::ui::{
-    self, ColumnsSetting, LayoutSetting, SelectionSetting, ThemeSetting, WidthSetting,
+    self, ColumnsSetting, GlassSetting, LayoutSetting, SelectionSetting, ThemeSetting, WidthSetting,
 };
 
 /// Cap on config size: reloads run at session open, on the gesture path,
 /// so a pathological file must never stall switching.
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// The `glass` key's one diagnostic (cosmic-glass, 2026-11-29): an
+/// unknown string and a wrong type alike name the key and the whole
+/// accepted vocabulary.
+const GLASS_PROBLEM: &str = "`glass` must be \"auto\", \"on\", or \"off\"";
 
 /// The `columns` union's one diagnostic: any bad value (wrong type, a
 /// string that isn't `"auto"`, out of range) names the whole accepted
@@ -91,6 +96,20 @@ pub struct Settings {
     /// Missing key = `false`: parked windows stay off every listing, so
     /// the no-config card is unchanged.
     pub show_minimized: bool,
+    /// Whether the card paints its Ctrl+N numbers (hint-toggle,
+    /// 2026-11-29): the tall card's right-edge digits and the strip's
+    /// tile badges. `false` hides the labels only: every Ctrl+N chord
+    /// keeps addressing the entries it addresses, and the tall card
+    /// drops the band it reserved for them. Missing key = `true`, so
+    /// the no-config card is unchanged.
+    pub show_hint_numbers: bool,
+    /// Whether the tall card paints the draggable bar on a long list
+    /// (list-scroll, 2026-11-29): a thumb along the card's right edge
+    /// while the viewport truncates, dragged to move the window. The
+    /// `…` rows, `rows`, the keyboard walk, and the wheel are unchanged
+    /// either way; `false` paints no bar and leaves a press there inert.
+    /// Missing key = `true`, so the no-config card gains the bar.
+    pub scrollbar: bool,
     /// Which way the card lays its list out; missing key =
     /// [`LayoutSetting::Vertical`], the card, so the no-config
     /// card is unchanged.
@@ -100,19 +119,33 @@ pub struct Settings {
     /// `layout = "horizontal"` only; the vertical card ignores it.
     pub columns: ColumnsSetting,
     /// The card's width floor; missing key = [`WidthSetting::Auto`]:
-    /// the content-sized card. Both layouts read it; a floor below the
-    /// card's content width does nothing (nothing ever clips) and the
+    /// no configured floor (the card still carries the structural
+    /// [`crate::ui::CARD_FLOOR_W`]). Both layouts read it; a floor
+    /// below the card's width does nothing (nothing ever clips) and the
     /// daemon clamps one past the invoking output.
     pub width: WidthSetting,
     /// The card's never-below width; same syntax as [`Self::width`],
     /// and the pair collapses to the wider floor at open.
     pub min_width: WidthSetting,
+    /// The card's never-above width; same syntax as [`Self::width`].
+    /// [`WidthSetting::Auto`] (the default) adds no ceiling. A pixel
+    /// count or percentage caps the card, titles eliding to fit, and the
+    /// effective floor wins when the ceiling is below it. Missing key =
+    /// [`WidthSetting::Auto`].
+    pub max_width: WidthSetting,
     /// The custom card/text pair from the paired `card`/`text` keys,
     /// each `0x00RRGGBB` (alpha unreachable by construction) and
     /// contrast-checked against [`ui::CONTRAST_FLOOR`] at parse.
     /// `None` when neither key is set; a present pair pins the card
     /// over any `theme` value.
     pub pair: Option<(u32, u32)>,
+    /// Whether the card goes frosted (cosmic-glass, 2026-11-29): a
+    /// frosted card fills with the desktop's own translucent background
+    /// and asks the compositor to blur behind it. Missing key =
+    /// [`GlassSetting::Auto`], following the desktop's "Frosted system
+    /// interface" toggle; `on` and `off` force it either way. Without
+    /// the compositor's blur, or on a custom pair, the card is solid.
+    pub glass: GlassSetting,
     /// What the selection band is made of; missing key =
     /// [`SelectionSetting::Accent`]: the follow, the desktop's accent
     /// at 20 % over the effective card. `Neutral` is the shipped band.
@@ -147,11 +180,15 @@ impl Default for Settings {
             grouping: false,
             show_workspace: false,
             show_minimized: false,
+            show_hint_numbers: true,
+            scrollbar: true,
             layout: LayoutSetting::Vertical,
             columns: ColumnsSetting::Auto,
             width: WidthSetting::Auto,
             min_width: WidthSetting::Auto,
+            max_width: WidthSetting::Auto,
             pair: None,
+            glass: GlassSetting::Auto,
             selection: SelectionSetting::Accent,
             font: crate::text::FontSetting::Default,
             font_size: ui::DEFAULT_FONT_SIZE,
@@ -293,6 +330,18 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
             problem: "`show_minimized` must be a boolean",
         })?,
     };
+    let show_hint_numbers = match root.get("show_hint_numbers") {
+        None => true,
+        Some(value) => value.as_bool().ok_or(SettingsError::InvalidFile {
+            problem: "`show_hint_numbers` must be a boolean",
+        })?,
+    };
+    let scrollbar = match root.get("scrollbar") {
+        None => true,
+        Some(value) => value.as_bool().ok_or(SettingsError::InvalidFile {
+            problem: "`scrollbar` must be a boolean",
+        })?,
+    };
     let layout = match root.get("layout") {
         None => LayoutSetting::Vertical,
         Some(value) => match value.as_str() {
@@ -335,6 +384,7 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
     };
     let width = width_key(root.get("width"), WIDTH_PROBLEM)?;
     let min_width = width_key(root.get("min-width"), MIN_WIDTH_PROBLEM)?;
+    let max_width = width_key(root.get("max-width"), MAX_WIDTH_PROBLEM)?;
     let card = color_key(
         root.get("card"),
         "`card` must be a string holding a 6-digit hex color",
@@ -359,6 +409,19 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
                 problem: "`card` and `text` must be set together",
             });
         }
+    };
+    let glass = match root.get("glass") {
+        None => GlassSetting::Auto,
+        Some(value) => match value.as_str() {
+            Some("auto") => GlassSetting::Auto,
+            Some("on") => GlassSetting::On,
+            Some("off") => GlassSetting::Off,
+            _ => {
+                return Err(SettingsError::InvalidFile {
+                    problem: GLASS_PROBLEM,
+                });
+            }
+        },
     };
     let selection = match root.get("selection") {
         None => SelectionSetting::Accent,
@@ -436,11 +499,15 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
             grouping,
             show_workspace,
             show_minimized,
+            show_hint_numbers,
+            scrollbar,
             layout,
             columns,
             width,
             min_width,
+            max_width,
             pair,
+            glass,
             selection,
             font,
             font_size,
@@ -464,11 +531,15 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
         grouping,
         show_workspace,
         show_minimized,
+        show_hint_numbers,
+        scrollbar,
         layout,
         columns,
         width,
         min_width,
+        max_width,
         pair,
+        glass,
         selection,
         font,
         font_size,
@@ -506,11 +577,14 @@ const WIDTH_PROBLEM: &str =
     "`width` must be \"auto\", a percentage like \"100%\" (1–100), or a pixel count (1 at least)";
 /// `min-width`'s twin of [`WIDTH_PROBLEM`].
 const MIN_WIDTH_PROBLEM: &str = "`min-width` must be \"auto\", a percentage like \"100%\" (1–100), or a pixel count (1 at least)";
+/// `max-width`'s twin of [`WIDTH_PROBLEM`].
+const MAX_WIDTH_PROBLEM: &str = "`max-width` must be \"auto\", a percentage like \"100%\" (1–100), or a pixel count (1 at least)";
 
 /// Parses one card-width key: `"auto"`, a whole number of pixels, or a
 /// percentage like `"100%"`: the percentage 1..=100 (the card is
 /// centered, so 100 is the whole output) and the pixel count 1 at
-/// least (a floor of zero sizes nothing). A missing key is `auto`.
+/// least (a floor of zero sizes nothing). A string may carry its unit,
+/// so `"800px"` reads as the bare `800`. A missing key is `auto`.
 fn width_key(
     value: Option<&toml::Value>,
     problem: &'static str,
@@ -518,20 +592,31 @@ fn width_key(
     let Some(value) = value else {
         return Ok(WidthSetting::Auto);
     };
+    let invalid = || SettingsError::InvalidFile { problem };
     match value.as_str() {
         Some("auto") => Ok(WidthSetting::Auto),
-        Some(percent) => percent
-            .strip_suffix('%')
-            .and_then(|digits| digits.parse::<u32>().ok())
-            .filter(|percent| (1..=100).contains(percent))
-            .map(WidthSetting::Percent)
-            .ok_or(SettingsError::InvalidFile { problem }),
+        // A quoted value carries its unit, a percentage or a `px` count.
+        // A quoted bare number stays a type error, like `rows = "8"`.
+        Some(text) => match text.strip_suffix('%') {
+            Some(digits) => digits
+                .parse::<u32>()
+                .ok()
+                .filter(|percent| (1..=100).contains(percent))
+                .map(WidthSetting::Percent)
+                .ok_or_else(invalid),
+            None => text
+                .strip_suffix("px")
+                .and_then(|digits| digits.parse::<u32>().ok())
+                .filter(|px| *px >= 1)
+                .map(WidthSetting::Px)
+                .ok_or_else(invalid),
+        },
         None => value
             .as_integer()
             .and_then(|px| u32::try_from(px).ok())
             .filter(|px| *px >= 1)
             .map(WidthSetting::Px)
-            .ok_or(SettingsError::InvalidFile { problem }),
+            .ok_or_else(invalid),
     }
 }
 
@@ -870,11 +955,15 @@ isolated = false
                 grouping: false,
                 show_workspace: false,
                 show_minimized: false,
+                show_hint_numbers: true,
+                scrollbar: true,
                 layout: LayoutSetting::Vertical,
                 columns: ColumnsSetting::Auto,
                 width: WidthSetting::Auto,
                 min_width: WidthSetting::Auto,
+                max_width: WidthSetting::Auto,
                 pair: None,
+                glass: GlassSetting::Auto,
                 selection: SelectionSetting::Accent,
                 font: crate::text::FontSetting::Default,
                 font_size: ui::DEFAULT_FONT_SIZE,
@@ -1521,6 +1610,188 @@ isolated = false
         assert_eq!(settings.workspaces.len(), 1);
     }
 
+    // --- The show_hint_numbers key (hint-toggle N1) -----------------------
+
+    #[test]
+    fn parse_reads_the_show_hint_numbers_key() {
+        for (config, shown) in [
+            (&b"show_hint_numbers = true\n"[..], true),
+            (b"show_hint_numbers = false\n", false),
+        ] {
+            let settings = Settings::parse(config).expect("valid show_hint_numbers value");
+            assert_eq!(
+                settings.show_hint_numbers,
+                shown,
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_without_a_show_hint_numbers_key_defaults_to_true() {
+        // An empty file and a rules-only file alike: no key, the numbers
+        // paint, so the no-config card is unchanged.
+        assert!(Settings::parse(b"").expect("empty").show_hint_numbers);
+        let rules_only = Settings::parse(b"[[workspace]]\nname = \"a\"\n").expect("valid");
+        assert!(rules_only.show_hint_numbers);
+        assert!(Settings::default().show_hint_numbers);
+    }
+
+    #[test]
+    fn parse_rejects_a_non_boolean_show_hint_numbers() {
+        // `show_hint_numbers = 1` and `show_hint_numbers = "yes"` both
+        // name the key in one diagnostic; the whole file fails, so
+        // last-good settings hold.
+        for config in [
+            &b"show_hint_numbers = 1\n"[..],
+            b"show_hint_numbers = \"yes\"\n",
+        ] {
+            let error = Settings::parse(config).expect_err("non-boolean show_hint_numbers");
+            assert_eq!(
+                error,
+                SettingsError::InvalidFile {
+                    problem: "`show_hint_numbers` must be a boolean"
+                },
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_coexists_show_hint_numbers_with_the_other_keys() {
+        // The rules path builds its own `Settings` literal: the parsed
+        // value must ride it, not the default.
+        let config = b"theme = \"light\"\nrows = 6\nshow_hint_numbers = false\n\n[[workspace]]\nname = \"code\"\n";
+        let settings = Settings::parse(config).expect("valid config");
+        assert!(!settings.show_hint_numbers);
+        assert_eq!(settings.theme, ThemeSetting::Light);
+        assert_eq!(settings.rows, 6);
+        assert_eq!(settings.workspaces.len(), 1);
+    }
+
+    // --- The scrollbar key (list-scroll L1) -------------------------------
+
+    #[test]
+    fn parse_reads_the_scrollbar_key() {
+        for (config, shown) in [
+            (&b"scrollbar = true\n"[..], true),
+            (b"scrollbar = false\n", false),
+        ] {
+            let settings = Settings::parse(config).expect("valid scrollbar value");
+            assert_eq!(
+                settings.scrollbar,
+                shown,
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_without_a_scrollbar_key_defaults_to_true() {
+        // An empty file and a rules-only file alike: no key, the bar
+        // paints on a long list, so the no-config card is unchanged.
+        assert!(Settings::parse(b"").expect("empty").scrollbar);
+        let rules_only = Settings::parse(b"[[workspace]]\nname = \"a\"\n").expect("valid");
+        assert!(rules_only.scrollbar);
+        assert!(Settings::default().scrollbar);
+    }
+
+    #[test]
+    fn parse_rejects_a_non_boolean_scrollbar() {
+        // `scrollbar = 1` and `scrollbar = "yes"` both name the key in
+        // one diagnostic; the whole file fails, so last-good settings
+        // hold.
+        for config in [&b"scrollbar = 1\n"[..], b"scrollbar = \"yes\"\n"] {
+            let error = Settings::parse(config).expect_err("non-boolean scrollbar");
+            assert_eq!(
+                error,
+                SettingsError::InvalidFile {
+                    problem: "`scrollbar` must be a boolean"
+                },
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_coexists_scrollbar_with_the_other_keys() {
+        // The rules path builds its own `Settings` literal: the parsed
+        // value must ride it, not the default.
+        let config =
+            b"theme = \"light\"\nrows = 6\nscrollbar = false\n\n[[workspace]]\nname = \"code\"\n";
+        let settings = Settings::parse(config).expect("valid config");
+        assert!(!settings.scrollbar);
+        assert_eq!(settings.theme, ThemeSetting::Light);
+        assert_eq!(settings.rows, 6);
+        assert_eq!(settings.workspaces.len(), 1);
+    }
+
+    // --- The glass key (cosmic-glass G1) ----------------------------------
+
+    #[test]
+    fn parse_reads_the_glass_key() {
+        for (config, glass) in [
+            (&b"glass = \"auto\"\n"[..], GlassSetting::Auto),
+            (b"glass = \"on\"\n", GlassSetting::On),
+            (b"glass = \"off\"\n", GlassSetting::Off),
+        ] {
+            let settings = Settings::parse(config).expect("valid glass value");
+            assert_eq!(settings.glass, glass, "{}", String::from_utf8_lossy(config));
+        }
+    }
+
+    #[test]
+    fn parse_without_a_glass_key_defaults_to_auto() {
+        // An empty file and a rules-only file alike: no key, the card
+        // follows the desktop's "Frosted system interface" toggle.
+        assert_eq!(
+            Settings::parse(b"").expect("empty").glass,
+            GlassSetting::Auto
+        );
+        let rules_only = Settings::parse(b"[[workspace]]\nname = \"a\"\n").expect("valid");
+        assert_eq!(rules_only.glass, GlassSetting::Auto);
+        assert_eq!(Settings::default().glass, GlassSetting::Auto);
+    }
+
+    #[test]
+    fn parse_rejects_any_other_glass_value_with_one_diagnostic() {
+        // An unknown string and a wrong type alike name the key in one
+        // diagnostic; the whole file fails, so last-good settings hold.
+        for config in [
+            &b"glass = \"yes\"\n"[..],
+            b"glass = \"frosted\"\n",
+            b"glass = 1\n",
+            b"glass = true\n",
+        ] {
+            let error = Settings::parse(config).expect_err("bad glass");
+            assert_eq!(
+                error,
+                SettingsError::InvalidFile {
+                    problem: "`glass` must be \"auto\", \"on\", or \"off\""
+                },
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_coexists_glass_with_the_other_keys() {
+        // The rules path builds its own `Settings` literal: the parsed
+        // value must ride it, not the default.
+        let config =
+            b"theme = \"light\"\nrows = 6\nglass = \"off\"\n\n[[workspace]]\nname = \"code\"\n";
+        let settings = Settings::parse(config).expect("valid config");
+        assert_eq!(settings.glass, GlassSetting::Off);
+        assert_eq!(settings.theme, ThemeSetting::Light);
+        assert_eq!(settings.rows, 6);
+        assert_eq!(settings.workspaces.len(), 1);
+    }
+
     // --- The show_workspace key (workspace-label W1) ----------------------
 
     #[test]
@@ -2018,35 +2289,89 @@ isolated = false
     }
 
     #[test]
+    fn parse_reads_a_px_suffixed_pixel_count() {
+        // A quoted count may carry its unit: `"800px"` reads as the bare
+        // 800 beside it, on each of the three width keys.
+        let settings = Settings::parse(b"width = \"800px\"\n").expect("valid width value");
+        assert_eq!(settings.width, WidthSetting::Px(800));
+        let settings = Settings::parse(b"min-width = \"800px\"\n").expect("valid min-width value");
+        assert_eq!(settings.min_width, WidthSetting::Px(800));
+        let settings = Settings::parse(b"max-width = \"800px\"\n").expect("valid max-width value");
+        assert_eq!(settings.max_width, WidthSetting::Px(800));
+    }
+
+    #[test]
+    fn a_px_suffixed_min_width_keeps_the_rest_of_the_file() {
+        // The edit that once cost a whole config: `min-width = "800px"`
+        // beside `grouping = true` parses, and the grouping lands with it.
+        let config = b"min-width = \"800px\"\ngrouping = true\n";
+        let settings = Settings::parse(config).expect("valid config");
+        assert_eq!(settings.min_width, WidthSetting::Px(800));
+        assert!(settings.grouping);
+    }
+
+    #[test]
+    fn parse_reads_the_max_width_key() {
+        // The ceiling shares the floor's syntax; a missing key is Auto
+        // by the default test below.
+        for (config, max_width) in [
+            (&b"max-width = \"auto\"\n"[..], WidthSetting::Auto),
+            (b"max-width = \"100%\"\n", WidthSetting::Percent(100)),
+            (b"max-width = \"50%\"\n", WidthSetting::Percent(50)),
+            (b"max-width = 640\n", WidthSetting::Px(640)),
+        ] {
+            let settings = Settings::parse(config).expect("valid max-width value");
+            assert_eq!(
+                settings.max_width,
+                max_width,
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
     fn parse_without_width_keys_defaults_to_auto() {
-        // An empty file and a rules-only file alike: no width keys, the
-        // content-sized card: the no-config card is unchanged.
+        // An empty file and a rules-only file alike: no width keys, no
+        // configured floor or ceiling; the structural floor is geometry,
+        // not a setting.
         assert_eq!(
             Settings::parse(b"").expect("empty").width,
             WidthSetting::Auto
         );
         let rules_only = Settings::parse(b"[[workspace]]\nname = \"a\"\n").expect("valid");
         assert_eq!(rules_only.min_width, WidthSetting::Auto);
+        assert_eq!(rules_only.max_width, WidthSetting::Auto);
         assert_eq!(Settings::default().width, WidthSetting::Auto);
         assert_eq!(Settings::default().min_width, WidthSetting::Auto);
+        assert_eq!(Settings::default().max_width, WidthSetting::Auto);
     }
 
     #[test]
     fn parse_rejects_width_values_out_of_domain() {
         // A percentage past 100, a zero of either form, a negative, a
-        // quoted pixel count, a float, a bool: named per key, never
-        // clamped.
+        // quoted count without its unit, a count split from its unit, a
+        // float, a bool: named per key, never clamped.
         for (config, problem) in [
             (&b"width = \"101%\"\n"[..], WIDTH_PROBLEM),
             (b"width = \"0%\"\n", WIDTH_PROBLEM),
             (b"width = 0\n", WIDTH_PROBLEM),
+            (b"width = \"0px\"\n", WIDTH_PROBLEM),
             (b"width = -640\n", WIDTH_PROBLEM),
             (b"width = \"640\"\n", WIDTH_PROBLEM),
             (b"width = 640.5\n", WIDTH_PROBLEM),
             (b"width = true\n", WIDTH_PROBLEM),
             (b"min-width = \"200%\"\n", MIN_WIDTH_PROBLEM),
             (b"min-width = 0\n", MIN_WIDTH_PROBLEM),
+            (b"min-width = \"800 px\"\n", MIN_WIDTH_PROBLEM),
             (b"min-width = \"auto-ish\"\n", MIN_WIDTH_PROBLEM),
+            (b"max-width = \"px\"\n", MAX_WIDTH_PROBLEM),
+            (b"max-width = \"0%\"\n", MAX_WIDTH_PROBLEM),
+            (b"max-width = \"101%\"\n", MAX_WIDTH_PROBLEM),
+            (b"max-width = 0\n", MAX_WIDTH_PROBLEM),
+            (b"max-width = -640\n", MAX_WIDTH_PROBLEM),
+            (b"max-width = 640.5\n", MAX_WIDTH_PROBLEM),
+            (b"max-width = \"640\"\n", MAX_WIDTH_PROBLEM),
         ] {
             assert_eq!(
                 Settings::parse(config),
@@ -2062,6 +2387,14 @@ isolated = false
         // The last-good contract: an out-of-domain `min-width` beside
         // valid rules yields no settings at all, never a partial set.
         let config = b"min-width = \"101%\"\n\n[[workspace]]\nname = \"code\"\nisolated = false\n";
+        assert!(Settings::parse(config).is_err());
+    }
+
+    #[test]
+    fn a_bad_max_width_fails_the_whole_file() {
+        // The ceiling inherits the last-good contract: one bad value
+        // yields no settings at all, never a partial set.
+        let config = b"max-width = 0\n\n[[workspace]]\nname = \"code\"\nisolated = false\n";
         assert!(Settings::parse(config).is_err());
     }
 
@@ -2085,21 +2418,8 @@ isolated = false
     #[test]
     fn scope_for_matches_a_named_workspace_by_name() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![rule(WorkspaceRef::Name("browse".to_owned()), false)],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2114,21 +2434,8 @@ isolated = false
     #[test]
     fn scope_for_matches_an_unnamed_workspace_by_position() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![rule(WorkspaceRef::Position(2), false)],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2144,24 +2451,11 @@ isolated = false
     fn scope_for_prefers_the_name_rule_for_a_named_workspace() {
         // Both rules point at the same workspace; the name rule wins.
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![
                 rule(WorkspaceRef::Position(1), true),
                 rule(WorkspaceRef::Name("code".to_owned()), false),
             ],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2176,21 +2470,8 @@ isolated = false
     #[test]
     fn scope_for_falls_back_to_the_position_rule_for_a_named_workspace() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![rule(WorkspaceRef::Position(1), false)],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2205,21 +2486,8 @@ isolated = false
     #[test]
     fn scope_for_on_an_out_of_range_position_matches_nothing() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![rule(WorkspaceRef::Position(9), false)],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2234,24 +2502,11 @@ isolated = false
     #[test]
     fn scope_for_last_duplicate_rule_wins() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![
                 rule(WorkspaceRef::Name("browse".to_owned()), false),
                 rule(WorkspaceRef::Name("browse".to_owned()), true),
             ],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2266,21 +2521,8 @@ isolated = false
     #[test]
     fn scope_for_without_a_matching_rule_is_current_workspace() {
         let settings = Settings {
-            theme: ThemeSetting::Auto,
-            rows: ui::DEFAULT_ROWS,
-            grouping: false,
-            show_workspace: false,
-            show_minimized: false,
-            layout: LayoutSetting::Vertical,
-            columns: ColumnsSetting::Auto,
-            width: WidthSetting::Auto,
-            min_width: WidthSetting::Auto,
-            pair: None,
-            selection: SelectionSetting::Accent,
-            font: crate::text::FontSetting::Default,
-            font_size: ui::DEFAULT_FONT_SIZE,
-            all_windows_key: "Escape".to_owned(),
             workspaces: vec![rule(WorkspaceRef::Name("elsewhere".to_owned()), false)],
+            ..Settings::default()
         };
         let scope = scope_for(
             ActiveWorkspace {
@@ -2540,11 +2782,15 @@ isolated = false
                 grouping: false,
                 show_workspace: false,
                 show_minimized: false,
+                show_hint_numbers: true,
+                scrollbar: true,
                 layout: LayoutSetting::Vertical,
                 columns: ColumnsSetting::Auto,
                 width: WidthSetting::Auto,
                 min_width: WidthSetting::Auto,
+                max_width: WidthSetting::Auto,
                 pair: None,
+                glass: GlassSetting::Auto,
                 selection: SelectionSetting::Accent,
                 font: crate::text::FontSetting::Default,
                 font_size: ui::DEFAULT_FONT_SIZE,
