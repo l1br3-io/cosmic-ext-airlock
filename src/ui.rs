@@ -1127,6 +1127,26 @@ pub enum WidthSetting {
     Percent(u32),
 }
 
+/// Whether the card goes frosted (cosmic-glass, 2026-11-29). `Auto`
+/// (the default) follows the desktop's "Frosted system interface"
+/// toggle: frosted when the desktop is, solid when it is not. `On`
+/// forces the frosted card whatever the toggle says and `Off` keeps the
+/// solid card; neither reads the toggle. A frosted card still needs the
+/// compositor's blur and a followed pair of colors: a custom
+/// `card`/`text` pair is always solid. Parsed by `settings` from the
+/// `glass` key, resolved once at open and frozen like the palette (the
+/// `ThemeSetting` arrangement).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GlassSetting {
+    /// Follow the desktop's frosted toggle (default).
+    #[default]
+    Auto,
+    /// Frosted whatever the desktop's toggle says.
+    On,
+    /// The solid card whatever the desktop's toggle says.
+    Off,
+}
+
 /// The text backend one card paints through, chosen once at session
 /// open beside the palette and frozen for the gesture's life (the
 /// palette freeze philosophy): `Bitmap` is the font8x8 floor (the shipped

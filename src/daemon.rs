@@ -199,6 +199,12 @@ pub struct Switch {
     /// opens, exactly the `width_floor` pattern: `ring_step` never sees
     /// the settings.
     scrollbar: bool,
+    /// The `glass` setting (cosmic-glass, 2026-11-29), frozen at open
+    /// like the hint numbers: a config edit landing mid-gesture never
+    /// adds or removes the frost from the open card. Written by the
+    /// serve loop the moment the session opens, exactly the
+    /// `width_floor` pattern: `ring_step` never sees the settings.
+    glass: crate::ui::GlassSetting,
     /// The card's monitor's render scale, frozen at open with the
     /// width floor. The monitor is named once, at open, from the surface
     /// the compositor placed (or the first monitor when it names none);
@@ -548,6 +554,10 @@ pub fn ring_step(
             // (see the field's note); ring_step itself never sees the
             // settings.
             scrollbar: true,
+            // Filled in by the serve loop the moment this session opens
+            // (see the field's note); ring_step itself never sees the
+            // settings.
+            glass: crate::ui::GlassSetting::Auto,
             // Filled in by the serve loop the moment this session opens
             // (see the field's note): the monitor is named by the
             // compositor, and ring_step never sees the surface.
@@ -2522,6 +2532,11 @@ fn step_and_show(
     // The bar's flag replays and freezes by the same rule (list-scroll,
     // 2026-11-29).
     let mut scrollbar = open.as_ref().is_none_or(|session| session.scrollbar);
+    // The glass setting replays and freezes by the same rule
+    // (cosmic-glass, 2026-11-29).
+    let mut glass = open
+        .as_ref()
+        .map_or(crate::ui::GlassSetting::Auto, |session| session.glass);
     let mut scale = open
         .as_ref()
         .map_or(wayland::RENDER_SCALE_FLOOR, |session| session.scale);
@@ -2569,6 +2584,7 @@ fn step_and_show(
             settings.refresh();
             hint_numbers = settings.settings.show_hint_numbers;
             scrollbar = settings.settings.scrollbar;
+            glass = settings.settings.glass;
             // The surface comes first, bufferless, created with no output:
             // the compositor places it on the monitor the pointer is on and
             // names it on the first commit. Nothing draws until that name
@@ -2751,6 +2767,7 @@ fn step_and_show(
         session.width_ceil = width_ceil;
         session.show_hint_numbers = hint_numbers;
         session.scrollbar = scrollbar;
+        session.glass = glass;
         session.scale = scale;
         session.display = display;
         session.workspace_label = label;
@@ -5810,6 +5827,7 @@ mod tests {
             width_ceil: None,
             show_hint_numbers: true,
             scrollbar: true,
+            glass: crate::ui::GlassSetting::Auto,
             scale: crate::wayland::RENDER_SCALE_FLOOR,
             display: None,
             tree: None,
@@ -10026,6 +10044,49 @@ mod tests {
         assert!(
             !open.as_ref().expect("open").scrollbar,
             "the flag survives a step"
+        );
+    }
+
+    #[test]
+    fn the_glass_setting_freezes_across_steps() {
+        // The freeze seam beside the scrollbar twin: a session is built
+        // with the placeholder and the serve loop writes the setting the
+        // open read onto it; every later step replays that value instead
+        // of re-reading the config.
+        let snap = snapshot(
+            (1..=20)
+                .map(|handle| toplevel(handle, &[1], State::default(), 21 - handle))
+                .collect(),
+            Some(1),
+        );
+        let (mut open, mut expanded) = flat_session(&snap);
+        assert_eq!(
+            open.as_ref().expect("open").glass,
+            crate::ui::GlassSetting::Auto,
+            "a fresh session opens with the placeholder"
+        );
+        open.as_mut().expect("open").glass = crate::ui::GlassSetting::Off;
+        session_step(
+            &mut open,
+            &snap,
+            &snap.visible,
+            Direction::Next,
+            Scope::CurrentWorkspace,
+            false,
+            Palette::dark(),
+            StyleProfile::default(),
+            DEFAULT_ROWS,
+            false,
+            crate::text::TextDecision::Bitmap,
+            crate::ui::LayoutSetting::Vertical,
+            crate::ui::ColumnsSetting::Auto,
+            TILES,
+            &mut expanded,
+        );
+        assert_eq!(
+            open.as_ref().expect("open").glass,
+            crate::ui::GlassSetting::Off,
+            "the setting survives a step"
         );
     }
 

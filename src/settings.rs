@@ -11,12 +11,17 @@ use std::path::{Path, PathBuf};
 
 use crate::switcher::{Scope, Workspace, WorkspaceId, shares_monitor_set};
 use crate::ui::{
-    self, ColumnsSetting, LayoutSetting, SelectionSetting, ThemeSetting, WidthSetting,
+    self, ColumnsSetting, GlassSetting, LayoutSetting, SelectionSetting, ThemeSetting, WidthSetting,
 };
 
 /// Cap on config size: reloads run at session open, on the gesture path,
 /// so a pathological file must never stall switching.
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// The `glass` key's one diagnostic (cosmic-glass, 2026-11-29): an
+/// unknown string and a wrong type alike name the key and the whole
+/// accepted vocabulary.
+const GLASS_PROBLEM: &str = "`glass` must be \"auto\", \"on\", or \"off\"";
 
 /// The `columns` union's one diagnostic: any bad value (wrong type, a
 /// string that isn't `"auto"`, out of range) names the whole accepted
@@ -134,6 +139,13 @@ pub struct Settings {
     /// `None` when neither key is set; a present pair pins the card
     /// over any `theme` value.
     pub pair: Option<(u32, u32)>,
+    /// Whether the card goes frosted (cosmic-glass, 2026-11-29): a
+    /// frosted card fills with the desktop's own translucent background
+    /// and asks the compositor to blur behind it. Missing key =
+    /// [`GlassSetting::Auto`], following the desktop's "Frosted system
+    /// interface" toggle; `on` and `off` force it either way. Without
+    /// the compositor's blur, or on a custom pair, the card is solid.
+    pub glass: GlassSetting,
     /// What the selection band is made of; missing key =
     /// [`SelectionSetting::Accent`]: the follow, the desktop's accent
     /// at 20 % over the effective card. `Neutral` is the shipped band.
@@ -176,6 +188,7 @@ impl Default for Settings {
             min_width: WidthSetting::Auto,
             max_width: WidthSetting::Auto,
             pair: None,
+            glass: GlassSetting::Auto,
             selection: SelectionSetting::Accent,
             font: crate::text::FontSetting::Default,
             font_size: ui::DEFAULT_FONT_SIZE,
@@ -397,6 +410,19 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
             });
         }
     };
+    let glass = match root.get("glass") {
+        None => GlassSetting::Auto,
+        Some(value) => match value.as_str() {
+            Some("auto") => GlassSetting::Auto,
+            Some("on") => GlassSetting::On,
+            Some("off") => GlassSetting::Off,
+            _ => {
+                return Err(SettingsError::InvalidFile {
+                    problem: GLASS_PROBLEM,
+                });
+            }
+        },
+    };
     let selection = match root.get("selection") {
         None => SelectionSetting::Accent,
         Some(value) => match value.as_str() {
@@ -481,6 +507,7 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
             min_width,
             max_width,
             pair,
+            glass,
             selection,
             font,
             font_size,
@@ -512,6 +539,7 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
         min_width,
         max_width,
         pair,
+        glass,
         selection,
         font,
         font_size,
@@ -923,6 +951,7 @@ isolated = false
                 min_width: WidthSetting::Auto,
                 max_width: WidthSetting::Auto,
                 pair: None,
+                glass: GlassSetting::Auto,
                 selection: SelectionSetting::Accent,
                 font: crate::text::FontSetting::Default,
                 font_size: ui::DEFAULT_FONT_SIZE,
@@ -1684,6 +1713,68 @@ isolated = false
             b"theme = \"light\"\nrows = 6\nscrollbar = false\n\n[[workspace]]\nname = \"code\"\n";
         let settings = Settings::parse(config).expect("valid config");
         assert!(!settings.scrollbar);
+        assert_eq!(settings.theme, ThemeSetting::Light);
+        assert_eq!(settings.rows, 6);
+        assert_eq!(settings.workspaces.len(), 1);
+    }
+
+    // --- The glass key (cosmic-glass G1) ----------------------------------
+
+    #[test]
+    fn parse_reads_the_glass_key() {
+        for (config, glass) in [
+            (&b"glass = \"auto\"\n"[..], GlassSetting::Auto),
+            (b"glass = \"on\"\n", GlassSetting::On),
+            (b"glass = \"off\"\n", GlassSetting::Off),
+        ] {
+            let settings = Settings::parse(config).expect("valid glass value");
+            assert_eq!(settings.glass, glass, "{}", String::from_utf8_lossy(config));
+        }
+    }
+
+    #[test]
+    fn parse_without_a_glass_key_defaults_to_auto() {
+        // An empty file and a rules-only file alike: no key, the card
+        // follows the desktop's "Frosted system interface" toggle.
+        assert_eq!(
+            Settings::parse(b"").expect("empty").glass,
+            GlassSetting::Auto
+        );
+        let rules_only = Settings::parse(b"[[workspace]]\nname = \"a\"\n").expect("valid");
+        assert_eq!(rules_only.glass, GlassSetting::Auto);
+        assert_eq!(Settings::default().glass, GlassSetting::Auto);
+    }
+
+    #[test]
+    fn parse_rejects_any_other_glass_value_with_one_diagnostic() {
+        // An unknown string and a wrong type alike name the key in one
+        // diagnostic; the whole file fails, so last-good settings hold.
+        for config in [
+            &b"glass = \"yes\"\n"[..],
+            b"glass = \"frosted\"\n",
+            b"glass = 1\n",
+            b"glass = true\n",
+        ] {
+            let error = Settings::parse(config).expect_err("bad glass");
+            assert_eq!(
+                error,
+                SettingsError::InvalidFile {
+                    problem: "`glass` must be \"auto\", \"on\", or \"off\""
+                },
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_coexists_glass_with_the_other_keys() {
+        // The rules path builds its own `Settings` literal: the parsed
+        // value must ride it, not the default.
+        let config =
+            b"theme = \"light\"\nrows = 6\nglass = \"off\"\n\n[[workspace]]\nname = \"code\"\n";
+        let settings = Settings::parse(config).expect("valid config");
+        assert_eq!(settings.glass, GlassSetting::Off);
         assert_eq!(settings.theme, ThemeSetting::Light);
         assert_eq!(settings.rows, 6);
         assert_eq!(settings.workspaces.len(), 1);
@@ -2662,6 +2753,7 @@ isolated = false
                 min_width: WidthSetting::Auto,
                 max_width: WidthSetting::Auto,
                 pair: None,
+                glass: GlassSetting::Auto,
                 selection: SelectionSetting::Accent,
                 font: crate::text::FontSetting::Default,
                 font_size: ui::DEFAULT_FONT_SIZE,
