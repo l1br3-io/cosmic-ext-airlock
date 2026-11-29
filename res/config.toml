@@ -43,6 +43,9 @@
 # rows = 8              # windows the vertical card keeps in view on a
                         # long list: 3–10 (the `…` continuation rows ride
                         # on top of the budget, never inside it)
+# scrollbar = true      # the bar along the tall card's right edge on a
+                        # list longer than the card: drag its thumb to move
+                        # the window. The horizontal band has none.
 # grouping = false      # true: group the list by app — a two-level tree,
                         # collapsed by default
 # show_workspace = false # true: label the card with the workspace you

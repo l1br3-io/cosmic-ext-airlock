@@ -227,6 +227,24 @@ the presses below exercise the installed binary.
 - [ ] Same-app cycling (Alt+\`) on one app with more than `rows`
       windows open windows the same way
 
+### Scroll bar (long list)
+
+- [ ] With 20+ windows and the default `rows = 8`, the tall card paints
+      a thumb at its right edge, inside the padding, over both themes
+      and both wallpapers; a card whose list fits paints none
+- [ ] Drag the thumb to the list's tail: the `…` row above updates, the
+      highlight stays on a visible row, and Enter switches to that
+      window; drag back to the head and release
+- [ ] Hold the drag still past two seconds with Alt held: the card
+      stays up, and releasing the button leaves it on the dragged
+      window
+- [ ] `scrollbar = false`: no bar paints, and a press at the card's
+      right edge does nothing (no switch, no close)
+- [ ] `grouping = true`: the bar covers the tree's visible rows, and a
+      drag to the tail keeps the highlight on a visible tree row
+- [ ] `show_hint_numbers = false`: the bar keeps its place, the digits'
+      band is gone, and a drag still moves the window (screenshot each)
+
 ### Layout (the horizontal card)
 
 - [ ] `layout = "horizontal"` on a 20+-window list: a wide band of

@@ -75,7 +75,8 @@ reaches any window regardless of the rules.
   window and the card stays up; hovering a row reveals a × badge
   that closes on click
 - **Pointer input** — hover moves the selection, click switches, the
-  wheel steps; the pointing-hand cursor marks every click target
+  wheel steps, and a long list's scroll bar drags the window; the
+  pointing-hand cursor marks every click target
 - **Cycle within app group** — **Alt+`** steps through the app's group windows, then
   the next app; **Alt+Shift+`** steps backwards
 

@@ -12,6 +12,11 @@ observe, not internal mechanics.
   horizontal band's tiles. The Ctrl+1..9 chords keep switching to the
   same windows, and the tall card gets a little narrower. The default,
   `true`, leaves every card as it is.
+- **A long list can be dragged.** When the list outgrows the tall
+  card, a small bar along its right edge shows how much is in view and
+  where; drag its thumb to move the window, and the selection stays on
+  a visible row. A press on the bar never switches or closes. The
+  horizontal band has no bar, and `scrollbar = false` turns it off.
 - **The card can be given a width ceiling.** `max-width` caps how wide
   the tall card grows; a title too long for it elides with `…` instead
   of widening the card. It takes `"auto"` (the default, no ceiling), a

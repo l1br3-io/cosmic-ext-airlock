@@ -156,6 +156,39 @@ a non-integer) is named in a diagnostic and the last-good settings
 apply. At Spacious density the effective budget clamps to what fits —
 see [Follows](#follows).
 
+A long list carries a small bar along the card's right edge beside
+those `…` rows; see [Scrollbar](#scrollbar).
+
+## Scrollbar
+
+`scrollbar = false` turns off the bar a long list carries along the
+tall card's right edge: a small thumb showing how much of the list is
+in view, and where. The default, `true`, paints it.
+
+- **It appears only when something is hidden.** A list that fits the
+  card paints no bar at all, so the default card looks unchanged until
+  a list outgrows it.
+- **Only the thumb paints.** There is no track, no groove, and no
+  animation: one muted bar, rounded like the card's other shapes.
+- **Dragging moves the window.** Press the thumb and drag: the card
+  shows the part of the list under your pointer, in whole rows, with
+  the `…` rows keeping their hidden counts. A press on the bar never
+  activates or closes a window.
+- **The highlight stays in view.** When a drag would carry the
+  selected row off the card, the selection moves to the edge content
+  row still in view, so Enter still switches to something on screen.
+  **Tab** and the **wheel** carry on from wherever the drag left the
+  selection.
+- **The vertical card only.** The horizontal band has no bar; it
+  windows with its `…` tile as before.
+
+The flag is read when a gesture starts and freezes with the session:
+an edit mid-gesture changes nothing until the next press. The drag
+position is not remembered, and a drag never switches or closes:
+the next gesture opens on its selection as always. A non-boolean value
+(`scrollbar = 1`, `scrollbar = "yes"`) is named in a diagnostic and the
+last-good settings apply.
+
 ## Font
 
 `font` picks the typeface the card's titles paint in — a font family
@@ -589,6 +622,9 @@ A bad config never breaks switching:
   `show_hint_numbers = "yes"` — is named in a diagnostic
   ("`show_hint_numbers` must be a boolean") and the last-good settings
   apply, like any malformed edit.
+- **A bad `scrollbar` value** — `scrollbar = 1`, `scrollbar = "yes"` —
+  is named in a diagnostic ("`scrollbar` must be a boolean") and the
+  last-good settings apply, like any malformed edit.
 - **A bad `all_windows_key` value** — a wrong type
   (`all_windows_key = 1`, `[all_windows_key]`), an empty or
   whitespace-only string, or a string outside the keysym charset (a
@@ -621,6 +657,14 @@ A bad config never breaks switching:
   already matches
 - Set `rows = 10`, then `rows = 3`; the next Alt+Tab keeps that many
   windows in view, `…` rows riding on top — no restart
+- With 20 or more windows open, press Alt+Tab and drag the bar's thumb
+  to the tail: the `…` row above updates, the highlight stays on a
+  visible row, and Enter switches to it; drag back to the head
+- Hold the bar's drag for several seconds with Alt held: the card stays
+  up and keeps following the pointer, and releasing the button leaves
+  it on the dragged window
+- Set `scrollbar = false`; the next Alt+Tab paints no bar, and a press
+  at the card's right edge selects nothing
 - Set `layout = "horizontal"`; the next Alt+Tab lays the same windows
   out as a strip of icon-only tiles under the one caption —
   Left/Right step, the first nine tiles show their digit badges, a
