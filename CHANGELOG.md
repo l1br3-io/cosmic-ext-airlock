@@ -23,6 +23,12 @@ observe, not internal mechanics.
   percentage of the output, or a pixel count, and a value below the
   card's 512 px minimum changes nothing. The horizontal band ignores
   it because its tiles and caption share that minimum.
+- **An app row closes the whole app.** With `grouping = true`, the ×
+  on an app's entry, or on its tile in the horizontal strip, closes
+  every window of that app in one click, each by the same polite close
+  request a window row sends. There is no confirmation step: an app
+  with unsaved work still asks on its own. Alt+minus on an app row
+  closes one window, its most recent, exactly as before.
 
 ### Changed
 

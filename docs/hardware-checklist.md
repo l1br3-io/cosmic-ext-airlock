@@ -466,22 +466,28 @@ the presses below exercise the installed binary.
       recomposes (the count pips follow the count, saturating at three;
       the entry itself goes when its last window closes)
 - [ ] Expanded group: the × badge reveals on a child row's icon under
-      the pointer — never on the entry itself — and clicking a child's
-      × closes that window
-- [ ] The × reveals only while the pointer rests on a window row's
-      icon; the row's key-hint band stays put (the chord no longer
-      yields), and headers, `…` rows, and the pointerless card never
-      show the badge
+      the pointer, and clicking a child's × closes that window
+- [ ] `grouping = true`, app row: give one app three windows (a
+      terminal with a running process among them), hover its entry and
+      click its ×: all three close in one click with no confirmation
+      step, and the terminal shows its own confirmation before it goes;
+      the card recomposes and the selection sits on the next app.
+      Alt+minus on the same app row closes one window, the front one
+- [ ] The × reveals only while the pointer rests on a row's icon; the
+      row's key-hint band stays put (the chord no longer yields), and
+      the `…` rows and the pointerless card never show the badge
 - [ ] Click split: a click on the × badge closes; a click anywhere else
       on the row (including the rest of the icon) activates as before
 - [ ] Regression, `show_workspace = true` on the vertical card: the ×
       reveals below the workspace label and a click on the badge still
       closes — never activates — the row it sits on
 - [ ] Horizontal band and grouped strip: the same × badge reveals on a
-      hovered window tile's icon at its top-right corner, clicking the
-      badge closes that tile's window, and clicking the rest of the
-      icon still activates; app tiles never show the × (Alt+minus still
-      closes their front window), and the `…` tile never shows it
+      hovered tile's icon at its top-right corner, clicking the badge
+      closes what the tile addresses (a window tile's window, an app
+      tile's whole app), and clicking the rest of the icon still
+      activates; an app tile's × closes all its windows in one click,
+      its Alt+minus still closes the front window, and the `…` tile
+      never shows the badge
 - [ ] With a standing query: closing a match narrows the card within
       the matches; the query survives the close
 - [ ] A window someone else closes mid-gesture drops off the card the

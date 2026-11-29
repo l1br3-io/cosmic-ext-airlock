@@ -29,9 +29,9 @@ with the cursor. Wherever the pointer rests when the overlay appears,
 including where the card itself appears, it selects nothing.
 
 **Clicking** a row focuses that window and dismisses the overlay: the
-same outcome as releasing **Alt**. Resting the pointer on a window row
-reveals a small **×** badge on the row's icon; clicking that closes the
-window instead (see
+same outcome as releasing **Alt**. Resting the pointer on a row reveals
+a small **×** badge on the row's icon; clicking that closes what the row
+addresses instead (on an app row, every window of the app; see
 [Closing windows](#closing-windows)). The **scroll wheel** steps the
 list one row per notch, forward or back, wrapping like **Tab**. A slow
 scan never times the overlay out.
@@ -111,22 +111,30 @@ Windows close from the card without leaving the gesture.
   icon's top-right corner; the horizontal band and grouped strip paint
   the same badge on their tiles, so the pointer affordance is identical
   in either layout and the rest of the row or tile still activates.
+- Clicking the **×** on an app row closes every live window of that
+  app, each by the same polite close request a window row sends. There
+  is no confirmation step: an app with unsaved work still asks on its
+  own. Alt+minus on the app row still closes one window, the app's most
+  recent.
 
-Every row closes exactly what it activates: a group entry closes its
-app's most recently used window, a query row closes the window it
-shows.
+A window row closes exactly what it activates: a leaf or child row
+closes its window, a query row the window it shows. An app row's close
+is the one place a row closes more than it activates, and its windows
+go together, in most-recent order.
 
 After each close the selection moves to the next visible row,
-wrapping, if it rested on the closing window. The card stays up, so
-one held gesture can prune a stack of windows: Alt+minus, Alt+minus,
-then Tab to what survives. Closing the last eligible window dismisses
-the overlay.
+wrapping, if it rested on a closing window. An app row's close moves
+the selection past the whole group. The card stays up, so one held
+gesture can prune a stack of windows: Alt+minus, Alt+minus, then Tab to
+what survives, or one click on an app row to close the app. Closing the
+last eligible window dismisses the overlay.
 
-The × is the pointer's affordance on window rows and tiles only: never
-group entries, app tiles, or the `…` rows. Alt+minus works in every
-mode, and through a standing query. A window someone else closes
-mid-gesture drops off the card the same way, and closing never adds one
-back: the frozen-list rule holds.
+The × is the pointer's affordance on every row with a window: window
+rows and tiles, app rows and app tiles, never the `…` rows. A refused
+close keeps the windows that stayed open on the card. Alt+minus works
+in every mode, and through a standing query. A window someone else
+closes mid-gesture drops off the card the same way, and closing never
+adds one back: the frozen-list rule holds.
 
 ## The card
 

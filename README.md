@@ -73,7 +73,10 @@ reaches any window regardless of the rules.
   bind it in Settings → Input → Keyboard → Shortcuts → Custom
 - **Close from the card** — **Alt+minus** closes the selected row's
   window and the card stays up; hovering a row reveals a × badge
-  that closes on click
+  that closes on click. On an app row the × closes every window of
+  that app at once, with no confirmation step: an app with unsaved
+  work still asks on its own. Alt+minus on an app row closes one
+  window, the app's most recent
 - **Pointer input** — hover moves the selection, click switches, the
   wheel steps, and a long list's scroll bar drags the window; the
   pointing-hand cursor marks every click target

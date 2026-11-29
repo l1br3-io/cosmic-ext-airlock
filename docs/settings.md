@@ -382,7 +382,10 @@ ordered by each app's most-recently-used window — plus one row per
 window COSMIC cannot attribute to any app. An entry is a pure label,
 never a window itself, but committing it (Alt-release or Enter)
 activates its app's most recently used window — the same window its
-first child shows.
+first child shows. An app row's × (the entry in the tree, the app tile
+in the strip) closes every window of the app in one click, with no
+confirmation step (an app with unsaved work still asks on its own);
+Alt+minus on the row still closes only its most recent window.
 
 Groups start **collapsed**: the card opens showing only the level-1
 entries. Expanding is part of entering (→ below), and the expanded or
