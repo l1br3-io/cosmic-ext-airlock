@@ -195,38 +195,77 @@ pub(crate) fn ladder_at<T>(
     (None, missed)
 }
 
-/// The accent `base` from one `Component` file's text, whichever
+/// The accent `base` from one `Component` file's text: the one field
+/// the accent follow reads, through the shared color decode.
+fn parse_accent_base(text: &str) -> Option<u32> {
+    parse_color(text, "base")
+}
+
+/// The `field` color from one store file's text, whichever
 /// serialization it carries: v2 quotes a `#RRGGBBAA` hex string, v1
 /// writes a named f32 tuple. Alpha is parsed then discarded in both:
 /// followed colors are forced opaque, the store's translucency never
-/// reaches the card. Any miss (no `base` field, wrong shape, non-hex,
+/// reaches the card. Any miss (no such field, wrong shape, non-hex,
 /// non-finite) is `None`, never a panic.
-fn parse_accent_base(text: &str) -> Option<u32> {
-    let value = base_field(text)?;
-    if let Some(hex) = value
-        .strip_prefix('"')
-        .and_then(|inner| inner.strip_suffix('"'))
-    {
-        hex_accent(hex)
-    } else {
-        f32_accent(value)
-    }
+fn parse_color(text: &str, field: &str) -> Option<u32> {
+    hex_color(text, field).or_else(|| f32_color(text, field))
 }
 
-/// The `base` field's value text: the remainder of its line after
-/// `base:`, surrounding space and a trailing comma removed. The one
-/// field both serializations share; the other eleven are ignored.
-fn base_field(text: &str) -> Option<&str> {
-    text.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("base:")
-            .map(|rest| rest.trim().trim_end_matches(','))
+/// The `field`'s value text: what follows its colon on the line that
+/// names it no deeper than the file's own struct, surrounding space
+/// and a trailing comma removed. The struct's fields sit at depth 1 (a
+/// bare field line, depth 0, is the store record's way of quoting one
+/// field, and it answers too); a block nested in the struct (a
+/// `Container`'s `component`, which carries its own `base` and `on`)
+/// sits deeper and never answers. A tuple that opens on the naming
+/// line runs through the line that closes it, because the v1 printer
+/// writes one channel per line. `None` when no such line names the
+/// field or when its tuple never closes.
+fn top_level_field<'a>(text: &'a str, field: &str) -> Option<&'a str> {
+    let prefix = format!("{field}:");
+    let mut depth = 0usize;
+    let mut offset = 0usize;
+    let mut start = None;
+    for piece in text.split_inclusive('\n') {
+        let (opens, closes) = parens(piece);
+        if depth <= 1 && start.is_none() {
+            start = piece
+                .trim_start()
+                .strip_prefix(prefix.as_str())
+                .map(|rest| offset.saturating_add(piece.len() - rest.len()));
+        }
+        offset = offset.saturating_add(piece.len());
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+        if let Some(from) = start
+            && depth <= 1
+        {
+            return Some(text.get(from..offset)?.trim().trim_end_matches(','));
+        }
+    }
+    None
+}
+
+/// The `(` and `)` counts of one line outside its double quotes, so a
+/// quoted value can never move the depth.
+fn parens(line: &str) -> (usize, usize) {
+    let mut quoted = false;
+    line.chars().fold((0, 0), |(opens, closes), c| match c {
+        '"' => {
+            quoted = !quoted;
+            (opens, closes)
+        }
+        '(' if !quoted => (opens.saturating_add(1), closes),
+        ')' if !quoted => (opens, closes.saturating_add(1)),
+        _ => (opens, closes),
     })
 }
 
-/// Hex `#RRGGBBAA` (or `#RRGGBB`) to straight `0xRRGGBB`: the alpha
-/// byte parsed then dropped.
-fn hex_accent(hex: &str) -> Option<u32> {
+/// The `field`'s quoted `#RRGGBBAA` (or `#RRGGBB`) value to straight
+/// `0xRRGGBB`: the alpha byte parsed then dropped.
+fn hex_color(text: &str, field: &str) -> Option<u32> {
+    let hex = top_level_field(text, field)?
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
     let digits = hex.strip_prefix('#').unwrap_or(hex);
     match digits.len() {
         6 => u32::from_str_radix(digits, 16).ok(),
@@ -235,11 +274,11 @@ fn hex_accent(hex: &str) -> Option<u32> {
     }
 }
 
-/// The v1 tuple `(red: …, green: …, blue: …, alpha: …)` to straight
-/// `0xRRGGBB`: each channel f32-to-u8, clamped to `0..=1`, rounded to
-/// the nearest of 255, non-finite rejected; `alpha` ignored.
-fn f32_accent(group: &str) -> Option<u32> {
-    let group = group.strip_prefix('(')?;
+/// The `field`'s v1 tuple `(red: …, green: …, blue: …, alpha: …)` to
+/// straight `0xRRGGBB`: each channel f32-to-u8, clamped to `0..=1`,
+/// rounded to the nearest of 255, non-finite rejected; `alpha` ignored.
+fn f32_color(text: &str, field: &str) -> Option<u32> {
+    let group = top_level_field(text, field)?.strip_prefix('(')?;
     let channel = |name: &str| -> Option<u8> {
         let rest = group.split_once(&format!("{name}:"))?.1;
         let end = rest.find([',', ')']).unwrap_or(rest.len());
@@ -254,6 +293,73 @@ fn f32_accent(group: &str) -> Option<u32> {
             | (u32::from(channel("green")?)) << 8
             | u32::from(channel("blue")?),
     )
+}
+
+// --- The container colors follow ------------------------------------------
+//
+// The default card's two colors' follow target: the `base` (the fill)
+// and `on` (the text) of the polarity's `background` container, read
+// through the accent's ladder and the shared color decode. A
+// `Container` nests a `component` block with its own `base` and `on`
+// (the widgets' colors, one depth deeper); the read takes the
+// container's top-level pair only. As everywhere here: read-only,
+// never fatal, a miss carries one aggregated diagnostic and the caller
+// paints Airlock's own card.
+
+/// The background container key, in the per-polarity theme store the
+/// accent also reads.
+const CONTAINER_KEY: &str = "background";
+
+/// The COSMIC theme's two window colors for one polarity (`true` =
+/// dark): `background.base` (the fill) and `background.on` (the text)
+/// as straight `0xRRGGBB`, the default card's follow target. Read
+/// through the full version ladder over the per-polarity store, both
+/// serializations decoded, alpha discarded (the solid card owns its
+/// alpha byte). `None` on any miss (never a broken switch) with one
+/// aggregated diagnostic naming every rung that missed; the caller
+/// falls back to Airlock's own card.
+// The daemon's open path consumes it (the palette takes the followed
+// pair); the read lands and pins before its caller, the unconsumed-API
+// precedent (`workspace_mode::mode`, `dragged_window`): an `allow`,
+// not an `expect`, until the first caller arrives.
+#[allow(dead_code)]
+pub fn container_base(dark: bool) -> Option<(u32, u32)> {
+    let (value, missed) = container_base_at(
+        user_cosmic_root().as_deref(),
+        Path::new(SYSTEM_COSMIC_ROOT),
+        dark,
+    );
+    if value.is_none() {
+        eprintln!(
+            "airlock daemon: no readable COSMIC theme colors ({}); the card keeps Airlock's own colors",
+            missed.join(", ")
+        );
+    }
+    value
+}
+
+/// The container answer over explicit store roots: the testable core
+/// of [`container_base`], the accent ladder's shape.
+fn container_base_at(
+    user_root: Option<&Path>,
+    system_root: &Path,
+    dark: bool,
+) -> (Option<(u32, u32)>, Vec<String>) {
+    ladder_at(
+        user_root,
+        system_root,
+        if dark { THEME_DARK_ID } else { THEME_LIGHT_ID },
+        ACCENT_VERSION,
+        CONTAINER_KEY,
+        parse_container,
+    )
+}
+
+/// The container's top-level `base` and `on` from one `Container`
+/// file's text, each whichever serialization it carries. Both must
+/// decode: a file with one of the two is a miss, never a half answer.
+fn parse_container(text: &str) -> Option<(u32, u32)> {
+    Some((parse_color(text, "base")?, parse_color(text, "on")?))
 }
 
 // --- The style and density follows ----------------------------------------
@@ -765,6 +871,378 @@ mod tests {
         let (light, _) = accent_base_at(Some(&user.0), &system.0, false);
         assert_eq!(dark, Some(0x63_D0_DF));
         assert_eq!(light, Some(0x00_52_5A));
+    }
+
+    // --- container decode (background.base / background.on) --------------
+
+    /// This machine's user Dark v2 `background` file, whole
+    /// (2026-11-29): a `Container`. Its nested `component` block carries
+    /// its own `base` and `on` one depth deeper, so the first `on:` in
+    /// the file is the nested one; only the top-level pair answers.
+    const V2_BACKGROUND_DARK: &str = r##"(
+    base: "#2B2E34FF",
+    component: (
+        base: "#40434AFF",
+        hover: "#53565CFF",
+        pressed: "#66696EFF",
+        selected: "#53565CFF",
+        selected_text: "#E79CFEFF",
+        focus: "#E79CFEFF",
+        divider: "#E4EFFF33",
+        on: "#E4EFFFFF",
+        disabled: "#40434A80",
+        on_disabled: "#E4EFFFA6",
+        border: "#BEBEBEFF",
+        disabled_border: "#BEBEBE80",
+    ),
+    divider: "#4A4F58FF",
+    on: "#C8D5E8FF",
+    small_widget: "#3B3B3B40",
+)"##;
+
+    /// The same pair in the v1 serialization on one line each, the
+    /// shape the store record quoted for the accent: every color a
+    /// named f32 tuple (`on` is 200, 213, 232 over 255).
+    const V1_BACKGROUND_ONE_LINE: &str = r#"(
+    base: (red: 0.16862746, green: 0.18039216, blue: 0.20392157, alpha: 1.0),
+    on: (red: 0.7843137, green: 0.8352941, blue: 0.9098039, alpha: 1.0),
+)"#;
+
+    /// This machine's user Dark v1 `background` file, whole: the same
+    /// container in the older serialization, where the printer puts
+    /// one channel per line and every tuple runs across five. The v1
+    /// `on` (181, 193, 212) is the theme before its text color was
+    /// raised; the v2 file above shadows it on the ladder.
+    const V1_BACKGROUND_DARK: &str = r#"(
+    base: (
+        red: 0.16862746,
+        green: 0.18039216,
+        blue: 0.20392157,
+        alpha: 1.0,
+    ),
+    component: (
+        base: (
+            red: 0.2518316,
+            green: 0.2643822,
+            blue: 0.28942513,
+            alpha: 1.0,
+        ),
+        hover: (
+            red: 0.3266484,
+            green: 0.33794397,
+            blue: 0.36048257,
+            alpha: 1.0,
+        ),
+        pressed: (
+            red: 0.40146527,
+            green: 0.41150576,
+            blue: 0.43154007,
+            alpha: 1.0,
+        ),
+        selected: (
+            red: 0.3266484,
+            green: 0.33794397,
+            blue: 0.36048257,
+            alpha: 1.0,
+        ),
+        selected_text: (
+            red: 0.9058823,
+            green: 0.6117647,
+            blue: 0.99607843,
+            alpha: 1.0,
+        ),
+        focus: (
+            red: 0.9058823,
+            green: 0.6117647,
+            blue: 0.99607843,
+            alpha: 1.0,
+        ),
+        divider: (
+            red: 0.80921215,
+            green: 0.86076474,
+            blue: 0.93611616,
+            alpha: 0.2,
+        ),
+        on: (
+            red: 0.80921215,
+            green: 0.86076474,
+            blue: 0.93611616,
+            alpha: 1.0,
+        ),
+        disabled: (
+            red: 0.2518316,
+            green: 0.2643822,
+            blue: 0.28942513,
+            alpha: 0.5,
+        ),
+        on_disabled: (
+            red: 0.80921215,
+            green: 0.86076474,
+            blue: 0.93611616,
+            alpha: 0.65,
+        ),
+        border: (
+            red: 0.7432059,
+            green: 0.7432059,
+            blue: 0.7432057,
+            alpha: 1.0,
+        ),
+        disabled_border: (
+            red: 0.7432059,
+            green: 0.7432059,
+            blue: 0.7432057,
+            alpha: 0.5,
+        ),
+    ),
+    divider: (
+        red: 0.2764941,
+        green: 0.29597104,
+        blue: 0.32950383,
+        alpha: 1.0,
+    ),
+    on: (
+        red: 0.70796055,
+        green: 0.7582865,
+        blue: 0.8318329,
+        alpha: 1.0,
+    ),
+    small_widget: (
+        red: 0.23260304,
+        green: 0.2326031,
+        blue: 0.23260301,
+        alpha: 0.25,
+    ),
+)"#;
+
+    /// A v2 `Container` from its two colors, the nested block left out:
+    /// the ladder pins read the rung, not the shape.
+    fn v2_container(base: &str, on: &str) -> String {
+        format!("(\n    base: \"{base}\",\n    on: \"{on}\",\n)\n")
+    }
+
+    #[test]
+    fn container_decode_reads_the_real_v2_file() {
+        // The first `base:` is the right one and the first `on:` is
+        // not (it sits inside `component`): the top-level pair answers.
+        assert_eq!(
+            parse_container(V2_BACKGROUND_DARK),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+    }
+
+    #[test]
+    fn container_decode_reads_the_one_line_v1_tuples() {
+        assert_eq!(
+            parse_container(V1_BACKGROUND_ONE_LINE),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+    }
+
+    #[test]
+    fn container_decode_reads_the_real_v1_file() {
+        // The older printer's shape: every tuple opens on its field's
+        // line and closes four lines later, the nested ones included.
+        assert_eq!(
+            parse_container(V1_BACKGROUND_DARK),
+            Some((0x2B_2E_34, 0xB5_C1_D4))
+        );
+    }
+
+    #[test]
+    fn container_decode_never_leaks_the_nested_component() {
+        // The nested pair is the widgets' colors, never the window's: a
+        // container missing either top-level field is a miss even
+        // though `component` carries one.
+        for text in [
+            "(\n    component: (\n        base: \"#40434AFF\",\n        on: \"#E4EFFFFF\",\n    ),\n    on: \"#C8D5E8FF\",\n)\n",
+            "(\n    base: \"#2B2E34FF\",\n    component: (\n        base: \"#40434AFF\",\n        on: \"#E4EFFFFF\",\n    ),\n)\n",
+        ] {
+            assert_eq!(
+                parse_container(text),
+                None,
+                "the nested pair never answers: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_decode_is_lenient_about_case_and_the_hash_only() {
+        assert_eq!(
+            parse_container("(\n    base: \"2b2e34\",\n    on: \"#c8d5e8ff\",\n)\n"),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+    }
+
+    #[test]
+    fn container_decode_discards_alpha_in_both_encodings() {
+        // Followed colors are forced opaque: the solid card owns its
+        // alpha byte, whichever serialization the store carries.
+        assert_eq!(
+            parse_container("(\n    base: \"#2B2E3480\",\n    on: \"#C8D5E800\",\n)\n"),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+        assert_eq!(
+            parse_container(&V1_BACKGROUND_ONE_LINE.replace("alpha: 1.0", "alpha: 0.5")),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+    }
+
+    #[test]
+    fn container_decode_ignores_parens_inside_quotes() {
+        // Only structure moves the depth: a paren inside a quoted value
+        // is text, so an unbalanced one cannot push the top-level pair
+        // out of reach or pull a nested field up to depth 1.
+        assert_eq!(
+            parse_container(
+                "(\n    name: \"Pop (dark\",\n    component: (\n        on: \"#E4EFFFFF\",\n    ),\n    base: \"#2B2E34FF\",\n    on: \"#C8D5E8FF\",\n)\n",
+            ),
+            Some((0x2B_2E_34, 0xC8_D5_E8))
+        );
+    }
+
+    #[test]
+    fn container_garbage_is_a_miss_never_a_panic() {
+        for text in [
+            "",                                                                  // empty file
+            "(\n    base: \"#2B2E34FF\",\n)\n",                                  // no on
+            "(\n    on: \"#C8D5E8FF\",\n)\n",                                    // no base
+            "(\n    base: \"#2B2E3\",\n    on: \"#C8D5E8FF\",\n)\n",             // 5 digits
+            "(\n    base: \"#2B2E34F\",\n    on: \"#C8D5E8FF\",\n)\n",           // 7 digits
+            "(\n    base: \"#2B2E34GG\",\n    on: \"#C8D5E8FF\",\n)\n",          // not hex
+            "(\n    base: \"#2B2E34FF,\n    on: \"#C8D5E8FF\",\n)\n", // unterminated quote
+            "(\n    base: \"\",\n    on: \"#C8D5E8FF\",\n)\n",        // empty string
+            "(\n    base: 0.5,\n    on: \"#C8D5E8FF\",\n)\n",         // neither encoding
+            "(\n    base: (red: 0.5, green: 0.5),\n    on: \"#C8D5E8FF\",\n)\n", // missing blue
+            "(\n    base: (red: banana, green: 0.5, blue: 0.5),\n    on: \"#C8D5E8FF\",\n)\n",
+            "(\n    base: (red: NaN, green: 0.5, blue: 0.5),\n    on: \"#C8D5E8FF\",\n)\n", // non-finite
+            "(\n    base: (red: inf, green: 0.5, blue: 0.5),\n    on: \"#C8D5E8FF\",\n)\n", // non-finite
+            "(\n    base: (\n        red: 0.5,\n        green: 0.5,\n        blue: 0.5,\n", // tuple never closes
+        ] {
+            assert_eq!(
+                parse_container(text),
+                None,
+                "garbage must be a miss, never a panic: {text:?}"
+            );
+        }
+    }
+
+    // --- container ladder --------------------------------------------------
+
+    #[test]
+    fn the_container_ladder_prefers_user_v2_then_v1_then_system() {
+        // The accent's ladder, unchanged: user v2, then user v1, then
+        // system v2.
+        let user = TempDir::new("container-u2");
+        let system = TempDir::new("container-u2-system");
+        user.rung(
+            THEME_DARK_ID,
+            2,
+            CONTAINER_KEY,
+            &v2_container("#010203FF", "#040506FF"),
+        );
+        user.rung(THEME_DARK_ID, 1, CONTAINER_KEY, V1_BACKGROUND_ONE_LINE);
+        system.rung(THEME_DARK_ID, 2, CONTAINER_KEY, V2_BACKGROUND_DARK);
+        let (value, _) = container_base_at(Some(&user.0), &system.0, true);
+        assert_eq!(
+            value,
+            Some((0x01_02_03, 0x04_05_06)),
+            "user v2 is the first rung"
+        );
+
+        let user = TempDir::new("container-u1");
+        let system = TempDir::new("container-u1-system");
+        user.rung(THEME_DARK_ID, 1, CONTAINER_KEY, V1_BACKGROUND_DARK);
+        system.rung(
+            THEME_DARK_ID,
+            2,
+            CONTAINER_KEY,
+            &v2_container("#010203FF", "#040506FF"),
+        );
+        let (value, _) = container_base_at(Some(&user.0), &system.0, true);
+        assert_eq!(
+            value,
+            Some((0x2B_2E_34, 0xB5_C1_D4)),
+            "user v1 outranks system v2"
+        );
+
+        let user = TempDir::new("container-garbage");
+        let system = TempDir::new("container-garbage-system");
+        user.rung(
+            THEME_DARK_ID,
+            2,
+            CONTAINER_KEY,
+            "(\n    base: \"#2B2E34FF\",\n)\n",
+        );
+        user.rung(THEME_DARK_ID, 1, CONTAINER_KEY, V1_BACKGROUND_ONE_LINE);
+        let (value, _) = container_base_at(Some(&user.0), &system.0, true);
+        assert_eq!(
+            value,
+            Some((0x2B_2E_34, 0xC8_D5_E8)),
+            "a user v2 rung that does not parse is a miss, and v1 serves"
+        );
+
+        let user = TempDir::new("container-sys");
+        let system = TempDir::new("container-sys-system");
+        system.rung(THEME_DARK_ID, 2, CONTAINER_KEY, V2_BACKGROUND_DARK);
+        let (value, _) = container_base_at(Some(&user.0), &system.0, true);
+        assert_eq!(
+            value,
+            Some((0x2B_2E_34, 0xC8_D5_E8)),
+            "an absent user store falls to system"
+        );
+        let (value, _) = container_base_at(None, &system.0, true);
+        assert_eq!(value, Some((0x2B_2E_34, 0xC8_D5_E8)), "no user root at all");
+    }
+
+    #[test]
+    fn a_total_container_miss_names_every_rung() {
+        let user = TempDir::new("container-miss");
+        let system = TempDir::new("container-miss-system");
+        let (value, missed) = container_base_at(Some(&user.0), &system.0, true);
+        assert_eq!(value, None);
+        assert_eq!(
+            missed,
+            vec![
+                format!("user {THEME_DARK_ID}/v2/{CONTAINER_KEY}"),
+                format!("user {THEME_DARK_ID}/v1/{CONTAINER_KEY}"),
+                format!("system {THEME_DARK_ID}/v2/{CONTAINER_KEY}"),
+            ],
+            "the one aggregated diagnostic names every rung it tried"
+        );
+    }
+
+    #[test]
+    fn each_polarity_reads_its_own_container_store() {
+        // Per-polarity containers are as real as the accents: this
+        // machine's Light v2 pair (215, 215, 215 over 6, 6, 6) beside
+        // its Dark one.
+        let user = TempDir::new("container-polarity");
+        let system = TempDir::new("container-polarity-system");
+        user.rung(THEME_DARK_ID, 2, CONTAINER_KEY, V2_BACKGROUND_DARK);
+        user.rung(
+            THEME_LIGHT_ID,
+            2,
+            CONTAINER_KEY,
+            &v2_container("#D7D7D7FF", "#060606FF"),
+        );
+        let (dark, _) = container_base_at(Some(&user.0), &system.0, true);
+        let (light, _) = container_base_at(Some(&user.0), &system.0, false);
+        assert_eq!(dark, Some((0x2B_2E_34, 0xC8_D5_E8)));
+        assert_eq!(light, Some((0xD7_D7_D7, 0x06_06_06)));
+    }
+
+    #[test]
+    fn container_reads_never_create_directories() {
+        // The accent ladder's read-only rule, pinned for this read too:
+        // Airlock observes the stores and never creates them.
+        let base = TempDir::new("container-readonly");
+        let user = base.0.join("user-cosmic");
+        let system = base.0.join("system-cosmic");
+        let (value, missed) = container_base_at(Some(&user), &system, true);
+        assert_eq!(value, None);
+        assert_eq!(missed.len(), 3, "three rungs tried, three misses");
+        assert!(!user.exists(), "no user store directory was created");
+        assert!(!system.exists(), "no system store directory was created");
     }
 
     // --- style read (corner_radii) ----------------------------------------
