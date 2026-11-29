@@ -188,10 +188,21 @@ pub const HINT_COLS: u32 = 1; // len("9")
 
 /// The scroll bar thumb's thickness, logical px (list-scroll,
 /// 2026-11-29): one 4-grid step, thin enough to read as an instrument
-/// beside the rows rather than a second border. Centered in the card's
-/// right padding ([`PAD_X`]), so it never meets the hint digits (which
-/// end at `lw − PAD_X`) or a title's edge.
+/// beside the rows rather than a second border. Centered in the bar's
+/// own column ([`SCROLLBAR_GUTTER`]) on the card's right edge, so it
+/// never touches the selection band, a title, or the hint digits
+/// (list-scroll revision, 2026-11-30).
 pub const SCROLLBAR_THICK: u32 = 4;
+
+/// The scroll bar's own column, logical px (list-scroll revision,
+/// 2026-11-30): a truncating vertical card widens by this much on its
+/// right edge while the bar paints, so the thumb never sits on the
+/// selection band or a title's edge. It holds the 4-px thumb with
+/// `SCROLLBAR_FORGIVENESS` of clear air on both sides, the same 8 px the
+/// thumb used to keep inside the right padding; five 4-grid steps. The
+/// content column keeps today's offsets from the left edge, and the
+/// gutter addresses no row.
+pub const SCROLLBAR_GUTTER: u32 = 20;
 
 /// The thumb's minimum length, logical px: two 4-grid steps. A long
 /// list's share of the track can fall to a sliver; the floor keeps the
@@ -1275,6 +1286,10 @@ const _: () = {
     assert!(SCROLLBAR_FORGIVENESS.is_multiple_of(4));
     assert!(SCROLLBAR_RADIUS <= SCROLLBAR_THICK / 2);
     assert!(SCROLLBAR_MIN_LEN >= 2 * SCROLLBAR_RADIUS);
+    assert!(SCROLLBAR_GUTTER.is_multiple_of(4));
+    // The column holds the whole grab zone: the thumb plus the
+    // forgiveness on both sides stays clear of the content column.
+    assert!(SCROLLBAR_GUTTER >= SCROLLBAR_THICK + 2 * SCROLLBAR_FORGIVENESS);
     assert!(PAD_X >= SCROLLBAR_THICK);
     assert!(PAD_X.is_multiple_of(4));
     assert!(BORDER == 1);
@@ -1567,16 +1582,28 @@ impl Default for OverlayModel {
 }
 
 impl OverlayModel {
+    /// The card's content column, logical px (list-scroll revision,
+    /// 2026-11-30): the whole width except the scroll bar's own column
+    /// while one paints. Every row, title, hint and continuation element
+    /// reads it, and a press or hover in the gutter addresses nothing.
+    pub fn content_width(&self) -> u32 {
+        if self.scrollbar.is_some() {
+            self.width.saturating_sub(SCROLLBAR_GUTTER)
+        } else {
+            self.width
+        }
+    }
+
     /// The row whose band contains the device-pixel point (`x`, `y`):
     /// a surface-local logical pointer position × render `scale`. The
     /// model and its row rhythm are logical; only buffers are device
     /// pixels, so the point scales down to the model's space. The
-    /// footprint is the full row width (the card itself); gap seams,
-    /// card padding, and points off the card are `None`.
+    /// footprint is the content column: gap seams, card padding, the
+    /// scroll bar's own gutter, and points off the card are `None`.
     pub fn row_at(&self, x: f64, y: f64, scale: u32) -> Option<usize> {
         let in_card = x >= 0.0
             && y >= 0.0
-            && x < self.width as f64 * scale as f64
+            && x < self.content_width() as f64 * scale as f64
             && y < self.height as f64 * scale as f64;
         if !in_card {
             return None;
@@ -1984,15 +2011,16 @@ pub fn scrollbar_for(
         return None;
     }
     let slots = viewport.top as u32 + viewport.content as u32 + viewport.bottom as u32;
-    if slots == 0 || len == 0 || width < PAD_X + SCROLLBAR_THICK {
+    if slots == 0 || len == 0 || width < SCROLLBAR_GUTTER {
         return None;
     }
     let rhythm = profile.rhythm;
     let track_top = rhythm.pad_y;
     let track_bottom = track_top + slots * (rhythm.row_h + rhythm.row_gap) - rhythm.row_gap;
-    // Centered in the card's right padding: inside `PAD_X`, clear of
-    // the hint band, which ends at `width − PAD_X`.
-    let left = width - PAD_X + PAD_X / 2 - SCROLLBAR_THICK / 2;
+    // Centered in the card's own column: the 20-px strip added to the
+    // right edge while the bar paints, clear of the content column's
+    // selection band and title edge (list-scroll revision, 2026-11-30).
+    let left = width - SCROLLBAR_GUTTER + SCROLLBAR_GUTTER / 2 - SCROLLBAR_THICK / 2;
     let right = left + SCROLLBAR_THICK;
     let track_len = track_bottom - track_top;
     // The thumb's length: the content's share of the list, floored so
@@ -2088,16 +2116,31 @@ const fn card_chrome(hint_numbers: bool, cell: u32) -> u32 {
 
 /// The title band's available width under a session's ceiling: the
 /// profile's own band, narrowed by what the ceiling leaves after the
-/// card's chrome. Known before any title is measured, so the builders
-/// stay single-pass; `None` leaves the profile's band untouched
-/// (max-width, 2026-11-29).
-fn title_budget(windowing: Windowing, profile: StyleProfile) -> u32 {
+/// card's chrome and the scroll bar's column when one paints. Known
+/// before any title is measured, so the builders stay single-pass;
+/// `None` leaves the profile's band untouched (max-width, 2026-11-29).
+fn title_budget(windowing: Windowing, profile: StyleProfile, barred: bool) -> u32 {
     let band = profile.text.title_band();
+    let gutter = if barred { SCROLLBAR_GUTTER } else { 0 };
     match windowing.width_ceil {
-        Some(ceiling) => band
-            .min(ceiling.saturating_sub(card_chrome(windowing.hint_numbers, profile.text.cell()))),
+        Some(ceiling) => band.min(
+            ceiling
+                .saturating_sub(card_chrome(windowing.hint_numbers, profile.text.cell()))
+                .saturating_sub(gutter),
+        ),
         None => band,
     }
+}
+
+/// Whether this vertical rebuild paints the bar and therefore reserves
+/// its column (list-scroll revision, 2026-11-30): the session wants one
+/// and the list outgrows the card, which is the truncation
+/// [`visible_window`] finds. The builders need the answer before they
+/// compose titles (the ceiling's budget), so this reads the same
+/// [`window_slots`] test early; the model's own `scrollbar` field is the
+/// settled answer the renderer and pointer read.
+fn barred_card(windowing: Windowing, len: usize) -> bool {
+    windowing.scrollbar && len > window_slots(len, windowing.rows)
 }
 
 /// Resolves one card-width key against the invoking output's logical
@@ -2272,8 +2315,10 @@ pub fn overlay_model(
     let mut rows = Vec::with_capacity(entries.len());
     let mut bands = Vec::with_capacity(entries.len());
     // The title budget is known before any title is measured, so the
-    // card stays single-pass under a ceiling (max-width, 2026-11-29).
-    let budget = title_budget(windowing, profile);
+    // card stays single-pass under a ceiling (max-width, 2026-11-29);
+    // a card that will carry the bar pays for its column first
+    // (list-scroll revision, 2026-11-30).
+    let budget = title_budget(windowing, profile, barred_card(windowing, entries.len()));
     for (index, &handle) in entries.iter().enumerate() {
         // Unreachable in practice: the sequence draws from this same
         // snapshot.
@@ -2443,8 +2488,10 @@ pub fn overlay_model_grouped(
     let mut rows = Vec::with_capacity(visible.len());
     let mut bands = Vec::with_capacity(visible.len());
     // The ceiling's title budget, known before any row is measured, so
-    // the grouped card stays single-pass (max-width, 2026-11-29).
-    let budget = title_budget(windowing, profile);
+    // the grouped card stays single-pass (max-width, 2026-11-29); a card
+    // that will carry the bar pays for its column first (list-scroll
+    // revision, 2026-11-30).
+    let budget = title_budget(windowing, profile, barred_card(windowing, visible.len()));
     // The hint ordinal: level-1 position (Ctrl). Children hint nothing.
     let mut level1 = 0;
     for &index in visible {
@@ -2837,17 +2884,26 @@ fn finish_model(
     let count = windowed.len() as u32;
     // The title band's width is the widest row's own measure, columns ×
     // TEXT_W on the Bitmap floor, measured ink on System. The card adds
-    // its chrome, caps at the session's ceiling, and then takes the
-    // session's resolved floor (a live session always carries at least
-    // [`CARD_FLOOR_W`]): the minimum wins, so a ceiling below the floor
-    // cannot shrink the card under it (max-width, 2026-11-29). Rows stay
-    // left-aligned and the hint band right-anchors to the wider edge,
-    // the band's floored-width behavior on end. With the numbers hidden
-    // the band is not reserved at all (hint-toggle, 2026-11-29): the
-    // card narrows by it and the title keeps its ceiling.
+    // its chrome and, while the bar paints, its own column; caps at the
+    // session's ceiling; then takes the session's resolved floor (a live
+    // session always carries at least [`CARD_FLOOR_W`]): the minimum
+    // wins, so a ceiling below the floor cannot shrink the card under it
+    // (max-width, 2026-11-29). Rows stay left-aligned and the hint band
+    // right-anchors to the wider edge, the band's floored-width behavior
+    // on end. With the numbers hidden the band is not reserved at all
+    // (hint-toggle, 2026-11-29): the card narrows by it and the title
+    // keeps its ceiling. The bar's 20-px column rides the same
+    // arithmetic (list-scroll revision, 2026-11-30): the ceiling covers
+    // it, so a barred card under a tight ceiling pays out of the title
+    // budget, and the floor still wins.
     let cell = profile.text.cell();
     let chrome = card_chrome(windowing.hint_numbers, cell);
-    let width = (chrome + band)
+    let gutter = if barred_card(windowing, total) {
+        SCROLLBAR_GUTTER
+    } else {
+        0
+    };
+    let width = (chrome + gutter + band)
         .min(windowing.width_ceil.unwrap_or(u32::MAX))
         .max(windowing.width_floor.unwrap_or(0));
     // The bar exists exactly when the session asks for it and the
@@ -2917,7 +2973,7 @@ pub fn no_matches_model(
         hint_numbers: true,
         scrollbar: false,
     };
-    let budget = title_budget(windowing, profile);
+    let budget = title_budget(windowing, profile, false);
     let mut text = TextBackend::Bitmap;
     let (title, band) = compose_title(
         "no matches",
@@ -3088,6 +3144,15 @@ pub fn render(
     let scale = scale.max(1);
     let lw = width / scale;
     let lh = height / scale;
+    // The content column (list-scroll revision, 2026-11-30): the bar's
+    // own strip is the only part the rows never paint into, so every
+    // row, title, hint and continuation element lays out against this
+    // narrower width while the card's fill and border still span `lw`.
+    let cw = if model.scrollbar.is_some() {
+        lw.saturating_sub(SCROLLBAR_GUTTER)
+    } else {
+        lw
+    };
     // The shape the model was built under: every radius and rhythm
     // below reads the profile, so the render always matches the
     // geometry `row_at` addresses (the constants are only the default
@@ -3301,7 +3366,7 @@ pub fn render(
                     palette.text,
                     left,
                     baseline,
-                    lw.saturating_sub(PAD_X),
+                    cw.saturating_sub(PAD_X),
                 );
             }
         }
@@ -3316,7 +3381,7 @@ pub fn render(
     let strip = strip_height_at(&model.query, rhythm, cell);
     if let Some(query) = &model.query {
         let strip_y = rhythm.pad_y + label_line + STRIP_PAD_Y;
-        let title_edge = lw.saturating_sub(PAD_X + hint_band_width(model.hint_numbers, cell));
+        let title_edge = cw.saturating_sub(PAD_X + hint_band_width(model.hint_numbers, cell));
         let title_x = PAD_X + ICON + ICON_GAP;
         let text_end = match &mut text {
             TextBackend::Bitmap => {
@@ -3363,7 +3428,7 @@ pub fn render(
         // height; static, the motion vocabulary's one-line budget
         // spent elsewhere.
         let caret_x = text_end + STRIP_CARET_GAP;
-        if caret_x + STRIP_CARET_W <= lw {
+        if caret_x + STRIP_CARET_W <= cw {
             for ly in strip_y..strip_y + cell {
                 for dy in 0..scale {
                     let y = ly * scale + dy;
@@ -3380,21 +3445,23 @@ pub fn render(
     for (index, row) in model.rows.iter().enumerate() {
         let top =
             rhythm.pad_y + label_line + strip + index as u32 * (rhythm.row_h + rhythm.row_gap);
-        // Continuation row: the `…` glyph card-centered on the titles'
-        // own line. Re-pinned 2026-11-14 (more-tile-prominence.md §5
-        // L1+L2): the glyph moved from the muted derivation to the full
-        // text ink (the hint color never survived a light-backdrop
-        // glance (3.60:1, below AA)) and the row's pip territory now
-        // carries the hidden count, muted like every pip. Nothing else
-        // paints on this row: no band, no icon, no title, no hint. The
-        // glyph paints `TEXT_W` wide, so
-        // its box centers on `TEXT_W` exactly as `dots_y` centers on
-        // `TEXT_H`; centering on the font cell biased the ink 2 px right
-        // of the card's center line. Frozen 2026-11-08 on the LV3 sheet
-        // after a two-round preview loop (the TH4 pattern): card-centered
-        // placement and the font's own glyph at text scale stand as
-        // built: the native-resolution round passed both palettes over
-        // both backdrops at even perceived weight.
+        // Continuation row: the `…` glyph centered on the content
+        // column's title line. Re-pinned 2026-11-14
+        // (more-tile-prominence.md §5 L1+L2): the glyph moved from the
+        // muted derivation to the full text ink (the hint color never
+        // survived a light-backdrop glance (3.60:1, below AA)) and the
+        // row's pip territory now carries the hidden count, muted like
+        // every pip. Nothing else paints on this row: no band, no icon,
+        // no title, no hint. The glyph paints `TEXT_W` wide, so its box
+        // centers on `TEXT_W` exactly as `dots_y` centers on `TEXT_H`;
+        // centering on the font cell biased the ink 2 px right of the
+        // content column's center line. Frozen 2026-11-08 on the LV3
+        // sheet after a two-round preview loop (the TH4 pattern): the
+        // content column's center (the card's own before the bar's
+        // column, list-scroll revision 2026-11-30) and the font's own
+        // glyph at text scale stand as built: the native-resolution
+        // round passed both palettes over both backdrops at even
+        // perceived weight.
         if row.handle.is_none() {
             // A titled addressable-nothing is the no-matches verdict
             // (`type-filter`): its words paint in the muted derivation (
@@ -3436,7 +3503,7 @@ pub fn render(
                             palette.muted,
                             verdict_x,
                             baseline,
-                            lw.saturating_sub(PAD_X),
+                            cw.saturating_sub(PAD_X),
                         );
                     }
                 }
@@ -3444,7 +3511,7 @@ pub fn render(
             }
             match &mut text {
                 TextBackend::Bitmap => {
-                    let dots_x = lw.saturating_sub(cell) / 2;
+                    let dots_x = cw.saturating_sub(cell) / 2;
                     let dots_y = top + rhythm.row_h.saturating_sub(cell) / 2;
                     draw_glyph(
                         canvas,
@@ -3457,12 +3524,12 @@ pub fn render(
                     );
                 }
                 TextBackend::System { system, query } => {
-                    // The font's own `…` on the card-centered line: the
-                    // measured ink centers on the card (the LV3
-                    // card-centered rule, now against real metrics),
+                    // The font's own `…` on the content column's center:
+                    // the measured ink centers on the titles' column (the
+                    // LV3 card-centered rule, now against real metrics),
                     // the baseline by the ink box.
                     let run = system.shape("…", *query, scale, cell as f32);
-                    let dots_x = lw.saturating_sub(run.width_px.ceil() as u32) / 2;
+                    let dots_x = cw.saturating_sub(run.width_px.ceil() as u32) / 2;
                     let baseline =
                         top + crate::text::centering(run.ascent_px, run.descent_px, rhythm.row_h);
                     paint_run(
@@ -3474,7 +3541,7 @@ pub fn render(
                         palette.text,
                         dots_x,
                         baseline,
-                        lw,
+                        cw,
                     );
                 }
             }
@@ -3488,7 +3555,7 @@ pub fn render(
                 let pips = row.count.min(PIP_MAX) as u32;
                 let pip_y = top + rhythm.row_h - rhythm.row_pad_y - PIP_SIDE;
                 let span = (pips - 1) * PIP_STEP;
-                let first_x = lw / 2 - span / 2 - PIP_SIDE / 2;
+                let first_x = cw / 2 - span / 2 - PIP_SIDE / 2;
                 paint_pips(canvas, stride, scale, first_x, pip_y, pips, palette.muted);
             }
             continue;
@@ -3503,11 +3570,11 @@ pub fn render(
             // profile's `pad_y + SELECT_INSET ≥ radius` holds the band
             // clear of the card's corner arcs, so the card mask
             // doesn't ride along.
-            let band_w = lw.saturating_sub(2 * SELECT_INSET);
+            let band_w = cw.saturating_sub(2 * SELECT_INSET);
             for ly in top..top + rhythm.row_h {
                 for dy in 0..scale {
                     let y = ly * scale + dy;
-                    for lx in SELECT_INSET..lw.saturating_sub(SELECT_INSET) {
+                    for lx in SELECT_INSET..cw.saturating_sub(SELECT_INSET) {
                         let cov = shape_cov(
                             lx - SELECT_INSET,
                             ly - top,
@@ -3577,7 +3644,7 @@ pub fn render(
         // TEXT_H cell's top y, on System the shaped run's baseline
         // (each backend's own anchor) and `title_end` is where the
         // title's ink stopped (the caret's clearing measures from it).
-        let title_edge = lw.saturating_sub(PAD_X + hint_band_width(model.hint_numbers, cell));
+        let title_edge = cw.saturating_sub(PAD_X + hint_band_width(model.hint_numbers, cell));
         let title_x = cell_x + ICON + ICON_GAP;
         let (text_line_y, title_end) = match &mut text {
             TextBackend::Bitmap => {
@@ -3673,7 +3740,7 @@ pub fn render(
         if model.hint_numbers
             && let Some(label) = row.hint.map(RowHint::digit)
         {
-            let band_right = lw.saturating_sub(PAD_X);
+            let band_right = cw.saturating_sub(PAD_X);
             match &mut text {
                 TextBackend::Bitmap => {
                     let mut hx = band_right.saturating_sub(label.chars().count() as u32 * cell);
@@ -14012,41 +14079,199 @@ mod tests {
     }
 
     #[test]
-    fn the_thumb_paints_in_the_muted_ink_and_nowhere_else() {
-        // Criterion 4: the same model with and without the bar differs
-        // only inside the thumb's rectangle, and the thumb's interior is
-        // the palette's muted at full coverage on both polarities.
+    fn the_thumb_paints_in_the_muted_ink_and_the_gutter_stays_clear() {
+        // Criterion 4: the thumb's interior is the palette's muted at
+        // full coverage on both polarities, and no row ink enters the
+        // bar's own column.
         let model = barred_model(20, 8, true).expect("model");
-        let bare = barred_model(20, 8, false).expect("model");
         let bar = model.scrollbar.expect("bar");
         let (left, top, right, bottom) = bar.thumb;
+        assert!(
+            left >= model.content_width(),
+            "the thumb sits inside the gutter"
+        );
         for palette in [Palette::dark(), Palette::light()] {
-            let (with_bar, stride) = rendered_with(&model, 2, &palette);
-            let (without, _) = rendered_with(&bare, 2, &palette);
-            let mut differed = 0;
-            for y in 0..model.height * 2 {
-                for x in 0..model.width * 2 {
-                    if pixel(&with_bar, stride, x, y) == pixel(&without, stride, x, y) {
-                        continue;
-                    }
-                    differed += 1;
-                    let (lx, ly) = (x / 2, y / 2);
-                    assert!(
-                        (left..right).contains(&lx) && (top..bottom).contains(&ly),
-                        "a pixel outside the thumb changed at ({lx}, {ly}); thumb {bar:?}"
-                    );
-                }
-            }
-            assert!(differed > 0, "the bar painted nothing");
+            let (image, stride) = rendered_with(&model, 2, &palette);
             // The interior, past the rounded ends: full-coverage muted.
             let mid_y = (top + bottom) / 2;
             let mid_x = (left + right) / 2;
             assert_eq!(
-                pixel(&with_bar, stride, mid_x * 2, mid_y * 2),
+                pixel(&image, stride, mid_x * 2, mid_y * 2),
                 palette.muted,
                 "the thumb's ink is the hint digits' muted color"
             );
+            // Every gutter pixel outside the thumb is the card fill: the
+            // rows and the selection band never paint there. The card's
+            // border and corner arcs are the card's own edge, outside
+            // the probe.
+            let clear_y = model.height / 2;
+            assert!(
+                !(top..bottom).contains(&clear_y),
+                "the probe y is outside the head thumb"
+            );
+            let fill = pixel(&image, stride, (left + 1) * 2, clear_y * 2);
+            let inset = (model.profile.radius + BORDER) * 2;
+            for y in inset..model.height * 2 - inset {
+                if (top * 2..bottom * 2).contains(&y) {
+                    continue;
+                }
+                for x in left * 2..right * 2 {
+                    assert_eq!(
+                        pixel(&image, stride, x, y),
+                        fill,
+                        "gutter ink outside the thumb at ({}, {})",
+                        x / 2,
+                        y / 2
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn a_barred_card_widens_by_its_column() {
+        // Criterion 14: the gutter is exactly its constant, and the
+        // content column keeps the width the same card has without it.
+        let barred = barred_model(20, 8, true).expect("model");
+        let bare = barred_model(20, 8, false).expect("model");
+        assert_eq!(barred.width, bare.width + SCROLLBAR_GUTTER);
+        assert_eq!(barred.content_width(), bare.width);
+        // A list that fits carries no bar and no column.
+        let fits = barred_model(10, 8, true).expect("model");
+        assert!(fits.scrollbar.is_none());
+        assert_eq!(fits.content_width(), fits.width);
+    }
+
+    #[test]
+    fn the_ceiling_covers_the_bar_column_and_the_floor_still_wins() {
+        let profile = StyleProfile::default();
+        let ceiling = 500u32;
+        let (rows, mut bands) = bar_rows(20);
+        // A band wide enough that the ceiling, not the content, settles
+        // the width.
+        bands.iter_mut().for_each(|band| *band = 600);
+        let windowing = |scrollbar: bool, floor: Option<u32>| Windowing {
+            rows: 8,
+            width_floor: floor,
+            width_ceil: Some(ceiling),
+            prev: None,
+            hint_numbers: true,
+            scrollbar,
+        };
+        let barred = finish_model(
+            rows.clone(),
+            0,
+            windowing(true, None),
+            profile,
+            bands.clone(),
+        )
+        .expect("model");
+        let bare = finish_model(
+            rows.clone(),
+            0,
+            windowing(false, None),
+            profile,
+            bands.clone(),
+        )
+        .expect("model");
+        assert_eq!(barred.width, ceiling, "the ceiling caps the whole card");
+        assert_eq!(bare.width, ceiling);
+        assert_eq!(
+            title_budget(windowing(true, None), profile, true) + SCROLLBAR_GUTTER,
+            title_budget(windowing(false, None), profile, false),
+            "the column comes out of the title budget under a ceiling"
+        );
+        // The resolved floor wins over the ceiling, gutter included.
+        let floored = finish_model(
+            rows,
+            0,
+            windowing(true, Some(ceiling + 120)),
+            profile,
+            bands,
+        )
+        .expect("model");
+        assert_eq!(floored.width, ceiling + 120);
+    }
+
+    #[test]
+    fn the_gutter_addresses_no_row() {
+        let model = barred_model(20, 8, true).expect("model");
+        let scale = 2;
+        let cw = model.content_width();
+        let row_y = (PAD_Y + ROW_H / 2) as f64 * scale as f64;
+        let gutter_x = (cw + 4) as f64 * scale as f64;
+        assert_eq!(model.row_at(gutter_x, row_y, scale), None);
+        assert_eq!(model.close_zone_at(gutter_x, row_y, scale), None);
+        // Just inside the content column still addresses the row.
+        let content_x = (cw - 4) as f64 * scale as f64;
+        assert!(
+            model.row_at(content_x, row_y, scale).is_some(),
+            "the content column still addresses its row"
+        );
+        // The bar itself remains grabbable.
+        let bar = model.scrollbar.expect("bar");
+        let thumb_y = ((bar.thumb.1 + bar.thumb.3) / 2) as f64 * scale as f64;
+        let thumb_x = ((bar.thumb.0 + bar.thumb.2) / 2) as f64 * scale as f64;
+        assert!(model.scrollbar_at(thumb_x, thumb_y, scale));
+    }
+
+    #[test]
+    fn the_selection_band_ends_at_the_content_column() {
+        let mut model = barred_model(20, 8, true).expect("model");
+        model.rows[0].selected = true;
+        let palette = Palette::dark();
+        let (canvas, stride) = rendered_with(&model, 2, &palette);
+        let cw = model.content_width();
+        let mid_y = (PAD_Y + ROW_H / 2) * 2;
+        let mut max_x = 0;
+        for x in 0..model.width * 2 {
+            if pixel(&canvas, stride, x, mid_y) == palette.selected_bg {
+                max_x = x;
+            }
+        }
+        assert_eq!(
+            max_x,
+            (cw - SELECT_INSET) * 2 - 1,
+            "the band stops at the content column's inset"
+        );
+        assert!(max_x < cw * 2, "the band never enters the gutter");
+    }
+
+    #[test]
+    fn the_continuation_dots_center_on_the_content_column() {
+        // The `…` glyph centers on the content column, not the wider
+        // card: the gutter must not shift the rows' visual center.
+        let model = barred_model_at(20, 8, 10, true).expect("model");
+        assert!(model.viewport.top, "the fixture shows a top `…` row");
+        let (canvas, stride) = rendered(&model, 2);
+        let palette = Palette::dark();
+        let cw = model.content_width();
+        let dots_x = (cw - TEXT_W) / 2;
+        let block = TEXT_W * 2 / GLYPH_W;
+        let mut ink: Vec<u32> = Vec::new();
+        for y in (PAD_Y * 2)..(PAD_Y + ROW_H) * 2 {
+            for x in 0..cw * 2 {
+                if pixel(&canvas, stride, x, y) == palette.text {
+                    ink.push(x);
+                }
+            }
+        }
+        assert!(!ink.is_empty(), "the dots row paints full-ink dots");
+        ink.sort_unstable();
+        ink.dedup();
+        let cols: Vec<u32> = (0..8)
+            .filter(|col| ELLIPSIS_GLYPH[5] & (1 << col) != 0)
+            .collect();
+        assert_eq!(
+            ink[0],
+            dots_x * 2 + cols[0] * block,
+            "the leftmost dot opens the glyph box at the content column's center"
+        );
+        assert_eq!(
+            ink[ink.len() - 1],
+            dots_x * 2 + (cols[cols.len() - 1] + 1) * block - 1,
+            "the rightmost dot closes the glyph box at the content column's center"
+        );
     }
 
     #[test]
