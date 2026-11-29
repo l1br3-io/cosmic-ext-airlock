@@ -562,10 +562,6 @@ fn manage_config(uninstall: bool, locations: &Locations) -> Result<String, Strin
 ///
 /// Returns a human-readable diagnostic when the locations can't be resolved,
 /// the starter can't be written, or no application opens the file.
-#[expect(
-    dead_code,
-    reason = "the command that reaches it lands in the next commit"
-)]
 pub fn open_config() -> Result<(), String> {
     let locations = default_locations()?;
     ensure_config(&locations)?;

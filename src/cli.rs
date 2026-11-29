@@ -28,6 +28,9 @@ pub enum Command {
     /// Debug: print toplevels, workspaces, the active (visible)
     /// workspaces, and the monitor each toplevel or workspace is on.
     List,
+    /// Open the settings file in the desktop's default application,
+    /// creating the starter when it is missing.
+    Config,
     /// Print the binary name and version.
     Version,
 }
@@ -75,6 +78,7 @@ pub fn parse(args: &[String]) -> Result<Command, ParseError> {
             Ok(Command::Install { uninstall })
         }
         "list" => no_extra_args(rest).map(|()| Command::List),
+        "config" => no_extra_args(rest).map(|()| Command::Config),
         "--version" => no_extra_args(rest).map(|()| Command::Version),
         unknown => Err(ParseError::Unknown(unknown.to_string())),
     }
@@ -107,6 +111,7 @@ commands:
   quick-toggle                switch to the previous window without the overlay
   install [--uninstall]       take over (or restore) the Alt+Tab keybind
   list                        print toplevels, workspaces, the active (visible) workspaces, and the monitor each is on
+  config                      open the settings file in your default app (creates the starter when missing)
   --version                   print the binary name and version
 "
 }
@@ -137,6 +142,19 @@ mod tests {
     #[test]
     fn parses_list() {
         assert_eq!(parse(&args(&["list"])), Ok(Command::List));
+    }
+
+    #[test]
+    fn parses_config() {
+        assert_eq!(parse(&args(&["config"])), Ok(Command::Config));
+    }
+
+    #[test]
+    fn extra_arg_after_config_reports_unexpected() {
+        assert_eq!(
+            parse(&args(&["config", "--path"])),
+            Err(ParseError::Unexpected("--path".to_string()))
+        );
     }
 
     #[test]
@@ -302,6 +320,20 @@ mod tests {
     }
 
     #[test]
+    fn usage_names_the_config_command() {
+        let line = usage()
+            .lines()
+            .find(|line| line.trim_start().starts_with("config "))
+            .expect("usage names the config command");
+        assert!(
+            line.contains("settings file")
+                && line.contains("default app")
+                && line.contains("creates the starter when missing"),
+            "got {line:?}"
+        );
+    }
+
+    #[test]
     fn usage_lists_every_subcommand() {
         let usage = usage();
         for name in [
@@ -315,6 +347,7 @@ mod tests {
             "quick-toggle",
             "install",
             "list",
+            "config",
             "--version",
         ] {
             assert!(usage.contains(name), "usage is missing `{name}`");
