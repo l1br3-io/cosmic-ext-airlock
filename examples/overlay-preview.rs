@@ -979,6 +979,42 @@ fn windowed(
     }
 }
 
+/// A tall card under a width ceiling, composed the way `overlay_model`
+/// composes it (max-width X4): the title budget is the ceiling minus the
+/// card's chrome, the widest title elides to it, and the card is exactly
+/// the ceiling.
+fn capped(
+    title: &str,
+    icon: Option<Rc<IconBitmap>>,
+    ceiling: u32,
+    profile: ui::StyleProfile,
+) -> OverlayModel {
+    let cell = profile.text.cell();
+    let chrome = 2 * ui::PAD_X + ui::ICON + ui::ICON_GAP + ui::HINT_GAP + ui::HINT_COLS * cell;
+    let cap = ceiling.saturating_sub(chrome) / cell;
+    let full = ui::fold_title(title);
+    let shown = if full.chars().count() as u32 > cap {
+        let keep: String = full.chars().take(cap.saturating_sub(1) as usize).collect();
+        format!("{keep}\u{2026}")
+    } else {
+        full
+    };
+    OverlayModel {
+        workspace: String::new(),
+        rows: vec![row(&shown, icon, true)],
+        width: ceiling,
+        height: 2 * ui::PAD_Y + ui::ROW_H,
+        viewport: ui::visible_window(1, 0, ui::DEFAULT_ROWS, None),
+        profile,
+        horizontal: false,
+        hint_numbers: true,
+        // Vertical cards paint no caption.
+        caption: String::new(),
+        query: None,
+        hovered: None,
+    }
+}
+
 /// [`sized`], under an explicit profile — the geometry sheet sizes its
 /// cards at every style × density combination.
 fn sized_profile(mut model: OverlayModel, profile: ui::StyleProfile) -> OverlayModel {
@@ -1155,6 +1191,28 @@ fn scenarios(
         palette: base,
     })
     .collect::<Vec<_>>();
+    // The width ceiling (max-width X4): one long title under a 600 px
+    // ceiling beside its uncapped card, so the elision it costs reads
+    // at a glance.
+    let long = "Quarterly review - compiled notes and appendix three";
+    let uncapped_title = format!(
+        "{}\u{2026}",
+        long.chars()
+            .take(ui::MAX_COLS as usize - 1)
+            .collect::<String>()
+    );
+    sheet.push(Scenario {
+        model: sized(OverlayModel {
+            workspace: String::new(),
+            rows: vec![row(&uncapped_title, icons[0].clone(), true)],
+            ..single()
+        }),
+        palette: base,
+    });
+    sheet.push(Scenario {
+        model: capped(long, icons[0].clone(), 600, ui::StyleProfile::default()),
+        palette: base,
+    });
     // The querying family (`type-filter`, TF3): the strip over a
     // narrowed list, the overflowing tail, and the no-matches verdict —
     // judged like every other scenario on both polarities.

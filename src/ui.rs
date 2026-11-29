@@ -391,6 +391,17 @@ pub const fn band_width(slots: u32) -> u32 {
         CAPTION_FLOOR_W
     }
 }
+/// The horizontal card's width: its tile shape, never below the
+/// session's floor. The ceiling is accepted and ignored (max-width,
+/// 2026-11-29): [`CAPTION_FLOOR_W`] is [`CARD_FLOOR_W`] by the
+/// compile-time pin below, and the minimum wins, so a ceiling is never
+/// below the strip's own floor; its tiles are content above that, and a
+/// ceiling never removes or clips one. Bounding `columns` is the honest
+/// knob for a narrower strip.
+fn strip_width(shape: u32, floor: Option<u32>, _ceiling: Option<u32>) -> u32 {
+    let floor = floor.unwrap_or(0);
+    if shape > floor { shape } else { floor }
+}
 /// The width floor both card presentations carry, logical px: below it
 /// the card reads as a strip rather than a card. Re-decided 2026-11-29
 /// (the owner's eye on the installed default): the vertical card had
@@ -2066,7 +2077,11 @@ pub fn overlay_model_horizontal(
     // widens, the tiles stay left-aligned in the air it buys. The caption
     // names the selected window: the commit target of a flat band is
     // always a window.
-    let width = band_width(slots as u32).max(banding.width_floor.unwrap_or(0));
+    let width = strip_width(
+        band_width(slots as u32),
+        banding.width_floor,
+        banding.width_ceil,
+    );
     let caption = compose_caption_at(
         rows.iter()
             .find(|row| row.selected)
@@ -2314,7 +2329,11 @@ pub fn overlay_model_grouped_horizontal(
     // the strip is showing now, floored at the caption's guarantee and
     // (when the session carries one) the `width`/`min-width` floor;
     // the floor only widens, the strip stays left-aligned in it.
-    let width = band_width(width_slots as u32).max(banding.width_floor.unwrap_or(0));
+    let width = strip_width(
+        band_width(width_slots as u32),
+        banding.width_floor,
+        banding.width_ceil,
+    );
     // The caption names the commit target: a window tile's own title;
     // an app tile's MRU-front window's title (committing the app
     // activates that window; the parent row's handle is that window,
@@ -7174,6 +7193,34 @@ mod tests {
         prev: Option<Viewport>,
     ) -> Option<OverlayModel> {
         build_band_at_hints(snap, selected, tiles, prev, true)
+    }
+
+    /// [`build_band_at_hints`] with the session's width ceiling carried
+    /// (max-width X4: the strip ignores it).
+    fn build_band_capped(
+        snap: &Snapshot,
+        selected: Handle,
+        tiles: usize,
+        width_ceil: Option<u32>,
+    ) -> Option<OverlayModel> {
+        overlay_model_horizontal(
+            snap,
+            &snap.visible,
+            selected,
+            Scope::CurrentWorkspace,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Banding {
+                tiles,
+                width_floor: None,
+                width_ceil,
+                prev: None,
+                hint_numbers: true,
+            },
+            TextBackend::Bitmap,
+        )
     }
 
     #[test]
@@ -12203,6 +12250,43 @@ mod tests {
         )
     }
 
+    /// [`build_strip_floored`] with the session's width ceiling carried
+    /// (max-width X4: the strip ignores it).
+    fn build_strip_capped(
+        snap: &Snapshot,
+        sequence: &[usize],
+        selected: usize,
+        width_slots: usize,
+        tiles: usize,
+        width_ceil: Option<u32>,
+    ) -> Option<OverlayModel> {
+        let tree = crate::switcher::Grouping::new(
+            &snap.toplevels,
+            &snap.workspaces,
+            &snap.visible,
+            Scope::CurrentWorkspace,
+        );
+        overlay_model_grouped_horizontal(
+            &tree,
+            sequence,
+            selected,
+            width_slots,
+            snap,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Banding {
+                tiles,
+                width_floor: None,
+                width_ceil,
+                prev: None,
+                hint_numbers: true,
+            },
+            TextBackend::Bitmap,
+        )
+    }
+
     /// The grouped fixture's tree indices: [P-a1, C-a1, C-a2, L-b, L-u]
     /// over [`grouped_snap`]: the closed strip [0, 3, 4] (the level-1
     /// rows), the open strip [1, 2, 3, 4] (a's run at a's slot).
@@ -12550,6 +12634,24 @@ mod tests {
         let over =
             build_strip_floored(&snap, &closed, 0, 4, 8, Some(900)).expect("eligible windows");
         assert_eq!(over.width, 900, "the floor above widens");
+    }
+
+    #[test]
+    fn a_max_width_ceiling_never_changes_the_strip() {
+        // One pin (max-width X4): the tile shape's caption floor and the
+        // structural floor are one constant, and the minimum wins, so a
+        // ceiling has nothing to bind on the strip. `columns = 12`: the
+        // flat band and the grouped strip are identical with and
+        // without a ceiling.
+        let snap = band_snapshot(12);
+        let plain = build_band_capped(&snap, Handle(2), 12, None).expect("eligible");
+        let capped = build_band_capped(&snap, Handle(2), 12, Some(600)).expect("eligible");
+        assert_eq!(capped, plain, "the flat strip ignores the ceiling");
+
+        let (snap, _closed, open) = combined_fixture();
+        let plain = build_strip_capped(&snap, &open, 1, 12, 12, None).expect("eligible");
+        let capped = build_strip_capped(&snap, &open, 1, 12, 12, Some(600)).expect("eligible");
+        assert_eq!(capped, plain, "the grouped strip ignores the ceiling");
     }
 
     #[test]
