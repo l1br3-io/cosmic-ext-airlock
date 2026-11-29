@@ -583,7 +583,8 @@ const MAX_WIDTH_PROBLEM: &str = "`max-width` must be \"auto\", a percentage like
 /// Parses one card-width key: `"auto"`, a whole number of pixels, or a
 /// percentage like `"100%"`: the percentage 1..=100 (the card is
 /// centered, so 100 is the whole output) and the pixel count 1 at
-/// least (a floor of zero sizes nothing). A missing key is `auto`.
+/// least (a floor of zero sizes nothing). A string may carry its unit,
+/// so `"800px"` reads as the bare `800`. A missing key is `auto`.
 fn width_key(
     value: Option<&toml::Value>,
     problem: &'static str,
@@ -591,20 +592,31 @@ fn width_key(
     let Some(value) = value else {
         return Ok(WidthSetting::Auto);
     };
+    let invalid = || SettingsError::InvalidFile { problem };
     match value.as_str() {
         Some("auto") => Ok(WidthSetting::Auto),
-        Some(percent) => percent
-            .strip_suffix('%')
-            .and_then(|digits| digits.parse::<u32>().ok())
-            .filter(|percent| (1..=100).contains(percent))
-            .map(WidthSetting::Percent)
-            .ok_or(SettingsError::InvalidFile { problem }),
+        // A quoted value carries its unit, a percentage or a `px` count.
+        // A quoted bare number stays a type error, like `rows = "8"`.
+        Some(text) => match text.strip_suffix('%') {
+            Some(digits) => digits
+                .parse::<u32>()
+                .ok()
+                .filter(|percent| (1..=100).contains(percent))
+                .map(WidthSetting::Percent)
+                .ok_or_else(invalid),
+            None => text
+                .strip_suffix("px")
+                .and_then(|digits| digits.parse::<u32>().ok())
+                .filter(|px| *px >= 1)
+                .map(WidthSetting::Px)
+                .ok_or_else(invalid),
+        },
         None => value
             .as_integer()
             .and_then(|px| u32::try_from(px).ok())
             .filter(|px| *px >= 1)
             .map(WidthSetting::Px)
-            .ok_or(SettingsError::InvalidFile { problem }),
+            .ok_or_else(invalid),
     }
 }
 
@@ -2277,6 +2289,28 @@ isolated = false
     }
 
     #[test]
+    fn parse_reads_a_px_suffixed_pixel_count() {
+        // A quoted count may carry its unit: `"800px"` reads as the bare
+        // 800 beside it, on each of the three width keys.
+        let settings = Settings::parse(b"width = \"800px\"\n").expect("valid width value");
+        assert_eq!(settings.width, WidthSetting::Px(800));
+        let settings = Settings::parse(b"min-width = \"800px\"\n").expect("valid min-width value");
+        assert_eq!(settings.min_width, WidthSetting::Px(800));
+        let settings = Settings::parse(b"max-width = \"800px\"\n").expect("valid max-width value");
+        assert_eq!(settings.max_width, WidthSetting::Px(800));
+    }
+
+    #[test]
+    fn a_px_suffixed_min_width_keeps_the_rest_of_the_file() {
+        // The edit that once cost a whole config: `min-width = "800px"`
+        // beside `grouping = true` parses, and the grouping lands with it.
+        let config = b"min-width = \"800px\"\ngrouping = true\n";
+        let settings = Settings::parse(config).expect("valid config");
+        assert_eq!(settings.min_width, WidthSetting::Px(800));
+        assert!(settings.grouping);
+    }
+
+    #[test]
     fn parse_reads_the_max_width_key() {
         // The ceiling shares the floor's syntax; a missing key is Auto
         // by the default test below.
@@ -2316,19 +2350,22 @@ isolated = false
     #[test]
     fn parse_rejects_width_values_out_of_domain() {
         // A percentage past 100, a zero of either form, a negative, a
-        // quoted pixel count, a float, a bool: named per key, never
-        // clamped.
+        // quoted count without its unit, a count split from its unit, a
+        // float, a bool: named per key, never clamped.
         for (config, problem) in [
             (&b"width = \"101%\"\n"[..], WIDTH_PROBLEM),
             (b"width = \"0%\"\n", WIDTH_PROBLEM),
             (b"width = 0\n", WIDTH_PROBLEM),
+            (b"width = \"0px\"\n", WIDTH_PROBLEM),
             (b"width = -640\n", WIDTH_PROBLEM),
             (b"width = \"640\"\n", WIDTH_PROBLEM),
             (b"width = 640.5\n", WIDTH_PROBLEM),
             (b"width = true\n", WIDTH_PROBLEM),
             (b"min-width = \"200%\"\n", MIN_WIDTH_PROBLEM),
             (b"min-width = 0\n", MIN_WIDTH_PROBLEM),
+            (b"min-width = \"800 px\"\n", MIN_WIDTH_PROBLEM),
             (b"min-width = \"auto-ish\"\n", MIN_WIDTH_PROBLEM),
+            (b"max-width = \"px\"\n", MAX_WIDTH_PROBLEM),
             (b"max-width = \"0%\"\n", MAX_WIDTH_PROBLEM),
             (b"max-width = \"101%\"\n", MAX_WIDTH_PROBLEM),
             (b"max-width = 0\n", MAX_WIDTH_PROBLEM),
