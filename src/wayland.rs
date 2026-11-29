@@ -320,7 +320,7 @@ fn blur_capable(flags: WEnum<blur_manager::Capability>) -> bool {
 enum BlurRequest {
     /// `get_background_effect`: the surface's effect object.
     GetEffect,
-    /// `set_blur_region` over the whole card, in buffer pixels.
+    /// `set_blur_region` over the whole card, in surface-local pixels.
     Region { width: u32, height: u32 },
     /// `destroy` on the effect object.
     Destroy,
@@ -336,16 +336,17 @@ enum BlurRequest {
 struct BlurPlan {
     /// Whether the effect object exists.
     created: bool,
-    /// The card whose region was last sent, in buffer pixels.
+    /// The card whose region was last sent, in surface-local pixels.
     sent: Option<(u32, u32)>,
 }
 
 impl BlurPlan {
     /// The requests one update owes, in order: `width × height` is the
-    /// card in logical pixels and `scale` the device pixels each covers,
-    /// because the protocol defines the region in surface-local (buffer)
-    /// coordinates.
-    fn update(&mut self, frosted: bool, width: u32, height: u32, scale: u32) -> Vec<BlurRequest> {
+    /// card in logical pixels, which are the protocol's surface-local
+    /// coordinates. The core protocol keeps surface-local coordinates
+    /// apart from buffer scale and transform, so the numbers are the
+    /// card's own whatever render scale its buffer carries.
+    fn update(&mut self, frosted: bool, width: u32, height: u32) -> Vec<BlurRequest> {
         if !frosted {
             return Vec::new();
         }
@@ -354,13 +355,9 @@ impl BlurPlan {
             self.created = true;
             requests.push(BlurRequest::GetEffect);
         }
-        let card = (width.saturating_mul(scale), height.saturating_mul(scale));
-        if self.sent != Some(card) {
-            self.sent = Some(card);
-            requests.push(BlurRequest::Region {
-                width: card.0,
-                height: card.1,
-            });
+        if self.sent != Some((width, height)) {
+            self.sent = Some((width, height));
+            requests.push(BlurRequest::Region { width, height });
         }
         requests
     }
@@ -1772,7 +1769,7 @@ impl Overlay {
             mode,
             scale,
         });
-        self.request_blur(frosted, width, height, scale);
+        self.request_blur(frosted, width, height);
         if !first && unchanged {
             self.draw(system);
         } else {
@@ -1785,11 +1782,11 @@ impl Overlay {
     /// Asks the compositor to blur behind a frosted card, as
     /// [`BlurPlan`] says: nothing on a session that bound no manager, and
     /// nothing from a card that is solid.
-    fn request_blur(&mut self, frosted: bool, width: u32, height: u32, scale: u32) {
+    fn request_blur(&mut self, frosted: bool, width: u32, height: u32) {
         let Some(blur) = self.blur.as_mut().filter(|_| frosted) else {
             return;
         };
-        for request in blur.plan.update(frosted, width, height, scale) {
+        for request in blur.plan.update(frosted, width, height) {
             blur.send(request, self.layer.wl_surface());
         }
     }
@@ -2986,22 +2983,24 @@ mod tests {
 
     #[test]
     fn a_frosted_card_asks_for_the_effect_once_then_its_whole_region() {
-        // The card is 316 × 584 logical px at render scale 2: 632 × 1168
-        // buffer px, the units the region is defined in (surface-local).
+        // The card is 316 × 584 logical px. The region is surface-local,
+        // which the core protocol defines as the surface's own
+        // coordinates, apart from the buffer scale: the same numbers
+        // whatever render scale the card's buffer carries.
         let mut plan = BlurPlan::default();
         assert_eq!(
-            plan.update(true, 316, 584, 2),
+            plan.update(true, 316, 584),
             vec![
                 GetEffect,
                 Region {
-                    width: 632,
-                    height: 1168
+                    width: 316,
+                    height: 584
                 }
             ],
             "the first update: the effect object, then the whole card"
         );
         assert!(
-            plan.update(true, 316, 584, 2).is_empty(),
+            plan.update(true, 316, 584).is_empty(),
             "a same-sized redraw asks nothing"
         );
     }
@@ -3009,31 +3008,31 @@ mod tests {
     #[test]
     fn a_resized_card_re_sends_its_region_and_never_the_effect() {
         let mut plan = BlurPlan::default();
-        let _ = plan.update(true, 316, 584, 2);
+        let _ = plan.update(true, 316, 584);
         assert_eq!(
-            plan.update(true, 316, 420, 2),
+            plan.update(true, 316, 420),
             vec![Region {
-                width: 632,
-                height: 840
+                width: 316,
+                height: 420
             }],
             "a shorter card re-sends its new rect"
         );
         assert_eq!(
-            plan.update(true, 400, 420, 2),
+            plan.update(true, 400, 420),
             vec![Region {
-                width: 800,
-                height: 840
+                width: 400,
+                height: 420
             }],
             "a wider one too"
         );
-        assert!(!plan.update(true, 400, 420, 2).contains(&GetEffect));
+        assert!(!plan.update(true, 400, 420).contains(&GetEffect));
     }
 
     #[test]
     fn a_solid_card_asks_nothing_and_destroys_nothing() {
         let mut plan = BlurPlan::default();
-        assert!(plan.update(false, 316, 584, 2).is_empty());
-        assert!(plan.update(false, 500, 584, 2).is_empty());
+        assert!(plan.update(false, 316, 584).is_empty());
+        assert!(plan.update(false, 500, 584).is_empty());
         assert_eq!(
             plan.teardown(),
             None,
@@ -3049,21 +3048,21 @@ mod tests {
         // resize re-sends the card, and the drop destroys the object.
         let mut plan = BlurPlan::default();
         let mut log = Vec::new();
-        log.extend(plan.update(true, 316, 584, 2));
-        log.extend(plan.update(true, 316, 584, 2));
-        log.extend(plan.update(true, 316, 420, 2));
+        log.extend(plan.update(true, 316, 584));
+        log.extend(plan.update(true, 316, 584));
+        log.extend(plan.update(true, 316, 420));
         log.extend(plan.teardown());
         assert_eq!(
             log,
             vec![
                 GetEffect,
                 Region {
-                    width: 632,
-                    height: 1168
+                    width: 316,
+                    height: 584
                 },
                 Region {
-                    width: 632,
-                    height: 840
+                    width: 316,
+                    height: 420
                 },
                 Destroy,
             ]
@@ -3077,14 +3076,14 @@ mod tests {
         // surface, or a session whose first card was solid) still asks
         // for the object before any region.
         let mut plan = BlurPlan::default();
-        assert!(plan.update(false, 316, 584, 2).is_empty());
+        assert!(plan.update(false, 316, 584).is_empty());
         assert_eq!(
-            plan.update(true, 316, 584, 2),
+            plan.update(true, 316, 584),
             vec![
                 GetEffect,
                 Region {
-                    width: 632,
-                    height: 1168
+                    width: 316,
+                    height: 584
                 }
             ]
         );
