@@ -115,6 +115,12 @@ pub struct Settings {
     /// The card's never-below width; same syntax as [`Self::width`],
     /// and the pair collapses to the wider floor at open.
     pub min_width: WidthSetting,
+    /// The card's never-above width; same syntax as [`Self::width`].
+    /// [`WidthSetting::Auto`] (the default) adds no ceiling. A pixel
+    /// count or percentage caps the card, titles eliding to fit, and the
+    /// effective floor wins when the ceiling is below it. Missing key =
+    /// [`WidthSetting::Auto`].
+    pub max_width: WidthSetting,
     /// The custom card/text pair from the paired `card`/`text` keys,
     /// each `0x00RRGGBB` (alpha unreachable by construction) and
     /// contrast-checked against [`ui::CONTRAST_FLOOR`] at parse.
@@ -160,6 +166,7 @@ impl Default for Settings {
             columns: ColumnsSetting::Auto,
             width: WidthSetting::Auto,
             min_width: WidthSetting::Auto,
+            max_width: WidthSetting::Auto,
             pair: None,
             selection: SelectionSetting::Accent,
             font: crate::text::FontSetting::Default,
@@ -350,6 +357,7 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
     };
     let width = width_key(root.get("width"), WIDTH_PROBLEM)?;
     let min_width = width_key(root.get("min-width"), MIN_WIDTH_PROBLEM)?;
+    let max_width = width_key(root.get("max-width"), MAX_WIDTH_PROBLEM)?;
     let card = color_key(
         root.get("card"),
         "`card` must be a string holding a 6-digit hex color",
@@ -456,6 +464,7 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
             columns,
             width,
             min_width,
+            max_width,
             pair,
             selection,
             font,
@@ -485,6 +494,7 @@ fn parse_root(root: &toml::Value) -> Result<Settings, SettingsError> {
         columns,
         width,
         min_width,
+        max_width,
         pair,
         selection,
         font,
@@ -523,6 +533,8 @@ const WIDTH_PROBLEM: &str =
     "`width` must be \"auto\", a percentage like \"100%\" (1–100), or a pixel count (1 at least)";
 /// `min-width`'s twin of [`WIDTH_PROBLEM`].
 const MIN_WIDTH_PROBLEM: &str = "`min-width` must be \"auto\", a percentage like \"100%\" (1–100), or a pixel count (1 at least)";
+/// `max-width`'s twin of [`WIDTH_PROBLEM`].
+const MAX_WIDTH_PROBLEM: &str = "`max-width` must be \"auto\", a percentage like \"100%\" (1–100), or a pixel count (1 at least)";
 
 /// Parses one card-width key: `"auto"`, a whole number of pixels, or a
 /// percentage like `"100%"`: the percentage 1..=100 (the card is
@@ -892,6 +904,7 @@ isolated = false
                 columns: ColumnsSetting::Auto,
                 width: WidthSetting::Auto,
                 min_width: WidthSetting::Auto,
+                max_width: WidthSetting::Auto,
                 pair: None,
                 selection: SelectionSetting::Accent,
                 font: crate::text::FontSetting::Default,
@@ -2097,18 +2110,40 @@ isolated = false
     }
 
     #[test]
+    fn parse_reads_the_max_width_key() {
+        // The ceiling shares the floor's syntax; a missing key is Auto
+        // by the default test below.
+        for (config, max_width) in [
+            (&b"max-width = \"auto\"\n"[..], WidthSetting::Auto),
+            (b"max-width = \"100%\"\n", WidthSetting::Percent(100)),
+            (b"max-width = \"50%\"\n", WidthSetting::Percent(50)),
+            (b"max-width = 640\n", WidthSetting::Px(640)),
+        ] {
+            let settings = Settings::parse(config).expect("valid max-width value");
+            assert_eq!(
+                settings.max_width,
+                max_width,
+                "{}",
+                String::from_utf8_lossy(config)
+            );
+        }
+    }
+
+    #[test]
     fn parse_without_width_keys_defaults_to_auto() {
         // An empty file and a rules-only file alike: no width keys, no
-        // configured floor; the structural floor is geometry, not a
-        // setting.
+        // configured floor or ceiling; the structural floor is geometry,
+        // not a setting.
         assert_eq!(
             Settings::parse(b"").expect("empty").width,
             WidthSetting::Auto
         );
         let rules_only = Settings::parse(b"[[workspace]]\nname = \"a\"\n").expect("valid");
         assert_eq!(rules_only.min_width, WidthSetting::Auto);
+        assert_eq!(rules_only.max_width, WidthSetting::Auto);
         assert_eq!(Settings::default().width, WidthSetting::Auto);
         assert_eq!(Settings::default().min_width, WidthSetting::Auto);
+        assert_eq!(Settings::default().max_width, WidthSetting::Auto);
     }
 
     #[test]
@@ -2127,6 +2162,12 @@ isolated = false
             (b"min-width = \"200%\"\n", MIN_WIDTH_PROBLEM),
             (b"min-width = 0\n", MIN_WIDTH_PROBLEM),
             (b"min-width = \"auto-ish\"\n", MIN_WIDTH_PROBLEM),
+            (b"max-width = \"0%\"\n", MAX_WIDTH_PROBLEM),
+            (b"max-width = \"101%\"\n", MAX_WIDTH_PROBLEM),
+            (b"max-width = 0\n", MAX_WIDTH_PROBLEM),
+            (b"max-width = -640\n", MAX_WIDTH_PROBLEM),
+            (b"max-width = 640.5\n", MAX_WIDTH_PROBLEM),
+            (b"max-width = \"640\"\n", MAX_WIDTH_PROBLEM),
         ] {
             assert_eq!(
                 Settings::parse(config),
@@ -2142,6 +2183,14 @@ isolated = false
         // The last-good contract: an out-of-domain `min-width` beside
         // valid rules yields no settings at all, never a partial set.
         let config = b"min-width = \"101%\"\n\n[[workspace]]\nname = \"code\"\nisolated = false\n";
+        assert!(Settings::parse(config).is_err());
+    }
+
+    #[test]
+    fn a_bad_max_width_fails_the_whole_file() {
+        // The ceiling inherits the last-good contract: one bad value
+        // yields no settings at all, never a partial set.
+        let config = b"max-width = 0\n\n[[workspace]]\nname = \"code\"\nisolated = false\n";
         assert!(Settings::parse(config).is_err());
     }
 
@@ -2534,6 +2583,7 @@ isolated = false
                 columns: ColumnsSetting::Auto,
                 width: WidthSetting::Auto,
                 min_width: WidthSetting::Auto,
+                max_width: WidthSetting::Auto,
                 pair: None,
                 selection: SelectionSetting::Accent,
                 font: crate::text::FontSetting::Default,
