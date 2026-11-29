@@ -13,7 +13,7 @@ use cctk::sctk::seat::keyboard::Keysym;
 use cosmic_client_toolkit as cctk;
 
 use crate::ipc::Direction;
-use crate::switcher::{self, Handle, Listing, Snapshot};
+use crate::switcher::{self, Handle, Listing, Snapshot, WorkspaceId};
 use crate::theme::{Density, Style};
 
 pub use crate::switcher::RowKind;
@@ -1835,11 +1835,12 @@ pub fn band_window(len: usize, sel: usize, tiles: usize, prev: Option<Viewport>)
 /// model reports the window it computed for the session to carry next.
 /// Returns `None` when there is nothing to show: no visible workspace,
 /// no eligible windows, or a selection that is not in the eligible set.
-// Nine render inputs: the text backend joined the seam beside the
-// windowing and the shape profile (the geometry follow's note).
+// Ten render inputs: the workspace domain joined the seam beside the
+// windowing and the shape profile (display-scope, 2026-11-29).
 #[expect(clippy::too_many_arguments)]
 pub fn overlay_model(
     snapshot: &Snapshot,
+    visible: &[WorkspaceId],
     selected: Handle,
     listing: impl Into<Listing>,
     icons: &crate::icons::Cache,
@@ -1849,15 +1850,10 @@ pub fn overlay_model(
     windowing: Windowing,
     mut text: TextBackend<'_>,
 ) -> Option<OverlayModel> {
-    if snapshot.visible.is_empty() {
+    if visible.is_empty() {
         return None;
     }
-    let entries = switcher::eligible(
-        &snapshot.toplevels,
-        &snapshot.workspaces,
-        &snapshot.visible,
-        listing,
-    );
+    let entries = switcher::eligible(&snapshot.toplevels, &snapshot.workspaces, visible, listing);
     if entries.is_empty() {
         return None;
     }
@@ -1904,11 +1900,12 @@ pub fn overlay_model(
 /// L1+L2, 2026-11-14).
 /// Returns `None` under the same emptiness contract as
 /// [`overlay_model`].
-// Nine render inputs: the banding joined the seam beside the
-// windowing (the geometry follow's note).
+// Ten render inputs: the workspace domain and the banding joined the
+// seam (display-scope, 2026-11-29; the geometry follow's note).
 #[expect(clippy::too_many_arguments)]
 pub fn overlay_model_horizontal(
     snapshot: &Snapshot,
+    visible: &[WorkspaceId],
     selected: Handle,
     listing: impl Into<Listing>,
     icons: &crate::icons::Cache,
@@ -1918,15 +1915,10 @@ pub fn overlay_model_horizontal(
     banding: Banding,
     mut text: TextBackend<'_>,
 ) -> Option<OverlayModel> {
-    if snapshot.visible.is_empty() {
+    if visible.is_empty() {
         return None;
     }
-    let entries = switcher::eligible(
-        &snapshot.toplevels,
-        &snapshot.workspaces,
-        &snapshot.visible,
-        listing,
-    );
+    let entries = switcher::eligible(&snapshot.toplevels, &snapshot.workspaces, visible, listing);
     if entries.is_empty() {
         return None;
     }
@@ -4648,6 +4640,7 @@ mod tests {
     fn build(snap: &Snapshot, selected: Handle, scope: Scope) -> Option<OverlayModel> {
         overlay_model(
             snap,
+            &snap.visible,
             selected,
             scope,
             &no_icons(),
@@ -4673,6 +4666,7 @@ mod tests {
     ) -> Option<OverlayModel> {
         overlay_model(
             snap,
+            &snap.visible,
             selected,
             scope,
             &no_icons(),
@@ -5154,6 +5148,7 @@ mod tests {
         // (more-tile-prominence.md §5 L1+L2).
         let model = overlay_model(
             &digest_snapshot(),
+            &digest_snapshot().visible,
             Handle(1),
             Scope::CurrentWorkspace,
             &no_icons(),
@@ -5192,6 +5187,7 @@ mod tests {
             let profile = StyleProfile::resolve(Style::Round, density);
             let model = overlay_model(
                 &snap,
+                &snap.visible,
                 Handle(1),
                 Scope::CurrentWorkspace,
                 &no_icons(),
@@ -5225,6 +5221,7 @@ mod tests {
         let profile = StyleProfile::resolve(Style::Round, Density::Spacious);
         let model = overlay_model(
             &snap,
+            &snap.visible,
             Handle(1),
             Scope::CurrentWorkspace,
             &no_icons(),
@@ -5294,6 +5291,40 @@ mod tests {
             build(&snap, Handle(4), Scope::CurrentWorkspace).expect("eligible windows exist");
         let titles: Vec<&str> = model.rows.iter().map(|row| row.title.as_str()).collect();
         assert_eq!(titles, vec!["Focused", "Middle", "Oldest", "Sticky"]);
+    }
+
+    #[test]
+    fn overlay_model_lists_the_passed_domain_not_the_snapshots_visible_set() {
+        // display-scope (2026-11-29): the session's frozen domain is the
+        // model's window domain. The snapshot is visible on workspace 1,
+        // the passed domain names workspace 2, and workspace 2's window
+        // is what lists.
+        let snap = snapshot(
+            vec![
+                toplevel(1, "Here", "app.a", &[1], switcher::State::default(), 10),
+                toplevel(2, "There", "app.b", &[2], switcher::State::default(), 20),
+            ],
+            Some(1),
+        );
+        let model = overlay_model(
+            &snap,
+            &[switcher::WorkspaceId(2)],
+            Handle(2),
+            Scope::CurrentWorkspace,
+            &no_icons(),
+            2,
+            &Palette::dark(),
+            StyleProfile::default(),
+            Windowing {
+                rows: DEFAULT_ROWS,
+                width_floor: None,
+                prev: None,
+            },
+            TextBackend::Bitmap,
+        )
+        .expect("the passed domain names a workspace with an eligible window");
+        let handles: Vec<Handle> = model.rows.iter().filter_map(|row| row.handle).collect();
+        assert_eq!(handles, vec![Handle(2)]);
     }
 
     #[test]
@@ -6408,6 +6439,7 @@ mod tests {
     ) -> Option<OverlayModel> {
         overlay_model_horizontal(
             snap,
+            &snap.visible,
             selected,
             Scope::CurrentWorkspace,
             &no_icons(),
@@ -6511,6 +6543,7 @@ mod tests {
         let snap = all_scope_grouped_snapshot();
         let model = overlay_model_horizontal(
             &snap,
+            &snap.visible,
             Handle(3),
             Scope::All,
             &no_icons(),
@@ -6633,6 +6666,7 @@ mod tests {
         let band = |floor: Option<u32>| {
             overlay_model_horizontal(
                 &snap,
+                &snap.visible,
                 Handle(1),
                 Scope::CurrentWorkspace,
                 &no_icons(),
@@ -7038,6 +7072,7 @@ mod tests {
         let mut composer = fixture_text();
         let model = overlay_model_horizontal(
             &snap,
+            &snap.visible,
             Handle(1),
             Scope::CurrentWorkspace,
             &no_icons(),
@@ -7399,6 +7434,7 @@ mod tests {
     ) -> Option<OverlayModel> {
         overlay_model(
             snap,
+            &snap.visible,
             selected,
             Scope::CurrentWorkspace,
             &no_icons(),
@@ -11169,6 +11205,7 @@ mod tests {
             switcher::Listing {
                 scope: Scope::CurrentWorkspace,
                 minimized: true,
+                display: None,
             },
         );
         let model = overlay_model_grouped_horizontal(
@@ -11631,6 +11668,7 @@ mod tests {
         let mut text = fixture_text();
         let model = overlay_model(
             &snap,
+            &snap.visible,
             Handle(1),
             Scope::CurrentWorkspace,
             &no_icons(),
@@ -11674,6 +11712,7 @@ mod tests {
         let mut text = fixture_text();
         let model = overlay_model(
             &snap,
+            &snap.visible,
             Handle(1),
             Scope::CurrentWorkspace,
             &no_icons(),
@@ -11700,6 +11739,7 @@ mod tests {
         let mut composer = fixture_text();
         let model = overlay_model(
             &snap,
+            &snap.visible,
             Handle(1),
             Scope::CurrentWorkspace,
             &no_icons(),
@@ -11773,6 +11813,7 @@ mod tests {
         let mut composer = fixture_text();
         let model = overlay_model(
             &snap,
+            &snap.visible,
             Handle(1),
             Scope::CurrentWorkspace,
             &no_icons(),

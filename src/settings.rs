@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::switcher::{Scope, Workspace, WorkspaceId};
+use crate::switcher::{Scope, Workspace, WorkspaceId, shares_monitor_set};
 use crate::ui::{
     self, ColumnsSetting, LayoutSetting, SelectionSetting, ThemeSetting, WidthSetting,
 };
@@ -220,15 +220,6 @@ pub fn active_workspace(
         name: (!workspace.name.is_empty()).then_some(workspace.name.as_str()),
         position: index as u32 + 1,
     })
-}
-
-/// Whether two workspaces live on the same monitors, and so share one
-/// workspace list for numbering (display-workspace, 2026-11-29): under
-/// "Displays have separate workspaces" that is one monitor's stack,
-/// under "Workspaces span displays" each monitor's copy is its own list,
-/// and workspaces with no monitor information all share one list.
-fn shares_monitor_set(a: &Workspace, b: &Workspace) -> bool {
-    a.outputs == b.outputs
 }
 
 impl Settings {

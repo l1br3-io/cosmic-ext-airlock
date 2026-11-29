@@ -1001,6 +1001,7 @@ mod tests {
 
         let model = overlay_model(
             &snap,
+            &snap.visible,
             Handle(1),
             Scope::CurrentWorkspace,
             &cache,
@@ -1024,6 +1025,7 @@ mod tests {
         // An unprepared scale is a plain miss: the row draws the glyph.
         let model = overlay_model(
             &snap,
+            &snap.visible,
             Handle(1),
             Scope::CurrentWorkspace,
             &cache,

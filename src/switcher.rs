@@ -124,6 +124,73 @@ impl Snapshot {
             })
             .or_else(|| self.primary())
     }
+
+    /// The visible workspaces a gesture invoked on `display` lists from
+    /// (display-scope, 2026-11-29): the domain the session freezes
+    /// beside its scope and label.
+    ///
+    /// `Some(monitor)`: every visible workspace whose monitor set holds
+    /// it, in compositor order. An unknown monitor, or one showing none
+    /// of the visible workspaces, falls back to the first visible
+    /// workspace's monitor set ([`shares_monitor_set`], the numbering
+    /// predicate); when that workspace carries no monitor information
+    /// the domain is that one workspace. `None` is every visible
+    /// workspace, the unnarrowed set. Empty when nothing is visible.
+    //
+    // The open path consumes this at display-scope S3; until then the
+    // tests pin it (the `Grouping` precedent).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn visible_on(&self, display: Option<OutputId>) -> Vec<WorkspaceId> {
+        let Some(display) = display else {
+            return self.visible.clone();
+        };
+        let on_display: Vec<WorkspaceId> = self
+            .visible
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == *id && workspace.outputs.contains(&display))
+            })
+            .collect();
+        if !on_display.is_empty() {
+            return on_display;
+        }
+        let Some(primary) = self.primary() else {
+            return Vec::new();
+        };
+        let Some(primary_workspace) = self
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == primary)
+        else {
+            return vec![primary];
+        };
+        if primary_workspace.outputs.is_empty() {
+            return vec![primary];
+        }
+        self.visible
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.workspaces.iter().any(|workspace| {
+                    workspace.id == *id && shares_monitor_set(workspace, primary_workspace)
+                })
+            })
+            .collect()
+    }
+}
+
+/// Whether two workspaces live on the same monitors, and so share one
+/// workspace list for numbering (display-workspace, 2026-11-29): under
+/// "Displays have separate workspaces" that is one monitor's stack,
+/// under "Workspaces span displays" each monitor's copy is its own list,
+/// and workspaces with no monitor information all share one list. Read
+/// by `settings`' position numbering and by the domain fallback
+/// (display-scope, 2026-11-29), so the two agree on "the same list".
+pub fn shares_monitor_set(a: &Workspace, b: &Workspace) -> bool {
+    a.outputs == b.outputs
 }
 
 /// Which windows the switcher lists when invoked on a workspace.
@@ -154,6 +221,13 @@ pub struct Listing {
     /// they are excluded before they reach the sort key, so the
     /// listing is byte-identical to the flag's absence.
     pub minimized: bool,
+    /// The monitor the list narrows to (display-scope, 2026-11-29): a
+    /// sticky window joins only where its own monitor set holds it, and
+    /// no other window is filtered here (the domain already carries the
+    /// workspace half). `None` is the unnarrowed listing every
+    /// pre-existing caller inherits; [`Default`] and [`From<Scope>`]
+    /// leave it there.
+    pub display: Option<OutputId>,
 }
 
 impl From<Scope> for Listing {
@@ -161,6 +235,7 @@ impl From<Scope> for Listing {
         Listing {
             scope,
             minimized: false,
+            display: None,
         }
     }
 }
@@ -275,8 +350,12 @@ pub fn eligible(
 /// Whether one toplevel can be switched to on `visible` under `listing`:
 /// not minimized unless `listing.minimized` admits parked windows, and (
 /// for [`Scope::CurrentWorkspace`]) visible on one of them, directly or by
-/// being sticky. The per-window half of [`eligible`], reused by the daemon
-/// to re-validate a selection against live state mid-gesture.
+/// being sticky. A sticky window has no workspace of its own, so a
+/// narrowed listing ([`Listing::display`]) admits it only where
+/// `toplevel.outputs` names that monitor; an unnarrowed listing admits
+/// it everywhere, as always. The per-window half of [`eligible`], reused
+/// by the daemon to re-validate a selection against live state
+/// mid-gesture.
 pub fn is_switchable(
     toplevel: &Toplevel,
     visible: &[WorkspaceId],
@@ -286,25 +365,37 @@ pub fn is_switchable(
     (!toplevel.state.contains(State::MINIMIZED) || listing.minimized)
         && match listing.scope {
             Scope::CurrentWorkspace => {
-                toplevel.state.contains(State::STICKY)
-                    || visible.iter().any(|id| toplevel.workspaces.contains(id))
+                if toplevel.state.contains(State::STICKY) {
+                    listing
+                        .display
+                        .is_none_or(|display| toplevel.outputs.contains(&display))
+                } else {
+                    visible.iter().any(|id| toplevel.workspaces.contains(id))
+                }
             }
             Scope::All => true,
         }
 }
 
 /// Whether `handle` names a window that can be switched to right now:
-/// present in `snapshot` and [`is_switchable`] on a visible workspace
-/// under `listing`. No visible workspace switches to nothing under every
-/// scope.
-pub fn switchable(snapshot: &Snapshot, handle: Handle, listing: impl Into<Listing>) -> bool {
+/// present in `snapshot` and [`is_switchable`] on the `visible` domain
+/// under `listing`. The domain is the frozen set the session lists from
+/// (display-scope, 2026-11-29), never re-derived here. No visible
+/// workspace switches to nothing under every scope.
+pub fn switchable(
+    snapshot: &Snapshot,
+    handle: Handle,
+    visible: &[WorkspaceId],
+    listing: impl Into<Listing>,
+) -> bool {
     let listing = listing.into();
-    if snapshot.visible.is_empty() {
+    if visible.is_empty() {
         return false;
     }
-    snapshot.toplevels.iter().any(|toplevel| {
-        toplevel.handle == handle && is_switchable(toplevel, &snapshot.visible, listing)
-    })
+    snapshot
+        .toplevels
+        .iter()
+        .any(|toplevel| toplevel.handle == handle && is_switchable(toplevel, visible, listing))
 }
 
 /// The app a same-app session on `visible` under `listing` anchors to: the
@@ -332,16 +423,21 @@ pub fn app_anchor(
 }
 
 /// A same-app session's view of `snapshot`: the toplevels [`eligible`]
-/// would list on the visible workspaces under `listing`, narrowed to
+/// would list on the `visible` domain under `listing`, narrowed to
 /// `app`.
 ///
 /// The result is an ordinary snapshot, so the ring, overlay, and commit
 /// paths treat it like any other. Order follows [`eligible`] exactly
 /// (workspace-major under [`Scope::All`], MRU otherwise); an empty `app`,
 /// like an empty app_id, groups nothing.
-pub fn app_view(snapshot: &Snapshot, app: &str, listing: impl Into<Listing>) -> Snapshot {
+pub fn app_view(
+    snapshot: &Snapshot,
+    app: &str,
+    visible: &[WorkspaceId],
+    listing: impl Into<Listing>,
+) -> Snapshot {
     let listing = listing.into();
-    if snapshot.visible.is_empty() {
+    if visible.is_empty() {
         return Snapshot {
             toplevels: Vec::new(),
             workspaces: snapshot.workspaces.clone(),
@@ -349,26 +445,21 @@ pub fn app_view(snapshot: &Snapshot, app: &str, listing: impl Into<Listing>) -> 
             visible: Vec::new(),
         };
     }
-    let toplevels = eligible(
-        &snapshot.toplevels,
-        &snapshot.workspaces,
-        &snapshot.visible,
-        listing,
-    )
-    .iter()
-    .filter_map(|handle| {
-        snapshot
-            .toplevels
-            .iter()
-            .find(|t| t.handle == *handle && !t.app_id.is_empty() && t.app_id == app)
-            .cloned()
-    })
-    .collect();
+    let toplevels = eligible(&snapshot.toplevels, &snapshot.workspaces, visible, listing)
+        .iter()
+        .filter_map(|handle| {
+            snapshot
+                .toplevels
+                .iter()
+                .find(|t| t.handle == *handle && !t.app_id.is_empty() && t.app_id == app)
+                .cloned()
+        })
+        .collect();
     Snapshot {
         toplevels,
         workspaces: snapshot.workspaces.clone(),
         outputs: snapshot.outputs.clone(),
-        visible: snapshot.visible.clone(),
+        visible: visible.to_vec(),
     }
 }
 
@@ -835,9 +926,24 @@ mod tests {
             outputs: Vec::new(),
             visible: vec![WorkspaceId(1), WorkspaceId(2)],
         };
-        assert!(switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
-        assert!(switchable(&snapshot, Handle(2), Scope::CurrentWorkspace));
-        assert!(!switchable(&snapshot, Handle(3), Scope::CurrentWorkspace));
+        assert!(switchable(
+            &snapshot,
+            Handle(1),
+            &snapshot.visible,
+            Scope::CurrentWorkspace
+        ));
+        assert!(switchable(
+            &snapshot,
+            Handle(2),
+            &snapshot.visible,
+            Scope::CurrentWorkspace
+        ));
+        assert!(!switchable(
+            &snapshot,
+            Handle(3),
+            &snapshot.visible,
+            Scope::CurrentWorkspace
+        ));
     }
 
     #[test]
@@ -853,7 +959,12 @@ mod tests {
             outputs: Vec::new(),
             visible: Vec::new(),
         };
-        assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
+        assert!(!switchable(
+            &snapshot,
+            Handle(1),
+            &snapshot.visible,
+            Scope::CurrentWorkspace
+        ));
         assert_eq!(snapshot.primary(), None);
     }
 
@@ -913,6 +1024,100 @@ mod tests {
             visible: Vec::new(),
         };
         assert_eq!(none_visible.primary_on(Some(OutputId(1))), None);
+    }
+
+    // --- The gesture's domain (display-scope, 2026-11-29) -----------------
+
+    #[test]
+    fn visible_on_picks_the_visible_workspace_on_the_monitor() {
+        let snapshot = two_monitors();
+        assert_eq!(
+            snapshot.visible_on(Some(OutputId(1))),
+            vec![WorkspaceId(1)],
+            "monitor 1's stack is workspace 1, even though 2 is listed first"
+        );
+        assert_eq!(snapshot.visible_on(Some(OutputId(2))), vec![WorkspaceId(2)]);
+    }
+
+    #[test]
+    fn visible_on_lists_every_visible_workspace_on_the_monitor() {
+        // Two visible workspaces on one monitor (a snapshot shape COSMIC
+        // does not produce, but the domain must follow the monitor's set,
+        // not a one-per-output assumption).
+        let snapshot = Snapshot {
+            workspaces: vec![
+                workspace_on(1, &[1]),
+                workspace_on(2, &[1]),
+                workspace_on(3, &[2]),
+            ],
+            visible: vec![WorkspaceId(3), WorkspaceId(1), WorkspaceId(2)],
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            snapshot.visible_on(Some(OutputId(1))),
+            vec![WorkspaceId(1), WorkspaceId(2)]
+        );
+    }
+
+    #[test]
+    fn visible_on_without_a_known_monitor_falls_back_to_the_first_visible_set() {
+        let snapshot = two_monitors();
+        assert_eq!(
+            snapshot.visible_on(Some(OutputId(9))),
+            vec![WorkspaceId(2)],
+            "the first visible workspace's set, the primary_on fallback"
+        );
+    }
+
+    #[test]
+    fn visible_on_a_monitor_showing_no_visible_workspace_falls_back() {
+        // Monitor 2 carries workspace 3, which is not visible: the first
+        // visible workspace's set answers.
+        let snapshot = Snapshot {
+            workspaces: vec![workspace_on(1, &[1]), workspace_on(3, &[2])],
+            visible: vec![WorkspaceId(1)],
+            ..Snapshot::default()
+        };
+        assert_eq!(snapshot.visible_on(Some(OutputId(2))), vec![WorkspaceId(1)]);
+    }
+
+    #[test]
+    fn visible_on_without_monitor_information_is_the_primary_alone() {
+        // Workspaces with empty monitor sets: there is no set to widen
+        // to, so the domain is the first visible workspace.
+        let snapshot = Snapshot {
+            workspaces: vec![workspace(1, &[0, 0]), workspace(2, &[1, 0])],
+            visible: vec![WorkspaceId(1), WorkspaceId(2)],
+            ..Snapshot::default()
+        };
+        assert_eq!(snapshot.visible_on(Some(OutputId(1))), vec![WorkspaceId(1)]);
+    }
+
+    #[test]
+    fn visible_on_with_a_primary_missing_from_the_list_is_the_primary() {
+        let snapshot = Snapshot {
+            workspaces: Vec::new(),
+            visible: vec![WorkspaceId(4), WorkspaceId(5)],
+            ..Snapshot::default()
+        };
+        assert_eq!(snapshot.visible_on(Some(OutputId(1))), vec![WorkspaceId(4)]);
+    }
+
+    #[test]
+    fn visible_on_none_is_every_visible_workspace() {
+        let snapshot = two_monitors();
+        assert_eq!(
+            snapshot.visible_on(None),
+            vec![WorkspaceId(2), WorkspaceId(1)],
+            "compositor order, today's set"
+        );
+    }
+
+    #[test]
+    fn visible_on_nothing_visible_is_empty() {
+        let snapshot = Snapshot::default();
+        assert!(snapshot.visible_on(None).is_empty());
+        assert!(snapshot.visible_on(Some(OutputId(1))).is_empty());
     }
 
     #[test]
@@ -1059,6 +1264,7 @@ mod tests {
         let listing = Listing {
             scope: Scope::CurrentWorkspace,
             minimized: true,
+            display: None,
         };
         let handles = eligible(&toplevels, &[], &[WorkspaceId(1)], listing);
         assert_eq!(
@@ -1084,6 +1290,7 @@ mod tests {
         let listing = Listing {
             scope: Scope::All,
             minimized: true,
+            display: None,
         };
         let handles = eligible(&toplevels, &workspaces, &[WorkspaceId(9)], listing);
         assert_eq!(
@@ -1104,6 +1311,7 @@ mod tests {
         let listing = Listing {
             scope: Scope::All,
             minimized: true,
+            display: None,
         };
         let handles = eligible(&toplevels, &[], &[WorkspaceId(1)], listing);
         assert_eq!(handles, vec![Handle(3), Handle(1), Handle(2)]);
@@ -1120,6 +1328,7 @@ mod tests {
         let listing = Listing {
             scope: Scope::CurrentWorkspace,
             minimized: true,
+            display: None,
         };
         let handles = eligible(&toplevels, &[], &[WorkspaceId(1)], listing);
         assert_eq!(handles, vec![Handle(1), Handle(2)]);
@@ -1132,6 +1341,7 @@ mod tests {
         let on = Listing {
             scope: Scope::CurrentWorkspace,
             minimized: true,
+            display: None,
         };
         assert!(is_switchable(&parked_member, &[WorkspaceId(1)], on));
         // Membership is the listing's other half and stays untouched:
@@ -1144,6 +1354,48 @@ mod tests {
             &[WorkspaceId(1)],
             Scope::CurrentWorkspace
         ));
+    }
+
+    #[test]
+    fn a_narrowed_listing_admits_a_sticky_window_only_where_it_sits() {
+        let mut sticky = toplevel(1, &[], State::STICKY, 10);
+        sticky.outputs.insert(OutputId(1));
+        let on_monitor_1 = Listing {
+            scope: Scope::CurrentWorkspace,
+            minimized: false,
+            display: Some(OutputId(1)),
+        };
+        let on_monitor_2 = Listing {
+            display: Some(OutputId(2)),
+            ..on_monitor_1
+        };
+        assert!(is_switchable(&sticky, &[WorkspaceId(1)], on_monitor_1));
+        assert!(
+            !is_switchable(&sticky, &[WorkspaceId(1)], on_monitor_2),
+            "a sticky window has no workspace, so the monitor is its only home"
+        );
+        // A straddling sticky shows on both.
+        sticky.outputs.insert(OutputId(2));
+        assert!(is_switchable(&sticky, &[WorkspaceId(1)], on_monitor_2));
+        // The unnarrowed listing admits every sticky, as it always did.
+        assert!(is_switchable(
+            &sticky,
+            &[WorkspaceId(1)],
+            Scope::CurrentWorkspace
+        ));
+    }
+
+    #[test]
+    fn a_narrowed_listing_leaves_non_sticky_windows_to_the_domain() {
+        // The domain already carries the workspace half; the monitor on
+        // the listing is the sticky arm's home, never a second filter.
+        let window = toplevel(1, &[1], State::default(), 0);
+        let listing = Listing {
+            scope: Scope::CurrentWorkspace,
+            minimized: false,
+            display: Some(OutputId(2)),
+        };
+        assert!(is_switchable(&window, &[WorkspaceId(1)], listing));
     }
 
     /// Like [`toplevel`], with the app under test's choosing.
@@ -1236,7 +1488,12 @@ mod tests {
             outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
-        let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
+        let view = app_view(
+            &snapshot,
+            "editor",
+            &snapshot.visible,
+            Scope::CurrentWorkspace,
+        );
         let handles: Vec<Handle> = view.toplevels.iter().map(|t| t.handle).collect();
         assert_eq!(handles, vec![Handle(1), Handle(3)]);
     }
@@ -1254,7 +1511,12 @@ mod tests {
             outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
-        let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
+        let view = app_view(
+            &snapshot,
+            "editor",
+            &snapshot.visible,
+            Scope::CurrentWorkspace,
+        );
         let handles: Vec<Handle> = view.toplevels.iter().map(|t| t.handle).collect();
         assert_eq!(handles, vec![Handle(1), Handle(2)]);
     }
@@ -1286,7 +1548,7 @@ mod tests {
             outputs: Vec::new(),
             visible: vec![WorkspaceId(2)],
         };
-        let view = app_view(&snapshot, "editor", Scope::All);
+        let view = app_view(&snapshot, "editor", &snapshot.visible, Scope::All);
         let handles: Vec<Handle> = view.toplevels.iter().map(|t| t.handle).collect();
         assert_eq!(
             handles,
@@ -1294,7 +1556,12 @@ mod tests {
         );
         // The confined view still lists only this workspace's editor
         // windows, MRU within.
-        let confined = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
+        let confined = app_view(
+            &snapshot,
+            "editor",
+            &snapshot.visible,
+            Scope::CurrentWorkspace,
+        );
         let confined_handles: Vec<Handle> = confined.toplevels.iter().map(|t| t.handle).collect();
         assert_eq!(confined_handles, vec![Handle(1), Handle(4)]);
     }
@@ -1310,7 +1577,12 @@ mod tests {
             outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
-        let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
+        let view = app_view(
+            &snapshot,
+            "editor",
+            &snapshot.visible,
+            Scope::CurrentWorkspace,
+        );
         assert_eq!(view.toplevels.len(), 1);
     }
 
@@ -1327,7 +1599,7 @@ mod tests {
         };
         // Even an empty anchor groups nothing.
         for app in ["editor", ""] {
-            let view = app_view(&snapshot, app, Scope::CurrentWorkspace);
+            let view = app_view(&snapshot, app, &snapshot.visible, Scope::CurrentWorkspace);
             let listed = view
                 .toplevels
                 .iter()
@@ -1345,7 +1617,12 @@ mod tests {
             outputs: Vec::new(),
             visible: Vec::new(),
         };
-        let view = app_view(&snapshot, "editor", Scope::CurrentWorkspace);
+        let view = app_view(
+            &snapshot,
+            "editor",
+            &snapshot.visible,
+            Scope::CurrentWorkspace,
+        );
         assert!(view.toplevels.is_empty());
     }
 
@@ -1546,13 +1823,33 @@ mod tests {
             outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
-        assert!(switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
+        assert!(switchable(
+            &snapshot,
+            Handle(1),
+            &snapshot.visible,
+            Scope::CurrentWorkspace
+        ));
         // Parked on another workspace.
-        assert!(!switchable(&snapshot, Handle(2), Scope::CurrentWorkspace));
+        assert!(!switchable(
+            &snapshot,
+            Handle(2),
+            &snapshot.visible,
+            Scope::CurrentWorkspace
+        ));
         // Minimized on this one.
-        assert!(!switchable(&snapshot, Handle(3), Scope::CurrentWorkspace));
+        assert!(!switchable(
+            &snapshot,
+            Handle(3),
+            &snapshot.visible,
+            Scope::CurrentWorkspace
+        ));
         // Closed since the session opened.
-        assert!(!switchable(&snapshot, Handle(99), Scope::CurrentWorkspace));
+        assert!(!switchable(
+            &snapshot,
+            Handle(99),
+            &snapshot.visible,
+            Scope::CurrentWorkspace
+        ));
     }
 
     #[test]
@@ -1563,7 +1860,12 @@ mod tests {
             outputs: Vec::new(),
             visible: Vec::new(),
         };
-        assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
+        assert!(!switchable(
+            &snapshot,
+            Handle(1),
+            &snapshot.visible,
+            Scope::CurrentWorkspace
+        ));
     }
 
     #[test]
@@ -1574,8 +1876,18 @@ mod tests {
             outputs: Vec::new(),
             visible: vec![WorkspaceId(1)],
         };
-        assert!(switchable(&snapshot, Handle(1), Scope::All));
-        assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
+        assert!(switchable(
+            &snapshot,
+            Handle(1),
+            &snapshot.visible,
+            Scope::All
+        ));
+        assert!(!switchable(
+            &snapshot,
+            Handle(1),
+            &snapshot.visible,
+            Scope::CurrentWorkspace
+        ));
     }
 
     #[test]
@@ -1586,8 +1898,18 @@ mod tests {
             outputs: Vec::new(),
             visible: Vec::new(),
         };
-        assert!(!switchable(&snapshot, Handle(1), Scope::CurrentWorkspace));
-        assert!(!switchable(&snapshot, Handle(1), Scope::All));
+        assert!(!switchable(
+            &snapshot,
+            Handle(1),
+            &snapshot.visible,
+            Scope::CurrentWorkspace
+        ));
+        assert!(!switchable(
+            &snapshot,
+            Handle(1),
+            &snapshot.visible,
+            Scope::All
+        ));
     }
 
     // --- Grouping ---------------------------------------------------------
@@ -1653,6 +1975,7 @@ mod tests {
             Listing {
                 scope: Scope::CurrentWorkspace,
                 minimized: true,
+                display: None,
             },
         );
         assert_eq!(
