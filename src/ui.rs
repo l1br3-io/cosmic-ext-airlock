@@ -1957,66 +1957,68 @@ pub struct Scrollbar {
     /// the first row's top to the last row's bottom, the bar's column
     /// inside the card's right edge.
     pub track: (u32, u32, u32, u32),
-    /// The thumb's rectangle, same space: its length is the viewport's
+    /// The thumb's rectangle, same space: its length is the window's
     /// content share of the list, floored at [`SCROLLBAR_MIN_LEN`]; its
-    /// top is the highlighted row's place over the track's travel.
+    /// top is the window's start over the track's travel.
     pub thumb: (u32, u32, u32, u32),
     /// The list's length in rows.
     pub len: usize,
     /// The window's content rows: the thumb's share of the track.
     pub visible: usize,
+    /// The last window's start (`len` minus its slots): the thumb at the
+    /// track's bottom names it.
+    pub max_start: usize,
 }
 
 impl Scrollbar {
-    /// The row a thumb top names (list-scroll revision, 2026-11-30):
-    /// the drag mapping's inverse. The pointer's carry (`y − grab
-    /// offset`) rounds onto the nearest whole row and clamps to
-    /// `0..len`, so a drag past either end parks the thumb at that end.
-    /// A thumb without travel (the floored thumb filling its track)
-    /// names the head.
-    pub fn index_at(&self, thumb_top: u32) -> usize {
+    /// The window a thumb top names (list-scroll revision,
+    /// 2026-11-30): the drag mapping's inverse. The pointer's carry
+    /// (`y − grab offset`) rounds onto the nearest whole window and
+    /// clamps to `0..=max_start`, so a drag past either end parks the
+    /// thumb at that end. A thumb without travel (the floored thumb
+    /// filling its track) names the first window.
+    pub fn start_at(&self, thumb_top: u32) -> usize {
         let (track_top, track_bottom) = (self.track.1, self.track.3);
         let travel = (track_bottom - track_top)
             .saturating_sub(self.thumb.3.saturating_sub(self.thumb.1))
             as usize;
-        if travel == 0 || self.len <= 1 {
+        if travel == 0 || self.max_start == 0 {
             return 0;
         }
         let top = thumb_top.clamp(track_top, track_top + travel as u32);
         let offset = (top - track_top) as usize;
-        ((offset * (self.len - 1) + travel / 2) / travel).min(self.len - 1)
+        ((offset * self.max_start + travel / 2) / travel).min(self.max_start)
     }
 }
 
-/// The tall card's bar over a `len`-row list whose window holds `slots`
-/// slots, `viewport` on the model, `sel` the highlighted row, and
+/// The tall card's bar over a `len`-row list showing `viewport`, with
 /// `profile` its rhythm: the track over the rows, the thumb's length and
 /// top, and the drag mapping. `None` when nothing is hidden (no `…`
 /// edge), so a list that fits paints no bar; the caller decides the
 /// session's flag. The track starts at the first row's top and ends at
 /// the last row's bottom, the offsets [`OverlayModel::row_at`] applies
 /// before a line is paid for (the query strip and label shift the bar
-/// with the rows). The thumb's top names the selection (list-scroll
-/// revision, 2026-11-30): row 0 sits at the track's top and the last
-/// row puts its bottom on the track's bottom, so the bar moves with
-/// every step the highlight takes.
+/// with the rows). The thumb's top names the window (list-scroll
+/// revision, 2026-11-30): the first window sits at the track's top and
+/// the last puts the thumb's bottom on the track's bottom, so the bar
+/// moves when the list moves and at no other time.
 pub fn scrollbar_for(
     width: u32,
     viewport: Viewport,
     len: usize,
-    sel: usize,
     profile: StyleProfile,
 ) -> Option<Scrollbar> {
     if !viewport.top && !viewport.bottom {
         return None;
     }
-    let slots = viewport.top as u32 + viewport.content as u32 + viewport.bottom as u32;
+    let slots = viewport.top as usize + viewport.content + viewport.bottom as usize;
     if slots == 0 || len == 0 || width < SCROLLBAR_GUTTER {
         return None;
     }
+    let max_start = len.saturating_sub(slots);
     let rhythm = profile.rhythm;
     let track_top = rhythm.pad_y;
-    let track_bottom = track_top + slots * (rhythm.row_h + rhythm.row_gap) - rhythm.row_gap;
+    let track_bottom = track_top + slots as u32 * (rhythm.row_h + rhythm.row_gap) - rhythm.row_gap;
     // Centered in the card's own column: the 20-px strip added to the
     // right edge while the bar paints, clear of the content column's
     // selection band and title edge (list-scroll revision, 2026-11-30).
@@ -2028,16 +2030,17 @@ pub fn scrollbar_for(
     let share = (track_len as u64 * viewport.content as u64) / len as u64;
     let thumb_len = (share as u32).max(SCROLLBAR_MIN_LEN).min(track_len);
     let travel = track_len - thumb_len;
-    let thumb_top = if len <= 1 {
+    let thumb_top = if max_start == 0 {
         track_top
     } else {
-        track_top + (travel as u64 * sel as u64 / (len - 1) as u64) as u32
+        track_top + (travel as u64 * viewport.start as u64 / max_start as u64) as u32
     };
     Some(Scrollbar {
         track: (left, track_top, right, track_bottom),
         thumb: (left, thumb_top, right, thumb_top + thumb_len),
         len,
         visible: viewport.content,
+        max_start,
     })
 }
 
@@ -2948,7 +2951,7 @@ fn finish_model(
     // this rebuild drew.
     let scrollbar = windowing
         .scrollbar
-        .then(|| scrollbar_for(width, viewport, total, sel, profile))
+        .then(|| scrollbar_for(width, viewport, total, profile))
         .flatten();
     Some(OverlayModel {
         workspace: String::new(),
@@ -4620,11 +4623,10 @@ pub enum PointerInput {
     /// never a [`PointerInput::Click`] or a [`PointerInput::Close`].
     DragStart,
     /// Motion while the bar's drag is held (list-scroll revision,
-    /// 2026-11-30): the row under the thumb, whole rows, read from the
-    /// live model at event receipt. The session selects that row of the
-    /// card's current sequence; the window follows through the sticky
-    /// rule so the selection stays content-visible.
-    Scroll { index: usize },
+    /// 2026-11-30): the window under the thumb, whole windows, read from
+    /// the live model at event receipt. The card rolls to that window and
+    /// the selection stays where it is, so it may leave the card.
+    Scroll { start: usize },
     /// The drag's button release (list-scroll, 2026-11-29): the gesture
     /// ends and the boundary forgets the carry. The session keeps the
     /// selection and window the drag left; nothing is committed and
@@ -14160,68 +14162,93 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_spans_the_rows_and_tracks_the_highlight() {
+    fn the_bar_spans_the_rows_and_follows_the_window() {
         // Criterion 2: the track over the card's rows, the thumb's
-        // length the content's share of the list, its top the
-        // highlighted row over the travel.
+        // length the content's share of the list, its top the window's
+        // start over the travel.
         let profile = StyleProfile::default();
-        let (width, len, slots) = (688u32, 20usize, 10u32);
-        let viewport = viewport_at(len, slots, 0);
-        let head = scrollbar_for(width, viewport, len, 0, profile).expect("bar");
+        let (width, len) = (688u32, 20usize);
+        let head = scrollbar_for(width, scrolled_window(len, 8, 0), len, profile).expect("bar");
         let (left, top, right, bottom) = head.track;
         let track_len = bottom - top;
         let rhythm = profile.rhythm;
         assert_eq!(top, rhythm.pad_y, "the track starts at the first row");
         assert_eq!(
             bottom,
-            rhythm.pad_y + slots * (rhythm.row_h + rhythm.row_gap) - rhythm.row_gap,
+            rhythm.pad_y + 10 * (rhythm.row_h + rhythm.row_gap) - rhythm.row_gap,
             "the track ends at the last row's bottom"
         );
         assert_eq!(
             left,
-            width - PAD_X + PAD_X / 2 - SCROLLBAR_THICK / 2,
-            "the bar centers in the right padding"
+            width - SCROLLBAR_GUTTER + SCROLLBAR_GUTTER / 2 - SCROLLBAR_THICK / 2,
+            "the thumb centers in its own column"
         );
         assert_eq!(right - left, SCROLLBAR_THICK);
-        assert_eq!(head.len, len);
-        assert_eq!(head.visible, 9, "the head's content rows");
-        assert_eq!(thumb_length(head), track_len * 9 / 20, "the content share");
-        assert_eq!(head.thumb.1, top, "row 0 sits on the track's top");
-
-        let middle = scrollbar_for(width, viewport, len, 10, profile).expect("bar");
-        let travel = track_len - thumb_length(middle);
         assert_eq!(
-            middle.thumb.1,
-            top + travel * 10 / 19,
-            "row 10 sits at its share of the travel"
+            (head.len, head.visible, head.max_start),
+            (len, 9, 10),
+            "the list, the head window's content rows, the last window's start"
+        );
+        assert_eq!(thumb_length(head), track_len * 9 / 20, "the content share");
+        assert_eq!(
+            head.thumb.1, top,
+            "the first window sits on the track's top"
         );
 
-        let tail = scrollbar_for(width, viewport, len, 19, profile).expect("bar");
+        let middle = scrollbar_for(width, scrolled_window(len, 8, 5), len, profile).expect("bar");
+        let travel = track_len - thumb_length(middle);
+        assert_eq!(middle.visible, 8, "a middle window's content rows");
+        assert_eq!(
+            middle.thumb.1,
+            top + travel * 5 / 10,
+            "the middle window sits at half the travel"
+        );
+
+        let tail = scrollbar_for(width, scrolled_window(len, 8, 10), len, profile).expect("bar");
         assert_eq!(
             tail.thumb.3, bottom,
-            "the last row's thumb bottom is the track's bottom"
+            "the last window puts the thumb's bottom on the track's bottom"
         );
     }
 
     #[test]
-    fn a_selection_walk_moves_the_thumb_down_the_track() {
-        let profile = StyleProfile::default();
-        let (width, len) = (688u32, 20usize);
-        let viewport = viewport_at(len, 10, 0);
-        let mut previous = 0;
-        for sel in 0..len {
-            let bar = scrollbar_for(width, viewport, len, sel, profile).expect("bar");
-            assert!(
-                bar.thumb.1 >= previous,
-                "sel {sel}: the thumb never steps back"
-            );
-            previous = bar.thumb.1;
+    fn the_thumb_moves_only_when_the_list_scrolls() {
+        // Criterion 2 through the keyboard: a Tab that keeps the window
+        // where it is moves nothing on the bar; each step past the
+        // window's bottom edge scrolls the list by one row and the thumb
+        // with it; the last window parks the thumb at the travel's end.
+        let mut prev = None;
+        let mut walk = Vec::new();
+        for sel in 0..20 {
+            let model = model_in_window(20, 8, sel, true, None, prev).expect("model");
+            let bar = model.scrollbar.expect("bar");
+            walk.push((model.viewport.start, bar.thumb.1, bar.thumb.3, bar.track.3));
+            prev = Some(model.viewport);
         }
-        let tail = scrollbar_for(width, viewport, len, len - 1, profile).expect("bar");
+        // The thumb is a function of the window and of nothing else: it
+        // moves exactly when the list scrolls, and the list never steps
+        // back.
+        for pair in walk.windows(2) {
+            let scrolls = pair[0].0 < pair[1].0;
+            assert!(pair[1].0 >= pair[0].0, "the window never steps back");
+            assert_eq!(
+                pair[0].1 < pair[1].1,
+                scrolls,
+                "start {} then {}: the thumb moves exactly when the list scrolls",
+                pair[0].0,
+                pair[1].0
+            );
+        }
         assert_eq!(
-            tail.thumb.1,
-            tail.track.1 + (tail.track.3 - tail.track.1) - thumb_length(tail),
-            "the last row parks the thumb at the travel's end"
+            walk.iter().filter(|(start, ..)| *start == 0).count(),
+            9,
+            "rows 0..=8 keep the head window, its thumb still"
+        );
+        assert_eq!(walk[19].0, 10, "the last step shows the last window");
+        let (_, _, thumb_bottom, track_bottom) = walk[19];
+        assert_eq!(
+            thumb_bottom, track_bottom,
+            "the last window parks the thumb at the travel's end"
         );
     }
 
@@ -14229,7 +14256,7 @@ mod tests {
     fn the_thumb_floors_at_its_minimum_length() {
         let profile = StyleProfile::default();
         let (width, len, slots) = (688u32, 400usize, 10u32);
-        let bar = scrollbar_for(width, viewport_at(len, slots, 0), len, 0, profile).expect("bar");
+        let bar = scrollbar_for(width, viewport_at(len, slots, 0), len, profile).expect("bar");
         assert_eq!(
             thumb_length(bar),
             SCROLLBAR_MIN_LEN,
@@ -14554,23 +14581,44 @@ mod tests {
     }
 
     #[test]
-    fn the_index_mapping_inverts_the_thumb_travel() {
-        // Criterion 5: a thumb top names the nearest row, the head and
-        // the tail exact, the middle at the half-travel.
-        let model = barred_model_at(20, 8, 10, true).expect("model");
+    fn the_start_mapping_inverts_the_thumb_travel() {
+        // Criterion 5: a thumb top names the nearest window, the head and
+        // the tail exact, the middle at the half-travel, a top past
+        // either end clamped to it.
+        let model = model_in_window(20, 8, 12, true, Some(5), None).expect("model");
         let bar = model.scrollbar.expect("bar");
         let travel = (bar.track.3 - bar.track.1) - thumb_length(bar);
-        assert_eq!(bar.index_at(bar.track.1), 0, "the head");
-        assert_eq!(bar.index_at(bar.track.1 + travel / 2), 10, "the middle");
-        assert_eq!(bar.index_at(bar.track.1 + travel), bar.len - 1, "the tail");
-        assert_eq!(bar.index_at(0), 0, "above the track clamps to the head");
+        assert_eq!(bar.max_start, 10);
+        assert_eq!(bar.start_at(bar.track.1), 0, "the head");
+        assert_eq!(bar.start_at(bar.track.1 + travel / 2), 5, "the middle");
+        assert_eq!(bar.start_at(bar.track.1 + travel), 10, "the tail");
+        assert_eq!(bar.start_at(0), 0, "above the track clamps to the head");
         assert_eq!(
-            bar.index_at(u32::MAX),
-            bar.len - 1,
+            bar.start_at(u32::MAX),
+            10,
             "below the track clamps to the tail"
         );
-        // The thumb the model built for row 10 names row 10 back.
-        assert_eq!(bar.index_at(bar.thumb.1), 10, "the built thumb round-trips");
+        assert_eq!(bar.start_at(bar.thumb.1), 5, "the built thumb round-trips");
+    }
+
+    #[test]
+    fn every_window_s_thumb_names_its_own_window_back() {
+        // Criterion 5 over the whole list: the thumb a window draws,
+        // read back through the same bar, names that window. The thumb's
+        // length follows the window's content rows, so each window is
+        // judged against its own bar.
+        let profile = StyleProfile::default();
+        for len in [13usize, 20, 40] {
+            for start in 0..len {
+                let window = scrolled_window(len, 8, start);
+                let bar = scrollbar_for(688, window, len, profile).expect("bar");
+                assert_eq!(
+                    bar.start_at(bar.thumb.1),
+                    start.min(bar.max_start),
+                    "len {len}, start {start}"
+                );
+            }
+        }
     }
 
     #[test]

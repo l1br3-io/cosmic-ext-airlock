@@ -7,7 +7,7 @@
 //! long lists keep `rows` windows in view with `…` continuation rows at the
 //! truncated edges (list-viewport), built here exactly as `overlay_model`
 //! builds them; the scroll bar's thumb is judged at the head, the middle
-//! and the tail of one long list (list-scroll). The closing scenarios judge
+//! and the tail window of one long list (list-scroll). The closing scenarios judge
 //! the accent-following
 //! selection band (palette) over both polarities and a custom card — the
 //! plain scenarios are the `selection = "neutral"` side of the comparison.
@@ -343,7 +343,7 @@ fn geometry_cells(
             // tightest interaction (Compact + Round).
             for (palette, icons) in [(ui::Palette::dark(), dark), (ui::Palette::light(), light)] {
                 cell.push(Scenario {
-                    model: windowed(15, 7, ui::DEFAULT_ROWS, None, icons, profile),
+                    model: windowed(15, 7, ui::DEFAULT_ROWS, None, None, icons, profile),
                     palette,
                 });
                 cell.push(Scenario {
@@ -926,21 +926,26 @@ fn dots_row(hidden: usize) -> RowModel {
 }
 
 /// A windowed long-list card composed the way the daemon composes it:
-/// `visible_window` over the selection, dots rows at truncated edges,
-/// width from the full list's widest title over the shared card floor,
-/// so the card never breathes while the window moves.
+/// `visible_window` over the selection, or `scrolled_window` where a
+/// scroll names the window (`scroll`), with dots rows at truncated
+/// edges, and width from the full list's widest title over the shared
+/// card floor, so the card never breathes while the window moves.
 fn windowed(
     count: usize,
     sel: usize,
     rows: usize,
     prev: Option<ui::Viewport>,
+    scroll: Option<usize>,
     icons: &[Option<Rc<IconBitmap>>],
     profile: ui::StyleProfile,
 ) -> OverlayModel {
     let titles: Vec<String> = (0..count)
         .map(|index| format!("Window {index} - the long-list case"))
         .collect();
-    let viewport = ui::visible_window(count, sel, rows, prev);
+    let viewport = match scroll {
+        Some(start) => ui::scrolled_window(count, rows, start),
+        None => ui::visible_window(count, sel, rows, prev),
+    };
     let mut rows =
         Vec::with_capacity(viewport.top as usize + viewport.content + viewport.bottom as usize);
     if viewport.top {
@@ -1064,7 +1069,7 @@ fn font_size_scenarios(
     let cols = profile.text.title_cols();
     let mut sheet = vec![
         Scenario {
-            model: windowed(15, 7, ui::DEFAULT_ROWS, None, icons, profile),
+            model: windowed(15, 7, ui::DEFAULT_ROWS, None, None, icons, profile),
             palette: base,
         },
         Scenario {
@@ -1222,27 +1227,24 @@ fn scenarios(
         model: capped(long, icons[0].clone(), 600, ui::StyleProfile::default()),
         palette: base,
     });
-    // The scroll bar (list-scroll revision, 2026-11-30): one long list
-    // with the bar at the head, the middle and the tail of the list, so
-    // the thumb's length, its travel and its two flush ends are judged
-    // beside the plain cards above. The thumb's top names the
-    // highlighted row; the carried viewport shapes the window and the
-    // thumb's length. The geometry is the model's own: `scrollbar_for`
-    // at the card's settled width.
-    for (sel, start) in [(0usize, None), (9, Some(5usize)), (19, Some(10usize))] {
-        let prev = start.map(|start| ui::Viewport {
-            start,
-            ..ui::Viewport::default()
-        });
+    // The scroll bar (list-scroll revision, 2026-11-30): one long list at
+    // its head, middle and tail windows, so the thumb's length, its
+    // travel and its two flush ends are judged beside the plain cards
+    // above. The thumb's top names the window. The selection stays on
+    // row 0, on the card at the head and off it in the other two, which
+    // is what a roll leaves. The geometry is the model's own:
+    // `scrollbar_for` at the card's settled width.
+    for start in [0usize, 5, 10] {
         let mut model = windowed(
             20,
-            sel,
+            0,
             ui::DEFAULT_ROWS,
-            prev,
+            None,
+            Some(start),
             icons,
             ui::StyleProfile::default(),
         );
-        model.scrollbar = ui::scrollbar_for(model.width, model.viewport, 20, sel, model.profile);
+        model.scrollbar = ui::scrollbar_for(model.width, model.viewport, 20, model.profile);
         sheet.push(Scenario {
             model,
             palette: base,
@@ -1399,12 +1401,13 @@ fn scenarios(
     // default `rows` budget; then the same 30-row list at the setting's
     // floor and ceiling (overlay-density).
     let rows = ui::DEFAULT_ROWS;
-    let head = windowed(15, 0, rows, None, icons, ui::StyleProfile::default());
+    let head = windowed(15, 0, rows, None, None, icons, ui::StyleProfile::default());
     let interior = windowed(
         15,
         7,
         rows,
         Some(head.viewport),
+        None,
         icons,
         ui::StyleProfile::default(),
     );
@@ -1413,6 +1416,7 @@ fn scenarios(
         14,
         rows,
         Some(interior.viewport),
+        None,
         icons,
         ui::StyleProfile::default(),
     );
@@ -1420,11 +1424,12 @@ fn scenarios(
         head,
         interior,
         bottom,
-        windowed(30, 15, rows, None, icons, ui::StyleProfile::default()),
+        windowed(30, 15, rows, None, None, icons, ui::StyleProfile::default()),
         windowed(
             30,
             15,
             ui::ROWS_MIN,
+            None,
             None,
             icons,
             ui::StyleProfile::default(),
@@ -1433,6 +1438,7 @@ fn scenarios(
             30,
             15,
             ui::ROWS_MAX,
+            None,
             None,
             icons,
             ui::StyleProfile::default(),

@@ -1595,15 +1595,15 @@ impl PointerHandler for App {
                 PointerEventKind::Motion { .. } => {
                     // A held bar drag owns the motion (list-scroll,
                     // 2026-11-29): the pointer carries the thumb, the
-                    // live model maps its top onto whole rows, and no
-                    // hover runs underneath (the drag's own selection
-                    // rule would fight a crossing). A drag whose bar is
-                    // gone (the card left) is forgotten and the motion
-                    // reads as a hover again.
+                    // live model maps its top onto a whole window, and no
+                    // hover runs underneath (a crossing would move the
+                    // selection, and that ends the roll). A drag whose
+                    // bar is gone (the card left) is forgotten and the
+                    // motion reads as a hover again.
                     if let Some(grab) = self.drag {
-                        match self.overlay_scroll_index_at(event.position, grab) {
-                            Some(index) => {
-                                self.pointer_inputs.push(PointerInput::Scroll { index });
+                        match self.overlay_scroll_start_at(event.position, grab) {
+                            Some(start) => {
+                                self.pointer_inputs.push(PointerInput::Scroll { start });
                                 if let Some(overlay) = self.overlay.as_mut() {
                                     overlay.touch();
                                 }
@@ -2008,16 +2008,16 @@ impl App {
         Some((y - thumb_top).max(0.0))
     }
 
-    /// The row a held drag names at `position` (list-scroll revision,
+    /// The window a held drag names at `position` (list-scroll revision,
     /// 2026-11-30): the live model's bar maps the carried thumb top
     /// (`y − grab offset`, the pointer's own carry) onto the nearest
-    /// whole row. `None` when no bar stands, so a card that left mid-drag
-    /// ends it.
-    fn overlay_scroll_index_at(&self, position: (f64, f64), grab: f64) -> Option<usize> {
+    /// whole window. `None` when no bar stands, so a card that left
+    /// mid-drag ends it.
+    fn overlay_scroll_start_at(&self, position: (f64, f64), grab: f64) -> Option<usize> {
         let card = self.overlay.as_ref()?.card()?;
         let bar = card.model.scrollbar?;
         let thumb_top = (position.1 - grab).round().max(0.0) as u32;
-        Some(bar.index_at(thumb_top))
+        Some(bar.start_at(thumb_top))
     }
 
     /// The window the live model's Nth *level-1* entry (0-based)

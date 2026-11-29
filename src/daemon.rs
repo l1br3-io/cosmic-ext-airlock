@@ -270,9 +270,17 @@ pub struct Switch {
     /// state carried between rebuilds so the sticky rule can continue
     /// it, never persisted across gestures: sessions are built fresh
     /// with `None`, and every open starts top-aligned on the MRU head.
-    /// A scrub's selection lands here too, through the same rule
-    /// (list-scroll revision, 2026-11-30).
+    /// A scroll's window lands here too, and the next rebuild without a
+    /// scroll continues it by the sticky rule (list-scroll revision,
+    /// 2026-11-30).
     viewport: Option<crate::ui::Viewport>,
+    /// The window a scroll rolled to (list-scroll revision,
+    /// 2026-11-30): `None` until a drag or a wheel names one, and again
+    /// on the first rebuild after the selection it was made under
+    /// moves. Never persisted across gestures: every open starts
+    /// unrolled. Nothing clears it by hand; [`kept_roll`] decides
+    /// whether a rebuild still honors it.
+    scrolled: Option<Scrolled>,
 }
 
 impl Switch {
@@ -288,6 +296,15 @@ impl Switch {
             Some(tree) => tree.rows().get(self.tree_sel).map(|row| row.handle),
             None => self.ring.selected(),
         }
+    }
+
+    /// Whether the card already shows the window a scroll names
+    /// (list-scroll revision, 2026-11-30): the roll is carried, anchored
+    /// to the selection that still stands, at that start. The drain
+    /// repaints nothing for a scroll that names the window it shows.
+    fn shows_window(&self, start: usize) -> bool {
+        selection_anchor(self)
+            .is_some_and(|anchor| self.scrolled == Some(Scrolled { start, anchor }))
     }
 
     /// Selects `handle`'s row: the flow pointer clicks and number
@@ -572,6 +589,7 @@ pub fn ring_step(
             hovered: None,
             visible: Vec::new(),
             viewport: None,
+            scrolled: None,
         });
         if open.as_ref().is_some_and(|session| session.tree.is_some()) {
             let session = open.as_mut()?;
@@ -1462,85 +1480,58 @@ fn select_fresh(
     session.ring.select(handle).is_some()
 }
 
-/// Scrubs the open card's selection to the row at `index` (list-scroll
-/// revision, 2026-11-30), pure over the session and the snapshot: the
-/// row selected through the card's *current* sequence (the query ring,
-/// the tree's visible rows, or the flat ring, the same three shapes the
-/// keyboard walk uses), clamped to the list. The rebuild that follows
-/// hands the model's carried viewport back as `prev`, so the sticky rule
-/// moves the window the minimum needed to keep the scrubbed row
-/// content-visible. Returns whether the selection moved; the same row
-/// repaints nothing. A horizontal card has no bar and ignores the scrub.
-fn scrub_to(
-    session: &mut Switch,
-    snapshot: &Snapshot,
-    expanded: &std::collections::HashSet<String>,
-    index: usize,
-) -> bool {
-    if session.layout != crate::ui::LayoutSetting::Vertical {
-        return false;
+/// What a roll was made under (list-scroll revision, 2026-11-30): the
+/// selection itself, by the identity its session shape selects through.
+/// A list change that shifts positions (a window closing above the
+/// highlight) leaves it untouched, which is what lets a changed world
+/// keep the roll; any input that moves the selection changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    /// The selected window of a flat, same-app or querying session.
+    Handle(Handle),
+    /// The selected row of a grouped session: a parent and its front
+    /// child share a handle, so only the tree row is exact.
+    TreeRow(usize),
+}
+
+/// A roll's window (list-scroll revision, 2026-11-30): the start the
+/// scroll named, as the last rebuild clamped it, and the selection it
+/// was made under. The card keeps the window while that selection still
+/// stands; the next rebuild without one runs the sticky rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Scrolled {
+    start: usize,
+    anchor: Anchor,
+}
+
+/// The selection a roll belongs to, `None` with nothing selected. A
+/// standing query selects through its own ring on every session shape.
+fn selection_anchor(session: &Switch) -> Option<Anchor> {
+    if let Some(filtered) = &session.filtered {
+        return filtered.selected().map(Anchor::Handle);
     }
-    // The sequence the card is showing, and where the selection sits in
-    // it. Every branch lists only what the card lists now: the flat ring
-    // filtered to live windows (a window that left mid-gesture drops off
-    // the model, and `eligible` filters the same way), the query ring
-    // (live by construction), or the tree's live visible rows. The
-    // grouped branch keeps the tree indices: a group's front window is
-    // both its parent row and its first child, so the position is exact
-    // where a handle alone would be ambiguous.
-    enum Sequence {
-        Ring(Vec<Handle>),
-        Tree(Vec<usize>),
+    if session.tree.is_some() {
+        return Some(Anchor::TreeRow(session.tree_sel));
     }
-    let (len, sel, sequence) = if let Some(filtered) = &session.filtered {
-        let handles = filtered.handles().to_vec();
-        let sel = handles
-            .iter()
-            .position(|&handle| Some(handle) == filtered.selected());
-        let len = handles.len();
-        (len, sel, Sequence::Ring(handles))
-    } else if session.tree.is_some() {
-        let visible = grouped_visible(session, snapshot, expanded);
-        let sel = visible.iter().position(|&index| index == session.tree_sel);
-        let len = visible.len();
-        (len, sel, Sequence::Tree(visible))
-    } else {
-        let handles: Vec<Handle> = session
-            .ring
-            .handles()
-            .iter()
-            .copied()
-            .filter(|&handle| {
-                switcher::switchable(snapshot, handle, &session.domain, session.listing)
-            })
-            .collect();
-        let sel = handles
-            .iter()
-            .position(|&handle| Some(handle) == session.ring.selected());
-        let len = handles.len();
-        (len, sel, Sequence::Ring(handles))
-    };
-    let Some(sel) = sel else {
-        return false;
-    };
-    if len == 0 {
-        return false;
-    }
-    let index = index.min(len - 1);
-    if index == sel {
-        return false;
-    }
-    match &sequence {
-        Sequence::Tree(visible) => session.tree_sel = visible[index],
-        Sequence::Ring(handles) => {
-            let handle = handles[index];
-            if let Some(filtered) = session.filtered.as_mut() {
-                return filtered.select(handle).is_some();
-            }
-            return session.ring.select(handle).is_some();
-        }
-    }
-    true
+    session.ring.selected().map(Anchor::Handle)
+}
+
+/// The window a rebuild keeps (list-scroll revision, 2026-11-30): the
+/// start a scroll just named (`roll`), else the carried roll's while the
+/// selection it was made under still stands, else `None` (the sticky
+/// rule). A roll with no selection to belong to is dropped: a card whose
+/// selection left has nothing to roll.
+fn kept_roll(
+    carried: Option<Scrolled>,
+    anchor: Option<Anchor>,
+    roll: Option<usize>,
+) -> Option<usize> {
+    anchor?;
+    roll.or_else(|| {
+        carried
+            .filter(|scrolled| Some(scrolled.anchor) == anchor)
+            .map(|scrolled| scrolled.start)
+    })
 }
 
 /// The session-side half of a close (`close-window`), pure over the
@@ -2207,22 +2198,23 @@ pub fn run() -> Result<(), RunError> {
             match input {
                 // The bar's drag (list-scroll revision, 2026-11-30):
                 // the boundary carries the grab offset, a `Scroll` names
-                // the row under the thumb, and the press and release
-                // themselves change nothing. The session selects that
-                // row and the sticky rule keeps it on the card; a scrub
-                // to the row already selected repaints nothing.
+                // the window under the thumb, and the press and release
+                // themselves change nothing. The card rolls to that
+                // window and the selection stays where it is; a scroll
+                // that names the window the card shows repaints nothing.
                 PointerInput::DragStart | PointerInput::DragEnd => {}
-                PointerInput::Scroll { index } => {
-                    if let Some(current) = open.as_mut()
-                        && scrub_to(current, &snapshot, &expanded, index)
+                PointerInput::Scroll { start } => {
+                    if let Some(current) = open.as_ref()
+                        && !current.shows_window(start)
                     {
-                        show_selection(
+                        show_scrolled(
                             &mut session,
                             &mut gesture,
                             &mut open,
                             &snapshot,
                             &expanded,
                             &mut icons,
+                            start,
                         );
                     }
                 }
@@ -2997,6 +2989,9 @@ fn resolve_text(
 /// flat one lists every eligible window, and a grouped one paints its
 /// frozen tree cut to the current expansion. Icons are already cached,
 /// so this is a rebuild-and-repaint, never new I/O.
+///
+/// A roll already made is kept while the selection it was made under
+/// still stands ([`kept_roll`]): this is every rebuild but a scroll's.
 fn show_selection(
     session: &mut wayland::Session,
     gesture: &mut Gesture,
@@ -3004,6 +2999,44 @@ fn show_selection(
     snapshot: &Snapshot,
     expanded: &std::collections::HashSet<String>,
     icons: &mut crate::icons::Cache,
+) {
+    show_selection_at(session, gesture, open, snapshot, expanded, icons, None);
+}
+
+/// [`show_selection`] for a scroll that names the window at `start`
+/// (list-scroll revision, 2026-11-30): the card is built on that window
+/// wherever the selection sits, and the selection is not touched.
+fn show_scrolled(
+    session: &mut wayland::Session,
+    gesture: &mut Gesture,
+    open: &mut Option<Switch>,
+    snapshot: &Snapshot,
+    expanded: &std::collections::HashSet<String>,
+    icons: &mut crate::icons::Cache,
+    start: usize,
+) {
+    show_selection_at(
+        session,
+        gesture,
+        open,
+        snapshot,
+        expanded,
+        icons,
+        Some(start),
+    );
+}
+
+/// The one funnel behind [`show_selection`] and [`show_scrolled`]:
+/// `roll` is the window start a scroll names, `None` for every other
+/// rebuild.
+fn show_selection_at(
+    session: &mut wayland::Session,
+    gesture: &mut Gesture,
+    open: &mut Option<Switch>,
+    snapshot: &Snapshot,
+    expanded: &std::collections::HashSet<String>,
+    icons: &mut crate::icons::Cache,
+    roll: Option<usize>,
 ) {
     // The card this session paints: the palette frozen at open. A closed
     // session has nothing to paint: dark is the never-drawn default the
@@ -3046,11 +3079,18 @@ fn show_selection(
     {
         current.visible = grouped_visible(current, snapshot, expanded);
     }
+    // The roll this rebuild keeps (list-scroll revision, 2026-11-30):
+    // the window a scroll just named, else the carried one while the
+    // selection it was made under still stands.
+    let anchor = open.as_ref().and_then(selection_anchor);
+    let scroll = kept_roll(
+        open.as_ref().and_then(|current| current.scrolled),
+        anchor,
+        roll,
+    );
     let model = open.as_mut().and_then(|current| {
-        // The model's carried viewport is the sticky rule's own source
-        // (list-scroll revision, 2026-11-30): a scrub's selection lands
-        // here, and the next rebuild moves the window the minimum needed
-        // to keep it content-visible.
+        // The window the last rebuild drew: the sticky rule continues
+        // it from `prev`, unless a scroll names another in `scroll`.
         let prev = current.viewport;
         let windowing = crate::ui::Windowing {
             rows: current.rows,
@@ -3059,7 +3099,7 @@ fn show_selection(
             prev,
             hint_numbers: current.show_hint_numbers,
             scrollbar: current.scrollbar,
-            scroll: None,
+            scroll,
         };
         // The frozen decision builds what the frozen decision paints:
         // compose and render share one backend for the session's life.
@@ -3244,6 +3284,14 @@ fn show_selection(
             // continues the sticky rule for free.
             if let Some(session) = open.as_mut() {
                 session.viewport = Some(model.viewport);
+                // The roll this rebuild kept goes with it, at the start
+                // the model drew (a start past the last window has been
+                // clamped there) and anchored to the selection it stands
+                // under.
+                session.scrolled = anchor.zip(scroll).map(|(anchor, _)| Scrolled {
+                    start: model.viewport.start,
+                    anchor,
+                });
             }
             // The × reveal (`close-window`): the pointer's presence
             // paints the close glyph on the hovered row: the pair the
@@ -5941,6 +5989,7 @@ mod tests {
             profile: StyleProfile::default(),
             text: crate::text::TextDecision::Bitmap,
             viewport: None,
+            scrolled: None,
         };
         assert_eq!(commit_target(&confined, &snap), None);
     }
@@ -10680,48 +10729,19 @@ mod tests {
     }
 
     #[test]
-    fn a_scrub_selects_the_flat_rows_row() {
+    fn the_anchor_is_the_handle_a_flat_session_selects_through() {
         let snap = twenty_windows();
-        let (mut open, expanded) = flat_session(&snap);
-        let session = open.as_mut().expect("open");
-        // The opening press leaves the selection on position 1; a scrub
-        // to position 10 selects that row directly.
+        let (open, _) = flat_session(&snap);
+        let session = open.as_ref().expect("open");
+        // The opening press leaves the selection on position 1.
         assert_eq!(session.ring.selected(), Some(Handle(2)));
-        assert!(
-            scrub_to(session, &snap, &expanded, 10),
-            "the selection moved"
-        );
-        assert_eq!(session.selected_handle(), Some(Handle(11)));
-        // The same row again changes nothing.
-        assert!(!scrub_to(session, &snap, &expanded, 10), "the same row");
-        // A drag past the tail parks on the last row.
-        assert!(scrub_to(session, &snap, &expanded, usize::MAX));
-        assert_eq!(session.selected_handle(), Some(Handle(20)));
-        // The sticky rule keeps the scrubbed row content-visible from
-        // the model's carried viewport.
-        let live: Vec<Handle> = session
-            .ring
-            .handles()
-            .iter()
-            .copied()
-            .filter(|&handle| switcher::switchable(&snap, handle, &session.domain, session.listing))
-            .collect();
-        let sel = live
-            .iter()
-            .position(|&handle| Some(handle) == session.ring.selected())
-            .expect("the selection is live");
-        let viewport = crate::ui::visible_window(live.len(), sel, DEFAULT_ROWS, session.viewport);
-        let first = viewport.start + viewport.top as usize;
-        assert!(
-            sel >= first && sel < first + viewport.content,
-            "the scrub's selection stays content-visible"
-        );
+        assert_eq!(selection_anchor(session), Some(Anchor::Handle(Handle(2))));
     }
 
     #[test]
-    fn a_scrub_walks_the_grouped_trees_visible_rows() {
-        // Twelve single-window apps: twelve tree leaves, beyond the
-        // card's slots, so the tree's own visible sequence windows.
+    fn the_anchor_is_the_tree_row_a_grouped_session_selects_through() {
+        // A parent and its front child share a handle, so a grouped
+        // session's anchor is the tree row it selects through.
         let snap = snapshot(
             (1..=12)
                 .map(|handle| {
@@ -10736,88 +10756,167 @@ mod tests {
                 .collect(),
             Some(1),
         );
-        let (mut open, expanded) = grouped_session(&snap);
-        let session = open.as_mut().expect("open");
+        let (open, _) = grouped_session(&snap);
+        let session = open.as_ref().expect("open");
         assert_eq!(session.tree_sel, 1, "the opening press steps to app 2");
-        let visible = grouped_visible(session, &snap, &expanded);
-        let target = visible[10];
-        assert!(
-            scrub_to(session, &snap, &expanded, 10),
-            "the selection moved"
-        );
-        assert_eq!(session.tree_sel, target, "the scrub's exact tree row");
-        assert!(!scrub_to(session, &snap, &expanded, 10), "the same row");
-        // Past the tail clamps to the last visible row.
-        assert!(scrub_to(session, &snap, &expanded, usize::MAX));
-        assert_eq!(session.tree_sel, *visible.last().expect("rows"));
+        assert_eq!(selection_anchor(session), Some(Anchor::TreeRow(1)));
     }
 
     #[test]
-    fn a_scrub_walks_the_query_rings_matches() {
+    fn the_anchor_is_the_query_rings_selection_while_a_query_stands() {
         let snap = snapshot(
             (1..=20)
                 .map(|handle| titled(handle, &format!("match {handle}"), "app", 21 - handle))
                 .collect(),
             Some(1),
         );
-        let (mut open, expanded) = flat_session(&snap);
+        let (mut open, _) = flat_session(&snap);
         assert!(type_into(&mut open, &snap, 'm'));
-        let session = open.as_mut().expect("open");
-        assert_eq!(
-            session.filtered.as_ref().expect("filtered").handles().len(),
-            20
-        );
-        assert!(
-            scrub_to(session, &snap, &expanded, 10),
-            "the selection moved"
-        );
-        assert_eq!(
-            session.filtered.as_ref().expect("filtered").selected(),
-            Some(Handle(11)),
-            "the query ring's own position 10"
-        );
-        assert!(!scrub_to(session, &snap, &expanded, 10), "the same row");
+        let session = open.as_ref().expect("open");
+        let selected = session
+            .filtered
+            .as_ref()
+            .expect("filtered")
+            .selected()
+            .expect("a match is selected");
+        assert_eq!(selection_anchor(session), Some(Anchor::Handle(selected)));
     }
 
     #[test]
-    fn a_mid_scrub_removal_recomposes_and_the_next_scrub_lands() {
-        let snap = twenty_windows();
-        let (mut open, expanded) = flat_session(&snap);
-        let session = open.as_mut().expect("open");
-        assert!(scrub_to(session, &snap, &expanded, 10));
-        assert_eq!(session.selected_handle(), Some(Handle(11)));
+    fn a_kept_roll_is_the_one_just_named_or_the_one_still_anchored() {
+        // Criterion 8: a scroll just named wins over whatever was carried.
+        let carried = Some(Scrolled {
+            start: 4,
+            anchor: Anchor::Handle(Handle(2)),
+        });
+        assert_eq!(
+            kept_roll(carried, Some(Anchor::Handle(Handle(2))), Some(7)),
+            Some(7)
+        );
+        // With none named, the carried roll stands while its selection
+        // does, and drops the moment the selection moves.
+        assert_eq!(
+            kept_roll(carried, Some(Anchor::Handle(Handle(2))), None),
+            Some(4)
+        );
+        assert_eq!(
+            kept_roll(carried, Some(Anchor::Handle(Handle(3))), None),
+            None
+        );
+        // Nothing carried is the sticky rule, and a roll with no
+        // selection to belong to is dropped.
+        assert_eq!(kept_roll(None, Some(Anchor::Handle(Handle(2))), None), None);
+        assert_eq!(
+            kept_roll(None, Some(Anchor::Handle(Handle(2))), Some(7)),
+            Some(7)
+        );
+        assert_eq!(kept_roll(carried, None, Some(7)), None);
+    }
 
-        // The MRU head leaves between two motions: the list is one
-        // shorter, the same index now names the next row, and the scrub
-        // keeps landing on the row under the thumb.
+    /// The model the daemon's funnel would draw for `session` over
+    /// `snap`, on the roll a rebuild keeps: the scroll input `roll`
+    /// names, else the carried one while its selection still stands.
+    fn rolled_card(
+        session: &mut Switch,
+        snap: &Snapshot,
+        roll: Option<usize>,
+    ) -> Option<OverlayModel> {
+        let anchor = selection_anchor(session);
+        let scroll = kept_roll(session.scrolled, anchor, roll);
+        let kept = session.viewport;
+        let model = crate::ui::overlay_model(
+            snap,
+            &snap.visible,
+            session.selected_handle()?,
+            session.listing,
+            &crate::icons::Cache::with_entries(Vec::new(), Box::new(|_name, _size| None)),
+            2,
+            &Palette::dark(),
+            session.profile,
+            crate::ui::Windowing {
+                rows: session.rows,
+                width_floor: session.width_floor,
+                width_ceil: session.width_ceil,
+                prev: kept,
+                hint_numbers: session.show_hint_numbers,
+                scrollbar: session.scrollbar,
+                scroll,
+            },
+            crate::ui::TextBackend::Bitmap,
+        )?;
+        // The funnel's own bookkeeping: the window it drew is carried
+        // on, and so is the roll it kept, at the start it was drawn at.
+        session.viewport = Some(model.viewport);
+        session.scrolled = scroll.map(|_| Scrolled {
+            start: model.viewport.start,
+            anchor: anchor.expect("a kept roll has a selection"),
+        });
+        Some(model)
+    }
+
+    #[test]
+    fn a_roll_leaves_the_selection_alone_and_ends_when_it_moves() {
+        // Criteria 8 and 9: a roll shows its window with nothing
+        // selected on the card and the session's selection untouched;
+        // the selection moving ends it and the sticky rule brings the
+        // highlight back.
+        let snap = twenty_windows();
+        let (mut open, _) = flat_session(&snap);
+        let session = open.as_mut().expect("open");
+        assert_eq!(session.selected_handle(), Some(Handle(2)));
+
+        let rolled = rolled_card(session, &snap, Some(10)).expect("card");
+        assert_eq!(
+            rolled.viewport,
+            crate::ui::scrolled_window(20, DEFAULT_ROWS, 10)
+        );
+        assert!(
+            rolled.rows.iter().all(|row| !row.selected),
+            "the highlight is off the card"
+        );
+        assert_eq!(session.selected_handle(), Some(Handle(2)));
+        assert_eq!(session.ring.selected(), Some(Handle(2)));
+        assert!(session.shows_window(10));
+        assert!(!session.shows_window(9));
+
+        // The next step moves the selection: the roll is gone and the
+        // window returns to the highlight.
+        assert!(session.ring.select(Handle(5)).is_some());
+        assert!(!session.shows_window(10));
+        let stepped = rolled_card(session, &snap, None).expect("card");
+        assert!(session.scrolled.is_none(), "the roll ended");
+        assert_eq!(
+            stepped.rows.iter().position(|row| row.selected),
+            Some(1),
+            "the highlight is back on the first content row"
+        );
+    }
+
+    #[test]
+    fn a_roll_outlives_a_window_leaving_the_list() {
+        // Criterion 8: the roll is anchored to the selection itself, so
+        // a window leaving elsewhere on the list keeps it, and the start
+        // is re-clamped to the shorter list.
+        let snap = twenty_windows();
+        let (mut open, _) = flat_session(&snap);
+        let session = open.as_mut().expect("open");
+        rolled_card(session, &snap, Some(10)).expect("card");
         let lean = snapshot(
             (2..=20)
                 .map(|handle| toplevel(handle, &[1], State::default(), 21 - handle))
                 .collect(),
             Some(1),
         );
-        assert!(
-            scrub_to(session, &lean, &expanded, 10),
-            "the scrub continued"
+        let recomposed = rolled_card(session, &lean, None).expect("card");
+        assert_eq!(
+            recomposed.viewport,
+            crate::ui::scrolled_window(19, DEFAULT_ROWS, 10),
+            "the last window of the shorter list"
         );
-        assert_eq!(session.selected_handle(), Some(Handle(12)));
-        let live: Vec<Handle> = session
-            .ring
-            .handles()
-            .iter()
-            .copied()
-            .filter(|&handle| switcher::switchable(&lean, handle, &session.domain, session.listing))
-            .collect();
-        assert_eq!(live.len(), 19, "the dead window left the card's list");
-        let sel = live
-            .iter()
-            .position(|&handle| Some(handle) == session.ring.selected())
-            .expect("the selection is live");
-        let viewport = crate::ui::visible_window(live.len(), sel, DEFAULT_ROWS, session.viewport);
-        let first = viewport.start + viewport.top as usize;
-        assert!(
-            sel >= first && sel < first + viewport.content,
-            "the scrub's selection stays content-visible"
+        assert_eq!(
+            session.scrolled.map(|scrolled| scrolled.start),
+            Some(9),
+            "the carried start follows the clamp"
         );
     }
 }
