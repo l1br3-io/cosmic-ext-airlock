@@ -11,6 +11,8 @@
 //! the accent-following
 //! selection band (palette) over both polarities and a custom card — the
 //! plain scenarios are the `selection = "neutral"` side of the comparison.
+//! The two cards after them paint the desktop theme's own two colors on
+//! the default card (cosmic-colors), beside the Airlock cards above.
 //!
 //! `--geometry` renders the geometry sheet instead (the `geometry`
 //! module's judged artifact): a 3 × 3 grid of style (Round,
@@ -1591,6 +1593,30 @@ fn scenarios(
         ui::Palette::custom(0x00_2A_1E_30, 0x00_E8_E6_E0),
         DARK_SIDE_ACCENT,
     ));
+    // The desktop theme's two colors on the default card (cosmic-colors):
+    // the same three rows on the two pairs the spec names, each painted
+    // exactly as the daemon paints a followed pair (`followed_palette`,
+    // the band still the neutral side), so the followed cards judge
+    // beside the Airlock cards above. Pinned to this machine's stores:
+    // the owner's "Custom Dark" theme and the system default.
+    for (title, pair) in [
+        ("Theme colors — Custom Dark", (0x2B_2E_34, 0xC8_D5_E8)),
+        ("Theme colors — system default", (0x1B_1B_1B, 0xF5_F5_F5)),
+    ] {
+        let (palette, _) = ui::followed_palette(ui::ThemeSetting::Dark, None, None, Some(pair));
+        let icons = if palette.is_dark { dark } else { light };
+        sheet.push(Scenario {
+            model: sized(OverlayModel {
+                rows: vec![
+                    row(title, icons[0].clone(), false),
+                    row("the desktop's background and text", icons[1].clone(), true),
+                    row("the blends stay Airlock's", icons[2].clone(), false),
+                ],
+                ..single()
+            }),
+            palette,
+        });
+    }
     // A raised width floor (`width`/`min-width`): a short card widened
     // past the structural minimum — rows stay left-aligned, the hint
     // band re-anchors to the wider right edge — judged beside the
