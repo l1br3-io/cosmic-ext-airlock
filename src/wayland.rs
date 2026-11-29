@@ -1601,9 +1601,9 @@ impl PointerHandler for App {
                     // gone (the card left) is forgotten and the motion
                     // reads as a hover again.
                     if let Some(grab) = self.drag {
-                        match self.overlay_scroll_start_at(event.position, grab) {
-                            Some(start) => {
-                                self.pointer_inputs.push(PointerInput::Scroll { start });
+                        match self.overlay_scroll_index_at(event.position, grab) {
+                            Some(index) => {
+                                self.pointer_inputs.push(PointerInput::Scroll { index });
                                 if let Some(overlay) = self.overlay.as_mut() {
                                     overlay.touch();
                                 }
@@ -1660,8 +1660,9 @@ impl PointerHandler for App {
                     }
                 }
                 // The release ends a bar drag (list-scroll, 2026-11-29):
-                // the session keeps the window the drag left, and the
-                // carry is forgotten so the next press starts fresh.
+                // the session keeps the selection and window the drag
+                // left, and the carry is forgotten so the next press
+                // starts fresh.
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                     if self.drag.take().is_some() {
                         self.pointer_inputs.push(PointerInput::DragEnd);
@@ -2007,15 +2008,16 @@ impl App {
         Some((y - thumb_top).max(0.0))
     }
 
-    /// The window start a held drag names at `position` (list-scroll,
-    /// 2026-11-29): the live model's bar maps the carried thumb top
-    /// (`y − grab offset`, the pointer's own carry) onto whole rows.
-    /// `None` when no bar stands, so a card that left mid-drag ends it.
-    fn overlay_scroll_start_at(&self, position: (f64, f64), grab: f64) -> Option<usize> {
+    /// The row a held drag names at `position` (list-scroll revision,
+    /// 2026-11-30): the live model's bar maps the carried thumb top
+    /// (`y − grab offset`, the pointer's own carry) onto the nearest
+    /// whole row. `None` when no bar stands, so a card that left mid-drag
+    /// ends it.
+    fn overlay_scroll_index_at(&self, position: (f64, f64), grab: f64) -> Option<usize> {
         let card = self.overlay.as_ref()?.card()?;
         let bar = card.model.scrollbar?;
         let thumb_top = (position.1 - grab).round().max(0.0) as u32;
-        Some(bar.start_at(thumb_top))
+        Some(bar.index_at(thumb_top))
     }
 
     /// The window the live model's Nth *level-1* entry (0-based)

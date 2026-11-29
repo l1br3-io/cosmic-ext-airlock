@@ -1222,12 +1222,14 @@ fn scenarios(
         model: capped(long, icons[0].clone(), 600, ui::StyleProfile::default()),
         palette: base,
     });
-    // The scroll bar (list-scroll L3): one long list with the bar at the
-    // head, the middle and the tail of the list, so the thumb's length,
-    // its travel and its two flush ends are judged beside the plain
-    // cards above. The geometry is the model's own: `scrollbar_for` at
-    // the card's settled width.
-    for (sel, start) in [(0usize, None), (8, Some(5usize)), (14, Some(10usize))] {
+    // The scroll bar (list-scroll revision, 2026-11-30): one long list
+    // with the bar at the head, the middle and the tail of the list, so
+    // the thumb's length, its travel and its two flush ends are judged
+    // beside the plain cards above. The thumb's top names the
+    // highlighted row; the carried viewport shapes the window and the
+    // thumb's length. The geometry is the model's own: `scrollbar_for`
+    // at the card's settled width.
+    for (sel, start) in [(0usize, None), (9, Some(5usize)), (19, Some(10usize))] {
         let prev = start.map(|start| ui::Viewport {
             start,
             ..ui::Viewport::default()
@@ -1240,7 +1242,7 @@ fn scenarios(
             icons,
             ui::StyleProfile::default(),
         );
-        model.scrollbar = ui::scrollbar_for(model.width, model.viewport, 20, model.profile);
+        model.scrollbar = ui::scrollbar_for(model.width, model.viewport, 20, sel, model.profile);
         sheet.push(Scenario {
             model,
             palette: base,
