@@ -97,11 +97,13 @@ stop:
 dev-bin-dir := env('XDG_BIN_HOME', home_directory() / '.local' / 'bin')
 dev-bin := dev-bin-dir / 'airlock-dev'
 
-# The dev identity's own binary image: the feature-flagged debug build
-# installed under its dev name. Every consumer — the launcher, dev-reload,
-# the keybinds an `airlock-dev install` writes — runs the image, never the
-# shared debug bin, so process matching can never confuse the identities.
-dev-image := justfile_directory() / 'target/debug/airlock-dev-image'
+# The dev identity's own binary image: the dev identity built by the
+# `dev-image` cargo profile (release optimizations, dev-image-profile
+# 2026-11-30) and installed under its dev name. Every consumer (the
+# launcher, dev-reload, the keybinds an `airlock-dev install` writes)
+# runs the image, never the shared debug bin, so process matching can
+# never confuse the identities.
+dev-image := justfile_directory() / 'target/dev-image/airlock-dev-image'
 
 # The dev instance's memory fence (dropterm's carried armor): every launch
 # rides a systemd-run scope, so a runaway dev build dies at its own cgroup
@@ -134,10 +136,10 @@ dev-desktop := dev-data-dir / 'applications' / 'io.github.l1br3-io.Airlock.Dev.d
 # then exec'd the script on itself). Removing first guarantees a regular
 # file. The takeover is a separate, session-side step: `airlock-dev
 # install` (dev-reload keeps an existing takeover working without it).
-dev-install: (quietly "cargo build --features=dev-identity")
+dev-install: (quietly "cargo build --profile dev-image --features=dev-identity")
 	#!/usr/bin/env sh
 	set -eu
-	install -Dm0755 target/debug/airlock "{{dev-image}}"
+	install -Dm0755 target/dev-image/airlock "{{dev-image}}"
 	install -d "{{dev-bin-dir}}"
 	rm -f "{{dev-bin}}"
 	cat > "{{dev-bin}}" <<'EOF'
@@ -157,8 +159,8 @@ dev-install: (quietly "cargo build --features=dev-identity")
 # existing takeover keeps working across reloads: the keybinds spawn the
 # image path, which this recipe just refreshed.
 dev-reload:
-	{{just_executable()}} quietly 'cargo build --features=dev-identity'
-	install -Dm0755 target/debug/airlock "{{dev-image}}"
+	{{just_executable()}} quietly 'cargo build --profile dev-image --features=dev-identity'
+	install -Dm0755 target/dev-image/airlock "{{dev-image}}"
 	-pkill -f '{{dev-kill-pattern}}'
 	sleep 0.3
 	systemd-run --user --scope --quiet -p MemoryMax={{dev-mem-max}} \

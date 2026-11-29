@@ -20,8 +20,8 @@ VM_BIN="${VM_BIN:-}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 # The binary to transfer: the release build by default; the dev instance's
 # image for a dev push (dev-identity spec, 2026-11-29) — build it first
-# (just dev-install stages target/debug/airlock-dev-image), then override:
-#   BINARY="$REPO/target/debug/airlock-dev-image" just vm-push
+# (just dev-install stages target/dev-image/airlock-dev-image), then override:
+#   BINARY="$REPO/target/dev-image/airlock-dev-image" just vm-push
 # The URL path, the guest download name, and the daemon-stop pattern all
 # derive from this one variable's basename.
 BINARY="${BINARY:-$REPO/target/release/airlock}"
@@ -330,7 +330,7 @@ Variables (override per run — forms below):
 
 The dev instance (docs/vm-development.md): build it first (just
 dev-install), then push and install it beside the release —
-  BINARY="$REPO/target/debug/airlock-dev-image" just vm-push
+  BINARY="$REPO/target/dev-image/airlock-dev-image" just vm-push
   VM_BIN="$VM_HOME/.local/bin/airlock-dev-image" just vm-install
 
 Override forms (VM_USER shown; same for every variable):
